@@ -338,6 +338,29 @@ static int expected_descriptor(PSECURITY_DESCRIPTOR descriptor, int directory)
     return seen == 7;
 }
 
+static int protected_working_directory(void)
+{
+    HANDLE directory = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    int valid = 0;
+    if (!ordinary_path(state.launch, 0)) goto done;
+    directory = CreateFileW(state.launch, FILE_READ_ATTRIBUTES | READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (directory == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(directory, &info)
+            || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            || GetSecurityInfo(directory, SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+                NULL, NULL, NULL, NULL, &descriptor) != ERROR_SUCCESS) goto done;
+    valid = expected_descriptor(descriptor, 1);
+done:
+    if (descriptor != NULL) LocalFree(descriptor);
+    if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
+    return valid;
+}
+
 static int snapshot_file(const wchar_t *path, const char *object, const char *phase, int directory, HostFile *out)
 {
     HANDLE file = INVALID_HANDLE_VALUE;
@@ -432,6 +455,9 @@ static int launch_process(HostProcess *process, const wchar_t *executable, const
     startup.StartupInfo.cb = sizeof(startup);
     if (!command_line(command, ARRAYSIZE(command), executable, arguments, argument_count)
             || FAILED(StringCchCopyW(process->image, ARRAYSIZE(process->image), executable))) goto done;
+    /* A live CWD locks its directory against DELETE opens. Use the separate
+     * protected launch directory so the trusted_dir positive control is real. */
+    if (stdout_name != NULL && !protected_working_directory()) goto done;
     if (count != 0) {
         (void)InitializeProcThreadAttributeList(NULL, count, 0, &attribute_bytes);
         if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || attribute_bytes == 0) goto done;
@@ -459,7 +485,7 @@ static int launch_process(HostProcess *process, const wchar_t *executable, const
     }
     if (!CreateProcessW(executable, command, NULL, NULL, stdout_name != NULL, flags,
             stdout_name != NULL ? state.trusted_environment : state.environment,
-            stdout_name != NULL ? state.trusted : state.control, &startup.StartupInfo, &process->pi)) goto done;
+            stdout_name != NULL ? state.launch : state.control, &startup.StartupInfo, &process->pi)) goto done;
     process->started = 1;
     if (!AssignProcessToJobObject(state.job, process->pi.hProcess)) goto done;
     ok = 1;
@@ -859,7 +885,7 @@ static int run_lab(int argc, wchar_t **argv)
             || !CopyFileW(client, state.verifier, TRUE) || !apply_file_descriptor(state.verifier)
             || !custody_hash_file(state.verifier, copy_hash, &bytes) || memcmp(copy_hash, source_client_hash, 32) != 0
             || !make_environment(state.environment, ARRAYSIZE(state.environment), state.control)
-            || !make_environment(state.trusted_environment, ARRAYSIZE(state.trusted_environment), state.trusted)) goto done;
+            || !make_environment(state.trusted_environment, ARRAYSIZE(state.trusted_environment), state.launch)) goto done;
     failure = "JOB_CREATION";
     state.job = CreateJobObjectW(NULL, NULL);
     ZeroMemory(&limits, sizeof(limits));

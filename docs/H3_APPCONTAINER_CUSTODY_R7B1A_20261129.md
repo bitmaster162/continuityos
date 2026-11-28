@@ -55,7 +55,10 @@ expected to obtain the enumerated handles. Its result is
 `EXPECTED_ALLOWED_CHARACTERIZATION`, demonstrating a remaining threat. Hosted
 Windows runners normally execute with administrator privileges and UAC disabled;
 actual parent and child token evidence must be recorded, so this observation is
-not generalized to a standard-user desktop deployment. See [GitHub-hosted
+not generalized to a standard-user desktop deployment. In particular, when
+`SeDebugPrivilege` is enabled, ordinary process-handle access cannot be attributed
+solely to a matching User SID or process DACL. The lab records this privilege and
+never enables it to obtain a passing result. See [GitHub-hosted
 runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#administrative-privileges).
 
 ## Native roles and fixtures
@@ -117,7 +120,13 @@ even though the probe closes the handle without modifying data or injecting code
 
 The verifier's file probes run before its process starts, with parent read handles
 closed. This prevents a mapped-image sharing restriction from masquerading as an
-ACL denial. Directory rights address the enumerated parent replacement routes;
+ACL denial. Trusted targets use the separate protected launch directory as their
+working and temporary directory. Its descriptor is checked before use. The
+probed trusted directory must not be a live process's working directory: Windows
+locks that directory against deletion/move/rename, which would invalidate the
+ordinary `DELETE` positive control. See [SetCurrentDirectory
+remarks](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setcurrentdirectory).
+Directory rights address the enumerated parent replacement routes;
 this is not an exhaustive implementation of every rename or filesystem race.
 Windows file and directory rights are described in [File security and access
 rights](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights).
