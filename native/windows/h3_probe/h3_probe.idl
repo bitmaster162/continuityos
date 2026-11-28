@@ -2,7 +2,6 @@
 [
     uuid(37446b12-8f76-46b8-bc85-12e13836fc90),
     version(1.0),
-    explicit_handle,
     pointer_default(ref)
 ]
 interface h3_probe
