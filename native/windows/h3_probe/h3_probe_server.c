@@ -25,7 +25,6 @@ static DWORD WINAPI watchdog(void *unused)
     fputs("{\"event\":\"error\",\"reason\":\"PROCESS_DEADLINE\"}\n", stdout);
     fflush(stdout);
     ExitProcess(30);
-    return 0;
 }
 
 static void fail(const char *reason, unsigned long status)
