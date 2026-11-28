@@ -1,0 +1,1590 @@
+/* Disposable Windows2022 controller. No production or owner-machine authority. */
+#include "h3_service_custody.h"
+#include <aclapi.h>
+#include <sddl.h>
+#include <lm.h>
+#include <userenv.h>
+#include <strsafe.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef CWF_CREATE_ONLY
+#define CWF_CREATE_ONLY 0x00000001u
+#endif
+
+typedef struct FileObservation {
+    BYTE digest[32], security[32];
+    ULONGLONG bytes;
+    DWORD volume, high, low, directory;
+} FileObservation;
+
+typedef struct ProcessObservation {
+    HANDLE process, thread;
+    DWORD pid;
+    wchar_t image[H3S_PATH_CHARS];
+    BYTE image_hash[32], security_hash[32];
+    FILETIME creation;
+    int suspended;
+} ProcessObservation;
+
+typedef struct Host {
+    H3sLedger ledger;
+    wchar_t ledger_path[H3S_PATH_CHARS], bin[H3S_PATH_CHARS], data[H3S_PATH_CHARS];
+    wchar_t run[H3S_PATH_CHARS], launch[H3S_PATH_CHARS], probe[H3S_PATH_CHARS];
+    wchar_t service_image[H3S_PATH_CHARS], broker_image[H3S_PATH_CHARS], verifier_image[H3S_PATH_CHARS], pin[H3S_PATH_CHARS];
+    wchar_t command[H3S_COMMAND_CHARS], environment[H3S_PATH_CHARS * 4u], desktop_name[160];
+    wchar_t password[80], account[H3S_NAME_CHARS + 16u], comment[80];
+    HANDLE job, pipe, finish, watchdog;
+    SC_HANDLE scm, service;
+    HWINSTA station, original_station;
+    HDESK desktop, original_desktop;
+    ProcessObservation targets[4], wrongpin;
+    BYTE service_security[32], service_config[32];
+    ULONGLONG start, cleanup_deadline;
+    DWORD reports, controls, ancestors, probes_passed;
+    int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed;
+} Host;
+
+static Host host;
+static const DWORD public_access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+static const DWORD service_write = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+static int absent_owned_names(const char *nonce, const char *phase);
+
+static DWORD remaining(DWORD requested)
+{
+    ULONGLONG elapsed = GetTickCount64() - host.start, available;
+    if (elapsed >= H3S_ACTIVE_MS) return 0;
+    available = H3S_ACTIVE_MS - elapsed;
+    return available < requested ? (DWORD)available : requested;
+}
+
+static void *token_info(HANDLE token, TOKEN_INFORMATION_CLASS kind)
+{
+    DWORD bytes = 0;
+    void *data;
+    (void)GetTokenInformation(token, kind, NULL, 0, &bytes);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > H3S_REPORT_LIMIT) return NULL;
+    data = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
+    if (data != NULL && !GetTokenInformation(token, kind, data, bytes, &bytes)) {
+        HeapFree(GetProcessHeap(), 0, data); data = NULL;
+    }
+    return data;
+}
+
+static int same_luid(LUID first, LUID second)
+{
+    return first.LowPart == second.LowPart && first.HighPart == second.HighPart;
+}
+
+static int observe_token(HANDLE process, const char *role, const char *phase, int policy)
+{
+    HANDLE token = NULL;
+    TOKEN_USER *user = NULL;
+    TOKEN_GROUPS *groups = NULL, *restricted = NULL;
+    TOKEN_PRIVILEGES *privileges = NULL;
+    TOKEN_MANDATORY_LABEL *label = NULL;
+    TOKEN_STATISTICS statistics;
+    TOKEN_TYPE kind;
+    TOKEN_ELEVATION elevation;
+    TOKEN_ELEVATION_TYPE elevation_type;
+    DWORD length, appcontainer = 0, session = 0, index, integrity, admin_present = 0, dangerous = 0;
+    BYTE admin[SECURITY_MAX_SID_SIZE], digest[32];
+    DWORD admin_size = sizeof(admin);
+    LUID change_notify;
+    LPWSTR user_text = NULL;
+    char user_hex[65];
+    int valid = 0, only_change = 1;
+    const wchar_t *dangerous_names[] = {L"SeDebugPrivilege", L"SeTcbPrivilege", L"SeImpersonatePrivilege",
+        L"SeAssignPrimaryTokenPrivilege", L"SeCreateTokenPrivilege", L"SeBackupPrivilege", L"SeRestorePrivilege",
+        L"SeTakeOwnershipPrivilege", L"SeLoadDriverPrivilege", L"SeRelabelPrivilege"};
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) goto done;
+    user = token_info(token, TokenUser); groups = token_info(token, TokenGroups);
+    restricted = token_info(token, TokenRestrictedSids); privileges = token_info(token, TokenPrivileges);
+    label = token_info(token, TokenIntegrityLevel);
+    if (user == NULL || groups == NULL || restricted == NULL || privileges == NULL || label == NULL
+            || !IsValidSid(user->User.Sid) || !IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) == 0
+            || !GetTokenInformation(token, TokenType, &kind, sizeof(kind), &length)
+            || !GetTokenInformation(token, TokenIsAppContainer, &appcontainer, sizeof(appcontainer), &length)
+            || !GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &length)
+            || !GetTokenInformation(token, TokenElevationType, &elevation_type, sizeof(elevation_type), &length)
+            || !GetTokenInformation(token, TokenSessionId, &session, sizeof(session), &length)
+            || !GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &length)
+            || !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin, &admin_size)
+            || !LookupPrivilegeValueW(NULL, L"SeChangeNotifyPrivilege", &change_notify)
+            || !ConvertSidToStringSidW(user->User.Sid, &user_text)
+            || !lab_sha256(user->User.Sid, GetLengthSid(user->User.Sid), digest)) goto done;
+    integrity = *GetSidSubAuthority(label->Label.Sid, (DWORD)*GetSidSubAuthorityCount(label->Label.Sid) - 1);
+    lab_hex(digest, sizeof(digest), user_hex);
+    for (index = 0; index < groups->GroupCount; ++index) {
+        LPWSTR text = NULL;
+        if (!ConvertSidToStringSidW(groups->Groups[index].Sid, &text)) goto done;
+        if (EqualSid(groups->Groups[index].Sid, admin)) admin_present = 1;
+        h3s_emit("{\"event\":\"h3s_token_group\",\"role\":\"%s\",\"phase\":\"%s\",\"pid\":%lu,\"sid\":\"%S\",\"attributes\":%lu}\n",
+            role, phase, GetProcessId(process), text, groups->Groups[index].Attributes);
+        LocalFree(text);
+    }
+    for (index = 0; index < privileges->PrivilegeCount; ++index) {
+        wchar_t name[128];
+        DWORD count = ARRAYSIZE(name);
+        size_t dangerous_index;
+        if (!LookupPrivilegeNameW(NULL, &privileges->Privileges[index].Luid, name, &count)) goto done;
+        if (!same_luid(privileges->Privileges[index].Luid, change_notify)) only_change = 0;
+        for (dangerous_index = 0; dangerous_index < ARRAYSIZE(dangerous_names); ++dangerous_index)
+            if (wcscmp(name, dangerous_names[dangerous_index]) == 0) ++dangerous;
+        h3s_emit("{\"event\":\"h3s_token_privilege\",\"role\":\"%s\",\"phase\":\"%s\",\"pid\":%lu,\"name\":\"%S\",\"attributes\":%lu}\n",
+            role, phase, GetProcessId(process), name, privileges->Privileges[index].Attributes);
+    }
+    valid = kind == TokenPrimary && appcontainer == 0;
+    if (policy == 0) {
+        valid = valid && elevation.TokenIsElevated && admin_present;
+        if (valid && !CopySid(sizeof(host.ledger.controller_sid), host.ledger.controller_sid, user->User.Sid)) valid = 0;
+    } else if (policy == 1) {
+        valid = valid && EqualSid(user->User.Sid, host.ledger.user_sid) && !admin_present && !dangerous
+            && integrity == SECURITY_MANDATORY_MEDIUM_RID && !elevation.TokenIsElevated
+            && elevation_type == TokenElevationTypeDefault && restricted->GroupCount == 0 && !IsTokenRestricted(token);
+    } else {
+        valid = valid && EqualSid(user->User.Sid, host.ledger.service_sid) && !admin_present && !dangerous
+            && restricted->GroupCount == 0 && !IsTokenRestricted(token) && only_change && privileges->PrivilegeCount == 1;
+    }
+    h3s_emit("{\"event\":\"h3s_token\",\"role\":\"%s\",\"phase\":\"%s\",\"pid\":%lu,"
+        "\"user_sid\":\"%S\",\"user_sid_sha256\":\"%s\",\"primary\":%s,\"appcontainer\":%lu,"
+        "\"integrity_rid\":%lu,\"elevated\":%lu,\"elevation_type\":%u,\"restricted_count\":%lu,"
+        "\"admin_sid_present\":%s,\"dangerous_privilege_count\":%lu,\"privilege_count\":%lu,\"group_count\":%lu,"
+        "\"session_id\":%lu,\"authentication_id\":\"%08lx:%08lx\",\"valid\":%s}\n",
+        role, phase, GetProcessId(process), user_text, user_hex, h3s_bool(kind == TokenPrimary), appcontainer,
+        integrity, elevation.TokenIsElevated, (unsigned int)elevation_type, restricted->GroupCount,
+        h3s_bool(admin_present), dangerous, privileges->PrivilegeCount, groups->GroupCount, session,
+        (DWORD)statistics.AuthenticationId.HighPart, statistics.AuthenticationId.LowPart, h3s_bool(valid));
+done:
+    if (user_text != NULL) LocalFree(user_text);
+    if (user != NULL) HeapFree(GetProcessHeap(), 0, user);
+    if (groups != NULL) HeapFree(GetProcessHeap(), 0, groups);
+    if (restricted != NULL) HeapFree(GetProcessHeap(), 0, restricted);
+    if (privileges != NULL) HeapFree(GetProcessHeap(), 0, privileges);
+    if (label != NULL) HeapFree(GetProcessHeap(), 0, label);
+    if (token != NULL) CloseHandle(token);
+    return valid;
+}
+
+static PSECURITY_DESCRIPTOR descriptor(int directory, DWORD service_mask, DWORD user_mask, int service_object)
+{
+    LPWSTR owner = NULL, service = NULL, user = NULL;
+    wchar_t sddl[2048], ace[512];
+    PSECURITY_DESCRIPTOR result = NULL;
+    const wchar_t *flags = directory ? L"OICI" : L"";
+    DWORD owner_mask = service_object ? SERVICE_ALL_ACCESS : FILE_ALL_ACCESS;
+    if (!ConvertSidToStringSidW(host.ledger.controller_sid, &owner)
+            || FAILED(StringCchPrintfW(sddl, ARRAYSIZE(sddl), L"O:%sD:P(A;%s;0x%08lx;;;SY)(A;%s;0x%08lx;;;%s)",
+                owner, flags, owner_mask, flags, owner_mask, owner))) goto done;
+    if (service_mask) {
+        if (!ConvertSidToStringSidW(host.ledger.service_sid, &service)
+                || FAILED(StringCchPrintfW(ace, ARRAYSIZE(ace), L"(A;%s;0x%08lx;;;%s)", flags, service_mask, service))
+                || FAILED(StringCchCatW(sddl, ARRAYSIZE(sddl), ace))) goto done;
+    }
+    if (user_mask) {
+        if (!ConvertSidToStringSidW(host.ledger.user_sid, &user)
+                || FAILED(StringCchPrintfW(ace, ARRAYSIZE(ace), L"(A;%s;0x%08lx;;;%s)", flags, user_mask, user))
+                || FAILED(StringCchCatW(sddl, ARRAYSIZE(sddl), ace))) goto done;
+    }
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &result, NULL)) result = NULL;
+done:
+    if (owner != NULL) LocalFree(owner);
+    if (service != NULL) LocalFree(service);
+    if (user != NULL) LocalFree(user);
+    return result;
+}
+
+static int expected_sd(PSECURITY_DESCRIPTOR sd, int directory, DWORD service_mask, DWORD user_mask, int service_object)
+{
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    BOOL present, defaulted;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    BYTE system[SECURITY_MAX_SID_SIZE];
+    DWORD system_size = sizeof(system), revision, index, seen = 0;
+    DWORD expected_count = 2u + (service_mask ? 1u : 0u) + (user_mask ? 1u : 0u);
+    BYTE flags = directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
+    DWORD full = service_object ? SERVICE_ALL_ACCESS : FILE_ALL_ACCESS;
+    if (!CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size)
+            || !GetSecurityDescriptorOwner(sd, &owner, &defaulted) || owner == NULL || !EqualSid(owner, host.ledger.controller_sid)
+            || !GetSecurityDescriptorControl(sd, &control, &revision) || !(control & SE_DACL_PROTECTED)
+            || !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || dacl == NULL || dacl->AceCount != expected_count) return 0;
+    for (index = 0; index < dacl->AceCount; ++index) {
+        ACCESS_ALLOWED_ACE *ace;
+        PSID sid;
+        DWORD marker, mask;
+        if (!GetAce(dacl, index, (void **)&ace) || ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || ace->Header.AceFlags != flags) return 0;
+        sid = &ace->SidStart;
+        if (EqualSid(sid, system)) { marker = 1; mask = full; }
+        else if (EqualSid(sid, host.ledger.controller_sid)) { marker = 2; mask = full; }
+        else if (service_mask && EqualSid(sid, host.ledger.service_sid)) { marker = 4; mask = service_mask; }
+        else if (user_mask && EqualSid(sid, host.ledger.user_sid)) { marker = 8; mask = user_mask; }
+        else return 0;
+        if ((seen & marker) || ace->Mask != mask) return 0;
+        seen |= marker;
+    }
+    return seen == (3u | (service_mask ? 4u : 0u) | (user_mask ? 8u : 0u));
+}
+
+static int set_file_sd(const wchar_t *path, int directory, DWORD service_mask, DWORD user_mask)
+{
+    PSECURITY_DESCRIPTOR sd = descriptor(directory, service_mask, user_mask, 0);
+    PACL dacl = NULL;
+    BOOL present, defaulted;
+    DWORD status = ERROR_INVALID_SECURITY_DESCR;
+    if (sd != NULL && GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present)
+        status = SetNamedSecurityInfoW((LPWSTR)path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+            | PROTECTED_DACL_SECURITY_INFORMATION, host.ledger.controller_sid, NULL, dacl, NULL);
+    if (sd != NULL) LocalFree(sd);
+    if (status != ERROR_SUCCESS) SetLastError(status);
+    return status == ERROR_SUCCESS;
+}
+
+static int make_directory(const wchar_t *path, DWORD service_mask, DWORD user_mask)
+{
+    PSECURITY_DESCRIPTOR sd = descriptor(1, service_mask, user_mask, 0);
+    SECURITY_ATTRIBUTES sa;
+    DWORD error;
+    int ok;
+    ZeroMemory(&sa, sizeof(sa)); sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = sd;
+    if (sd == NULL) return 0;
+    ok = CreateDirectoryW(path, &sa) != 0; error = GetLastError(); LocalFree(sd);
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
+static int save_ledger(void)
+{
+    wchar_t temporary[H3S_PATH_CHARS];
+    PSECURITY_DESCRIPTOR sd;
+    DWORD error = ERROR_INVALID_DATA;
+    int ok = 0;
+    sd = descriptor(0, host.ledger.service_sid_known ? FILE_GENERIC_READ : 0, 0, 0);
+    if (sd == NULL || !h3s_join(temporary, host.ledger.root, L"ownership.new")) goto done;
+    if (!h3s_write_new(temporary, &host.ledger, sizeof(host.ledger), sd)) { error = GetLastError(); goto done; }
+    if (!MoveFileExW(temporary, host.ledger_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { error = GetLastError(); goto done; }
+    host.ledger_written = 1; ok = 1;
+done:
+    if (sd != NULL) LocalFree(sd);
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
+static int snapshot_file(const wchar_t *path, const char *object, const char *phase,
+        int directory, DWORD service_mask, DWORD user_mask, FileObservation *out)
+{
+    HANDLE file = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION info;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    char content[65], security[65];
+    int ok = 0;
+    ZeroMemory(out, sizeof(*out));
+    if (!h3s_ordinary(path, 0)) goto done;
+    file = CreateFileW(path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (file == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file, &info)
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            || !!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != !!directory || (!directory && info.nNumberOfLinks != 1)
+            || GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) != ERROR_SUCCESS
+            || !expected_sd(sd, directory, service_mask, user_mask, 0)
+            || !lab_sha256(sd, GetSecurityDescriptorLength(sd), out->security)) goto done;
+    out->volume = info.dwVolumeSerialNumber; out->high = info.nFileIndexHigh; out->low = info.nFileIndexLow;
+    out->directory = (DWORD)directory;
+    CloseHandle(file); file = INVALID_HANDLE_VALUE;
+    if (!directory && !h3s_hash_file(path, out->digest, &out->bytes)) goto done;
+    lab_hex(out->digest, 32, content); lab_hex(out->security, 32, security);
+    h3s_emit("{\"event\":\"h3s_file\",\"phase\":\"%s\",\"object\":\"%s\",\"directory\":%s,"
+        "\"sha256\":\"%s\",\"file_id\":\"%08lx:%08lx:%08lx\",\"security_sha256\":\"%s\","
+        "\"bytes\":%llu,\"expected_acl\":true}\n", phase, object, h3s_bool(directory), content,
+        out->volume, out->high, out->low, security, out->bytes);
+    ok = 1;
+done:
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (sd != NULL) LocalFree(sd);
+    return ok;
+}
+
+static int profile_present(PSID sid, int *present)
+{
+    LPWSTR text = NULL;
+    wchar_t key[320];
+    HKEY opened = NULL;
+    LSTATUS status = ERROR_INVALID_DATA;
+    if (!ConvertSidToStringSidW(sid, &text)
+            || FAILED(StringCchPrintfW(key, ARRAYSIZE(key), L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%s", text))) goto done;
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_64KEY, &opened);
+    if (status == ERROR_FILE_NOT_FOUND) { *present = 0; status = ERROR_SUCCESS; }
+    else if (status == ERROR_SUCCESS) *present = 1;
+done:
+    if (opened != NULL) RegCloseKey(opened);
+    if (text != NULL) LocalFree(text);
+    if (status != ERROR_SUCCESS) SetLastError((DWORD)status);
+    return status == ERROR_SUCCESS;
+}
+
+static int observe_profile(HANDLE process, PSID sid, const char *role)
+{
+    HANDLE token = NULL;
+    wchar_t directory[H3S_PATH_CHARS];
+    DWORD count = ARRAYSIZE(directory);
+    BYTE digest[32];
+    char hex[65];
+    int present = 0, valid = 0, path_observed;
+    DWORD path_error;
+    ZeroMemory(digest, sizeof(digest));
+    if (!profile_present(sid, &present) || !OpenProcessToken(process, TOKEN_QUERY, &token)) goto done;
+    path_observed = GetUserProfileDirectoryW(token, directory, &count) != 0;
+    path_error = path_observed ? ERROR_SUCCESS : GetLastError();
+    if (present && !path_observed) goto done;
+    if (path_observed && !lab_sha256((BYTE *)directory, (ULONG)(wcslen(directory) * sizeof(wchar_t)), digest)) goto done;
+    lab_hex(digest, 32, hex);
+    h3s_emit("{\"event\":\"h3s_profile\",\"role\":\"%s\",\"phase\":\"observed\",\"registry_present\":%s,"
+        "\"path_observed\":%s,\"path_error\":%lu,\"path_sha256_utf16le\":\"%s\"}\n",
+        role, h3s_bool(present), h3s_bool(path_observed), path_error, hex);
+    valid = 1;
+done:
+    if (token != NULL) CloseHandle(token);
+    return valid;
+}
+
+static int lookup_sid(const wchar_t *name, BYTE sid[SECURITY_MAX_SID_SIZE])
+{
+    wchar_t domain[256];
+    DWORD bytes = SECURITY_MAX_SID_SIZE, characters = ARRAYSIZE(domain);
+    SID_NAME_USE use;
+    return LookupAccountNameW(NULL, name, sid, &bytes, domain, &characters, &use)
+        && IsValidSid(sid) && bytes <= SECURITY_MAX_SID_SIZE;
+}
+
+static int make_account(void)
+{
+    USER_INFO_1 account;
+    USER_INFO_23 *readback = NULL;
+    LOCALGROUP_MEMBERS_INFO_0 member;
+    BYTE random[32], users_sid[SECURITY_MAX_SID_SIZE];
+    char hex[65];
+    wchar_t users_name[256], domain[256];
+    DWORD index, parameter = 0, bytes = sizeof(users_sid), name_count = ARRAYSIZE(users_name), domain_count = ARRAYSIZE(domain);
+    SID_NAME_USE use;
+    NET_API_STATUS status;
+    int present = 0, ok = 0;
+    LPWSTR sid_text = NULL;
+    BYTE sid_digest[32];
+    char sid_hex[65];
+    if (!lab_random(random, sizeof(random))) return 0;
+    lab_hex(random, sizeof(random), hex); SecureZeroMemory(random, sizeof(random));
+    if (FAILED(StringCchCopyW(host.password, ARRAYSIZE(host.password), L"Aa9!"))) return 0;
+    for (index = 0; index < 64; ++index) host.password[index + 4] = (wchar_t)hex[index];
+    host.password[68] = L'\0'; SecureZeroMemory(hex, sizeof(hex));
+    ZeroMemory(&account, sizeof(account));
+    account.usri1_name = host.ledger.user; account.usri1_password = host.password;
+    account.usri1_priv = USER_PRIV_USER; account.usri1_flags = UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD;
+    account.usri1_comment = host.comment;
+    status = NetUserAdd(NULL, 1, (BYTE *)&account, &parameter);
+    if (status != NERR_Success) { h3s_error("controller", "NET_USER_ADD", status); SetLastError(status); return 0; }
+    host.ledger.account_created = 1;
+    if (!save_ledger()) return 0;
+    status = NetUserGetInfo(NULL, host.ledger.user, 23, (BYTE **)&readback);
+    if (status != NERR_Success) { SetLastError(status); goto done; }
+    if (readback->usri23_comment == NULL || wcscmp(readback->usri23_comment, host.comment) != 0
+            || !CopySid(sizeof(host.ledger.user_sid), host.ledger.user_sid, readback->usri23_user_sid)) goto done;
+    host.ledger.user_sid_known = 1;
+    if (!CreateWellKnownSid(WinBuiltinUsersSid, NULL, users_sid, &bytes)
+            || !LookupAccountSidW(NULL, users_sid, users_name, &name_count, domain, &domain_count, &use)) goto done;
+    member.lgrmi0_sid = host.ledger.user_sid;
+    status = NetLocalGroupAddMembers(NULL, users_name, 0, (BYTE *)&member, 1);
+    if (status != NERR_Success && status != ERROR_MEMBER_IN_ALIAS) { SetLastError(status); goto done; }
+    if (!profile_present(host.ledger.user_sid, &present) || present) { SetLastError(ERROR_ALREADY_EXISTS); goto done; }
+    host.ledger.user_profile_absent_before = 1;
+    if (!save_ledger()) goto done;
+    if (!ConvertSidToStringSidW(host.ledger.user_sid, &sid_text)
+            || !lab_sha256(host.ledger.user_sid, GetLengthSid(host.ledger.user_sid), sid_digest)) goto done;
+    lab_hex(sid_digest, 32, sid_hex);
+    h3s_emit("{\"event\":\"h3s_account\",\"name\":\"%S\",\"created\":true,\"comment_nonce_match\":true,"
+        "\"profile_absent_before\":true,\"users_membership\":true,\"user_sid\":\"%S\",\"user_sid_sha256\":\"%s\"}\n",
+        host.ledger.user, sid_text, sid_hex);
+    ok = 1;
+done:
+    if (readback != NULL) NetApiBufferFree(readback);
+    if (sid_text != NULL) LocalFree(sid_text);
+    return ok;
+}
+
+static int service_command(void)
+{
+    const wchar_t *args[] = {L"--service", host.ledger_path};
+    return h3s_command(host.command, ARRAYSIZE(host.command), host.service_image, args, ARRAYSIZE(args));
+}
+
+static int create_service(void)
+{
+    SERVICE_SID_INFO sid_info;
+    SERVICE_REQUIRED_PRIVILEGES_INFOW required;
+    SERVICE_FAILURE_ACTIONSW failures;
+    SERVICE_FAILURE_ACTIONS_FLAG flag;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PACL dacl = NULL;
+    BOOL present_dacl, defaulted;
+    DWORD security_status;
+    wchar_t privileges[] = L"SeChangeNotifyPrivilege\0";
+    wchar_t display[100];
+    int present = 0, ok = 0;
+    if (!service_command() || FAILED(StringCchPrintfW(display, ARRAYSIZE(display), L"H3 R7B1-b owned %S", host.ledger.nonce))) return 0;
+    host.scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (host.scm == NULL) return 0;
+    host.service = CreateServiceW(host.scm, host.ledger.service, display, SERVICE_ALL_ACCESS,
+        SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, host.command,
+        NULL, NULL, NULL, host.account, NULL);
+    if (host.service == NULL) return 0;
+    host.ledger.service_created = 1;
+    if (!save_ledger() || !lookup_sid(host.account, host.ledger.service_sid)) return 0;
+    host.ledger.service_sid_known = 1;
+    if (!profile_present(host.ledger.service_sid, &present) || present) { SetLastError(ERROR_ALREADY_EXISTS); return 0; }
+    host.ledger.service_profile_absent_before = 1;
+    if (!save_ledger()) return 0;
+    sid_info.dwServiceSidType = SERVICE_SID_TYPE_UNRESTRICTED;
+    required.pmszRequiredPrivileges = privileges;
+    ZeroMemory(&failures, sizeof(failures)); ZeroMemory(&flag, sizeof(flag));
+    if (!ChangeServiceConfig2W(host.service, SERVICE_CONFIG_SERVICE_SID_INFO, &sid_info)
+            || !ChangeServiceConfig2W(host.service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &required)
+            || !ChangeServiceConfig2W(host.service, SERVICE_CONFIG_FAILURE_ACTIONS, &failures)
+            || !ChangeServiceConfig2W(host.service, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &flag)) return 0;
+    sd = descriptor(0, 0, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | READ_CONTROL, 1);
+    if (sd == NULL || !GetSecurityDescriptorDacl(sd, &present_dacl, &dacl, &defaulted) || !present_dacl) goto done;
+    security_status = SetNamedSecurityInfoW(host.ledger.service, SE_SERVICE,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        host.ledger.controller_sid, NULL, dacl, NULL);
+    if (security_status != ERROR_SUCCESS) { SetLastError(security_status); goto done; }
+    ok = 1;
+done:
+    if (sd != NULL) LocalFree(sd);
+    return ok;
+}
+
+static int service_configuration(const char *phase, int establish)
+{
+    BYTE config_buffer[8192], privileges_buffer[1024], sid_buffer[128], failures_buffer[1024], security_buffer[4096];
+    QUERY_SERVICE_CONFIGW *configuration = (QUERY_SERVICE_CONFIGW *)config_buffer;
+    SERVICE_REQUIRED_PRIVILEGES_INFOW *privileges = (SERVICE_REQUIRED_PRIVILEGES_INFOW *)privileges_buffer;
+    SERVICE_SID_INFO *sid = (SERVICE_SID_INFO *)sid_buffer;
+    SERVICE_FAILURE_ACTIONSW *failures = (SERVICE_FAILURE_ACTIONSW *)failures_buffer;
+    DWORD needed;
+    BYTE security[32], image[32];
+    char security_hex[65], image_hex[65], sid_hex[65], start_hex[65];
+    BYTE sid_digest[32], start_digest[32];
+    LPWSTR sid_text = NULL;
+    int valid;
+    if (!QueryServiceConfigW(host.service, configuration, sizeof(config_buffer), &needed)
+            || !QueryServiceConfig2W(host.service, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, privileges_buffer, sizeof(privileges_buffer), &needed)
+            || !QueryServiceConfig2W(host.service, SERVICE_CONFIG_SERVICE_SID_INFO, sid_buffer, sizeof(sid_buffer), &needed)
+            || !QueryServiceConfig2W(host.service, SERVICE_CONFIG_FAILURE_ACTIONS, failures_buffer, sizeof(failures_buffer), &needed)
+            || !QueryServiceObjectSecurity(host.service, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                (PSECURITY_DESCRIPTOR)security_buffer, sizeof(security_buffer), &needed)) return 0;
+    valid = configuration->dwServiceType == SERVICE_WIN32_OWN_PROCESS && configuration->dwStartType == SERVICE_DEMAND_START
+        && configuration->dwErrorControl == SERVICE_ERROR_NORMAL && _wcsicmp(configuration->lpServiceStartName, host.account) == 0
+        && wcscmp(configuration->lpBinaryPathName, host.command) == 0 && sid->dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED
+        && privileges->pmszRequiredPrivileges != NULL && wcscmp(privileges->pmszRequiredPrivileges, L"SeChangeNotifyPrivilege") == 0
+        && privileges->pmszRequiredPrivileges[wcslen(L"SeChangeNotifyPrivilege") + 1] == L'\0'
+        && failures->cActions == 0 && (failures->lpCommand == NULL || failures->lpCommand[0] == L'\0')
+        && expected_sd((PSECURITY_DESCRIPTOR)security_buffer, 0, 0, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | READ_CONTROL, 1);
+    if (!valid || !lab_sha256(security_buffer, GetSecurityDescriptorLength((PSECURITY_DESCRIPTOR)security_buffer), security)
+            || !lab_sha256((BYTE *)configuration->lpBinaryPathName, (ULONG)(wcslen(configuration->lpBinaryPathName) * sizeof(wchar_t)), image)) return 0;
+    if (establish) { memcpy(host.service_security, security, 32); memcpy(host.service_config, image, 32); }
+    else valid = memcmp(host.service_security, security, 32) == 0 && memcmp(host.service_config, image, 32) == 0;
+    lab_hex(security, 32, security_hex); lab_hex(image, 32, image_hex);
+    if (!ConvertSidToStringSidW(host.ledger.service_sid, &sid_text)) return 0;
+    if (!lab_sha256(host.ledger.service_sid, GetLengthSid(host.ledger.service_sid), sid_digest)
+            || !lab_sha256((BYTE *)configuration->lpServiceStartName,
+                (ULONG)(wcslen(configuration->lpServiceStartName) * sizeof(wchar_t)), start_digest)) { LocalFree(sid_text); return 0; }
+    lab_hex(sid_digest, 32, sid_hex); lab_hex(start_digest, 32, start_hex);
+    h3s_emit("{\"event\":\"h3s_service_config\",\"phase\":\"%s\",\"name\":\"%S\",\"account\":\"NT SERVICE\\\\%S\","
+        "\"service_type\":%lu,\"start_type\":%lu,\"sid_type\":%lu,\"required_privileges\":\"SeChangeNotifyPrivilege\","
+        "\"recovery_action_count\":%lu,\"binary_path_sha256_utf16le\":\"%s\",\"security_sha256\":\"%s\","
+        "\"service_sid\":\"%S\",\"service_sid_sha256\":\"%s\",\"start_name_sha256_utf16le\":\"%s\",\"valid\":%s}\n",
+        phase, host.ledger.service, host.ledger.service, configuration->dwServiceType, configuration->dwStartType,
+        sid->dwServiceSidType, failures->cActions, image_hex, security_hex, sid_text, sid_hex, start_hex, h3s_bool(valid));
+    LocalFree(sid_text);
+    return valid;
+}
+
+static int private_ui(void)
+{
+    LPWSTR owner = NULL, user = NULL;
+    wchar_t name[80], sddl[1024];
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    DWORD error = ERROR_INVALID_DATA;
+    int ok = 0;
+    host.original_station = GetProcessWindowStation();
+    host.original_desktop = GetThreadDesktop(GetCurrentThreadId());
+    if (host.original_station == NULL || host.original_desktop == NULL
+            || !ConvertSidToStringSidW(host.ledger.controller_sid, &owner) || !ConvertSidToStringSidW(host.ledger.user_sid, &user)
+            || FAILED(StringCchPrintfW(name, ARRAYSIZE(name), L"H3b_%S", host.ledger.nonce))
+            || FAILED(StringCchPrintfW(sddl, ARRAYSIZE(sddl), L"O:%sD:P(A;;GA;;;SY)(A;;GA;;;%s)(A;;GA;;;%s)", owner, owner, user))
+            || !ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) goto done;
+    ZeroMemory(&sa, sizeof(sa)); sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = sd;
+    host.station = CreateWindowStationW(name, CWF_CREATE_ONLY, WINSTA_ALL_ACCESS, &sa);
+    if (host.station == NULL) { error = GetLastError(); goto done; }
+    if (!SetProcessWindowStation(host.station)) { error = GetLastError(); goto done; }
+    host.ui_restored = 0;
+    host.desktop = CreateDesktopW(L"Lab", NULL, NULL, 0, DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_ENUMERATE
+        | DESKTOP_HOOKCONTROL | DESKTOP_JOURNALPLAYBACK | DESKTOP_JOURNALRECORD | DESKTOP_READOBJECTS
+        | DESKTOP_SWITCHDESKTOP | DESKTOP_WRITEOBJECTS | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE, &sa);
+    if (host.desktop == NULL) { error = GetLastError(); goto done; }
+    if (!SetProcessWindowStation(host.original_station) || !SetThreadDesktop(host.original_desktop)) { error = GetLastError(); goto done; }
+    host.ui_restored = GetProcessWindowStation() == host.original_station && GetThreadDesktop(GetCurrentThreadId()) == host.original_desktop;
+    if (!host.ui_restored || FAILED(StringCchPrintfW(host.desktop_name, ARRAYSIZE(host.desktop_name), L"%s\\Lab", name))) goto done;
+    h3s_emit("{\"event\":\"h3s_private_ui\",\"station_created_only\":true,\"explicit_acl\":true,\"controller_restored\":true}\n");
+    ok = 1;
+done:
+    if (!host.ui_restored && host.original_station != NULL && host.original_desktop != NULL) {
+        int restored_station = SetProcessWindowStation(host.original_station) != 0;
+        int restored_desktop = restored_station && SetThreadDesktop(host.original_desktop) != 0;
+        host.ui_restored = restored_desktop && restored_station
+            && GetProcessWindowStation() == host.original_station && GetThreadDesktop(GetCurrentThreadId()) == host.original_desktop;
+    }
+    if (owner != NULL) LocalFree(owner);
+    if (user != NULL) LocalFree(user);
+    if (sd != NULL) LocalFree(sd);
+    if (!ok) { h3s_error("controller", "PRIVATE_UI", error); SetLastError(error); }
+    return ok;
+}
+
+static int copy_receipt(const wchar_t *source, const wchar_t *name, DWORD limit,
+        const char *phase, DWORD pid, int report)
+{
+    wchar_t target[H3S_PATH_CHARS];
+    DWORD length;
+    BYTE *data = NULL, digest[32];
+    char hex[65], expected_phase[64], expected_pid[64], expected_count[64];
+    char *summary;
+    int valid = 1, ok = 0;
+    unsigned int count = strcmp(phase, "artifacts") == 0 ? 35u : strcmp(phase, "pin") == 0 ? 5u : 45u;
+    data = h3s_read(source, limit, &length);
+    if (data == NULL || !h3s_join(target, host.ledger.evidence, name) || !lab_sha256(data, length, digest)) goto done;
+    if (report) {
+        summary = strstr((char *)data, "\"event\":\"probe_summary\"");
+        if (FAILED(StringCchPrintfA(expected_phase, ARRAYSIZE(expected_phase), "\"phase\":\"%s\"", phase))
+                || FAILED(StringCchPrintfA(expected_pid, ARRAYSIZE(expected_pid), "\"pid\":%lu", pid))
+                || FAILED(StringCchPrintfA(expected_count, ARRAYSIZE(expected_count), "\"fixed_rights_passed\":%u", count))) goto done;
+        valid = length != 0 && memchr(data, 0, length) == NULL && summary != NULL
+            && strstr(summary, "\"status\":\"PASS\"") != NULL && strstr(summary, "\"actor\":\"standard\"") != NULL
+            && strstr(summary, expected_phase) != NULL && strstr(summary, expected_pid) != NULL && strstr(summary, expected_count) != NULL;
+    }
+    if (!h3s_write_new(target, data, length, NULL)) goto done;
+    lab_hex(digest, 32, hex);
+    h3s_emit("{\"event\":\"%s\",\"actor\":\"standard\",\"phase\":\"%s\",\"pid\":%lu,"
+        "\"source_report\":\"%S\",\"bytes\":%lu,\"sha256\":\"%s\",\"copied\":true,\"valid\":%s}\n",
+        report ? "h3s_report" : "h3s_log", phase, pid, name, length, hex, h3s_bool(valid));
+    if (report) ++host.reports;
+    ok = valid;
+done:
+    if (data != NULL) HeapFree(GetProcessHeap(), 0, data);
+    return ok;
+}
+
+static int check_control(const char *phase, DWORD pid)
+{
+    wchar_t name[80], path[H3S_PATH_CHARS];
+    BYTE *data = NULL, digest[32];
+    DWORD length;
+    char hex[65];
+    int valid = 0;
+    if (FAILED(StringCchPrintfW(name, ARRAYSIZE(name), L"%S.bin", phase)) || !h3s_join(path, host.ledger.control, name)) return 0;
+    data = h3s_read(path, H3S_CONTROL_BYTES, &length);
+    if (data == NULL || length != H3S_CONTROL_BYTES || memcmp(data, h3s_control, H3S_CONTROL_BYTES) != 0
+            || !lab_sha256(data, length, digest)) goto done;
+    lab_hex(digest, 32, hex);
+    h3s_emit("{\"event\":\"h3s_control\",\"actor\":\"standard\",\"phase\":\"%s\",\"pid\":%lu,"
+        "\"source_report\":\"nonadmin-%s.ndjson\",\"bytes\":%u,\"sha256\":\"%s\",\"match\":true}\n",
+        phase, pid, phase, H3S_CONTROL_BYTES, hex);
+    ++host.controls; valid = 1;
+done:
+    if (data != NULL) HeapFree(GetProcessHeap(), 0, data);
+    return valid;
+}
+
+static int probe_phase(const char *phase)
+{
+    PROCESS_INFORMATION process;
+    STARTUPINFOW startup;
+    const wchar_t *arguments[10];
+    wchar_t phase_w[32], report_name[80], report[H3S_PATH_CHARS], command[H3S_COMMAND_CHARS], pids[4][32];
+    DWORD index, exit_code = 99, wait, error = ERROR_INVALID_DATA;
+    const char *stage = "PROBE_ARGUMENTS";
+    int ok = 0, resumed = 0, saved = 0, report_valid, control_valid;
+    ZeroMemory(&process, sizeof(process)); ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup); startup.lpDesktop = host.desktop_name;
+    if (!remaining(1) || FAILED(StringCchPrintfW(phase_w, ARRAYSIZE(phase_w), L"%S", phase))
+            || FAILED(StringCchPrintfW(report_name, ARRAYSIZE(report_name), L"nonadmin-%S.ndjson", phase))
+            || !h3s_join(report, host.ledger.control, report_name)) goto done;
+    for (index = 0; index < 4; ++index)
+        if (FAILED(StringCchPrintfW(pids[index], ARRAYSIZE(pids[index]), L"%lu", host.targets[index].pid))) goto done;
+    arguments[0] = L"--probe"; arguments[1] = phase_w; arguments[2] = host.ledger.root;
+    arguments[3] = host.ledger.control; arguments[4] = host.ledger.service; arguments[5] = report;
+    for (index = 0; index < 4; ++index) arguments[index + 6] = pids[index];
+    if (!h3s_command(command, ARRAYSIZE(command), host.probe, arguments, ARRAYSIZE(arguments))) goto done;
+    stage = "PROBE_LAUNCH_JOURNAL";
+    host.ledger.standard_launch_in_progress = 1;
+    if (!save_ledger()) { error = GetLastError(); goto done; }
+    stage = "PROBE_CREATE_WITH_LOGON";
+    if (!CreateProcessWithLogonW(host.ledger.user, L".", host.password, 0, host.probe, command,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            host.environment, host.launch, &startup, &process)) { error = GetLastError(); goto done; }
+    if (strcmp(phase, "processes") == 0) SecureZeroMemory(host.password, sizeof(host.password));
+    stage = "PROBE_ASSIGN_JOB";
+    if (!AssignProcessToJobObject(host.job, process.hProcess)) { error = GetLastError(); goto done; }
+    stage = "PROBE_TOKEN";
+    if (!observe_token(process.hProcess, "standard", phase, 1) || !observe_profile(process.hProcess, host.ledger.user_sid, "standard")) goto done;
+    stage = "PROBE_RESUME";
+    if (ResumeThread(process.hThread) != 1) { error = GetLastError(); goto done; }
+    resumed = 1;
+    stage = "PROBE_WAIT";
+    wait = WaitForSingleObject(process.hProcess, remaining(10000));
+    if (wait != WAIT_OBJECT_0) { error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError(); goto done; }
+    if (!GetExitCodeProcess(process.hProcess, &exit_code)) { error = GetLastError(); goto done; }
+    saved = 1;
+    report_valid = copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process.dwProcessId, 1);
+    control_valid = check_control(phase, process.dwProcessId);
+    stage = "PROBE_RECEIPT"; error = ERROR_INVALID_DATA;
+    if (exit_code != 0 || !report_valid || !control_valid) goto done;
+    host.probes_passed |= strcmp(phase, "artifacts") == 0 ? 1u : strcmp(phase, "pin") == 0 ? 2u : 4u;
+    ok = 1;
+done:
+    if (!ok) h3s_error("controller", stage, error);
+    if (process.hProcess != NULL) {
+        if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) {
+            (void)TerminateProcess(process.hProcess, 94);
+            if (WaitForSingleObject(process.hProcess, 2000) != WAIT_OBJECT_0) { host.child_cleanup_failed = 1; ok = 0; }
+        }
+        if (resumed && !saved && WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0)
+            (void)copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process.dwProcessId, 1);
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) host.ledger.standard_launch_in_progress = 0;
+        CloseHandle(process.hThread); CloseHandle(process.hProcess);
+    } else host.ledger.standard_launch_in_progress = 0;
+    if (!host.ledger.standard_launch_in_progress && host.ledger_written && !save_ledger()) {
+        error = GetLastError();
+        h3s_error("controller", "PROBE_LAUNCH_JOURNAL_CLEAR", error);
+        ok = 0;
+    }
+    h3s_emit("{\"event\":\"h3s_probe_exit\",\"actor\":\"standard\",\"phase\":\"%s\",\"pid\":%lu,\"exit_code\":%lu,\"valid\":%s}\n",
+        phase, process.dwProcessId, exit_code, h3s_bool(ok));
+    if (!ok) SetLastError(error);
+    return ok;
+}
+
+static int ancestry(void)
+{
+    wchar_t path[H3S_PATH_CHARS];
+    BYTE digest[32];
+    char hex[65];
+    wchar_t *slash;
+    if (FAILED(StringCchCopyW(path, ARRAYSIZE(path), host.ledger.root))) return 0;
+    while (wcslen(path) > 3) {
+        slash = wcsrchr(path, L'\\');
+        if (slash == NULL) return 0;
+        if (slash == path + 2) path[3] = L'\0'; else *slash = L'\0';
+        if (++host.ancestors > H3S_MAX_ANCESTORS || !h3s_ordinary(path, 0)
+                || !(GetFileAttributesW(path) & FILE_ATTRIBUTE_DIRECTORY)
+                || !lab_sha256((BYTE *)path, (ULONG)(wcslen(path) * sizeof(wchar_t)), digest)) return 0;
+        lab_hex(digest, 32, hex);
+        h3s_emit("{\"event\":\"h3s_ancestor\",\"depth\":%lu,\"path_sha256_utf16le\":\"%s\",\"ordinary_directory\":true}\n", host.ancestors, hex);
+    }
+    return host.ancestors != 0;
+}
+
+static int process_snapshot(ProcessObservation *process, const char *object, const char *phase, int establish)
+{
+    wchar_t image[H3S_PATH_CHARS];
+    DWORD count = ARRAYSIZE(image);
+    FILETIME creation, exit_time, kernel, user;
+    BYTE digest[32], security[32];
+    ULONGLONG bytes;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    char image_hex[65], security_hex[65];
+    int valid = 0;
+    if (process->process == NULL || WaitForSingleObject(process->process, 0) != WAIT_TIMEOUT
+            || GetProcessId(process->process) != process->pid
+            || !QueryFullProcessImageNameW(process->process, 0, image, &count) || _wcsicmp(image, process->image) != 0
+            || !h3s_ordinary(image, 0) || !h3s_hash_file(image, digest, &bytes)
+            || !GetProcessTimes(process->process, &creation, &exit_time, &kernel, &user)
+            || GetSecurityInfo(process->process, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd) != ERROR_SUCCESS
+            || !lab_sha256(sd, GetSecurityDescriptorLength(sd), security)) goto done;
+    if (establish) { memcpy(process->image_hash, digest, 32); memcpy(process->security_hash, security, 32); process->creation = creation; valid = 1; }
+    else valid = CompareFileTime(&creation, &process->creation) == 0 && memcmp(digest, process->image_hash, 32) == 0
+        && memcmp(security, process->security_hash, 32) == 0;
+    lab_hex(digest, 32, image_hex); lab_hex(security, 32, security_hex);
+    h3s_emit("{\"event\":\"h3s_process\",\"phase\":\"%s\",\"object\":\"%s\",\"pid\":%lu,"
+        "\"image_sha256\":\"%s\",\"creation_time\":\"%08lx:%08lx\",\"security_sha256\":\"%s\","
+        "\"alive\":true,\"identity_match\":%s,\"suspended\":%s}\n", phase, object, process->pid,
+        image_hex, creation.dwHighDateTime, creation.dwLowDateTime, security_hex, h3s_bool(valid), h3s_bool(process->suspended));
+done:
+    if (sd != NULL) LocalFree(sd);
+    return valid;
+}
+
+static int bind_child(ProcessObservation *child, const H3sFrame *reply, const wchar_t *image, const char *role)
+{
+    int valid = 0;
+    if (!reply->pid || !reply->tid || !reply->process_handle || !reply->thread_handle
+            || FAILED(StringCchCopyW(child->image, ARRAYSIZE(child->image), image))) return 0;
+    if (!DuplicateHandle(host.targets[1].process, (HANDLE)(ULONG_PTR)reply->process_handle, GetCurrentProcess(),
+            &child->process, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL, FALSE, 0)) return 0;
+    if (!DuplicateHandle(host.targets[1].process, (HANDLE)(ULONG_PTR)reply->thread_handle, GetCurrentProcess(),
+            &child->thread, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) return 0;
+    child->pid = GetProcessId(child->process);
+    child->suspended = 1;
+    valid = child->pid == reply->pid && GetThreadId(child->thread) == reply->tid
+        && GetProcessIdOfThread(child->thread) == child->pid && WaitForSingleObject(child->process, 0) == WAIT_TIMEOUT
+        && observe_token(child->process, role, "bound", 2) && process_snapshot(child, role, "bound", 1);
+    h3s_emit("{\"event\":\"h3s_child_binding\",\"role\":\"%s\",\"wrapper_pid\":%lu,\"pid\":%lu,\"tid\":%lu,"
+        "\"original_handles_duplicated\":true,\"valid\":%s}\n", role, host.targets[1].pid, child->pid, reply->tid, h3s_bool(valid));
+    return valid;
+}
+
+static int exchange(DWORD request_type, DWORD response_type, H3sFrame *reply, DWORD wait)
+{
+    H3sFrame request;
+    h3s_frame(&request, request_type, &host.ledger);
+    if (!h3s_pipe_transfer(host.pipe, &request, 1, remaining(5000))
+            || !h3s_pipe_transfer(host.pipe, reply, 0, remaining(wait))) return 0;
+    if (!h3s_frame_valid(reply, &host.ledger) || reply->type != response_type || reply->status != 0) {
+        SetLastError(ERROR_INVALID_DATA); return 0;
+    }
+    return 1;
+}
+
+static int start_and_bind_service(void)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_ATTRIBUTES sa;
+    OVERLAPPED operation;
+    SERVICE_STATUS_PROCESS status;
+    H3sFrame hello;
+    DWORD error = ERROR_INVALID_DATA, transferred = 0, bytes, client_pid, wait;
+    ULONGLONG deadline;
+    BOOL connected;
+    int ok = 0, pending = 0;
+    const char *stage = "PIPE_DESCRIPTOR";
+    /* Precise read/write bits avoid granting FILE_CREATE_PIPE_INSTANCE. */
+    sd = descriptor(0, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, 0);
+    ZeroMemory(&sa, sizeof(sa)); sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = sd;
+    ZeroMemory(&operation, sizeof(operation));
+    if (sd == NULL) goto done;
+    stage = "PIPE_CREATE";
+    host.pipe = CreateNamedPipeW(host.ledger.pipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+        sizeof(H3sFrame) * 2u, sizeof(H3sFrame) * 2u, 0, &sa);
+    if (host.pipe == INVALID_HANDLE_VALUE) { error = GetLastError(); goto done; }
+    operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (operation.hEvent == NULL) { error = GetLastError(); goto done; }
+    stage = "PIPE_CONNECT";
+    connected = ConnectNamedPipe(host.pipe, &operation);
+    error = connected ? ERROR_SUCCESS : GetLastError();
+    if (!connected && error != ERROR_IO_PENDING && error != ERROR_PIPE_CONNECTED) goto done;
+    pending = !connected && error == ERROR_IO_PENDING;
+    stage = "SCM_START";
+    host.ledger.service_start_attempted = 1;
+    if (!save_ledger()) { error = GetLastError(); goto done; }
+    if (!StartServiceW(host.service, 0, NULL)) { error = GetLastError(); goto done; }
+    if (pending) {
+        stage = "PIPE_CONNECT_WAIT";
+        wait = WaitForSingleObject(operation.hEvent, remaining(12000));
+        if (wait != WAIT_OBJECT_0) { error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError(); goto done; }
+        if (!GetOverlappedResult(host.pipe, &operation, &transferred, FALSE)) { error = GetLastError(); goto done; }
+        pending = 0;
+    }
+    stage = "SCM_RUNNING"; deadline = GetTickCount64() + remaining(5000);
+    ZeroMemory(&status, sizeof(status));
+    do {
+        if (!QueryServiceStatusEx(host.service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &bytes)) { error = GetLastError(); goto done; }
+        if (status.dwCurrentState == SERVICE_RUNNING) break;
+        if (status.dwCurrentState == SERVICE_STOPPED) { error = status.dwWin32ExitCode; goto done; }
+        Sleep(10);
+    } while (GetTickCount64() < deadline);
+    if (status.dwCurrentState != SERVICE_RUNNING) { error = ERROR_TIMEOUT; goto done; }
+    stage = "PIPE_CLIENT_PID";
+    if (!GetNamedPipeClientProcessId(host.pipe, &client_pid)) { error = GetLastError(); goto done; }
+    if (!client_pid || client_pid != status.dwProcessId) { error = ERROR_INVALID_DATA; goto done; }
+    host.targets[1].pid = client_pid;
+    if (FAILED(StringCchCopyW(host.targets[1].image, ARRAYSIZE(host.targets[1].image), host.service_image))) goto done;
+    stage = "SCM_PROCESS_OPEN";
+    host.targets[1].process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE | READ_CONTROL | PROCESS_TERMINATE, FALSE, client_pid);
+    if (host.targets[1].process == NULL) { error = GetLastError(); goto done; }
+    stage = "SCM_PROCESS_BIND";
+    if (!observe_token(host.targets[1].process, "service", "bound", 2)
+            || !process_snapshot(&host.targets[1], "service", "bound", 1)
+            || !observe_profile(host.targets[1].process, host.ledger.service_sid, "service")) goto done;
+    stage = "PIPE_HELLO";
+    if (!h3s_pipe_transfer(host.pipe, &hello, 0, remaining(5000))) { error = GetLastError(); goto done; }
+    if (!h3s_frame_valid(&hello, &host.ledger) || hello.type != H3S_HELLO || hello.pid != client_pid || hello.status) goto done;
+    h3s_emit("{\"event\":\"h3s_service_binding\",\"service_pid\":%lu,\"pipe_client_pid\":%lu,"
+        "\"scm_state\":%lu,\"first_pipe_instance\":true,\"remote_clients_rejected\":true,\"valid\":true}\n",
+        status.dwProcessId, client_pid, status.dwCurrentState);
+    ok = 1;
+done:
+    if (pending && host.pipe != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(host.pipe, &operation); (void)GetOverlappedResult(host.pipe, &operation, &transferred, TRUE);
+    }
+    if (operation.hEvent != NULL) CloseHandle(operation.hEvent);
+    if (sd != NULL) LocalFree(sd);
+    if (!ok) { h3s_error("controller", stage, error); SetLastError(error); }
+    return ok;
+}
+
+static int wait_ready(void)
+{
+    wchar_t path[H3S_PATH_CHARS];
+    ULONGLONG deadline = GetTickCount64() + remaining(5000);
+    if (!h3s_join(path, host.run, L"broker.stdout.log")) return 0;
+    while (GetTickCount64() < deadline && WaitForSingleObject(host.targets[2].process, 0) == WAIT_TIMEOUT) {
+        DWORD length;
+        BYTE *data = h3s_read(path, H3S_LOG_LIMIT, &length);
+        if (data != NULL) {
+            int ready = memchr(data, 0, length) == NULL && strstr((char *)data, "\"event\":\"ready\"") != NULL;
+            HeapFree(GetProcessHeap(), 0, data);
+            if (ready) return 1;
+        }
+        Sleep(10);
+    }
+    SetLastError(ERROR_TIMEOUT); return 0;
+}
+
+static int valid_public_pin(void)
+{
+    DWORD length;
+    BYTE *data = h3s_read(host.pin, LAB_PUBLIC_BYTES, &length);
+    BCRYPT_ECCKEY_BLOB header;
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    int valid = 0;
+    if (data == NULL || length != LAB_PUBLIC_BYTES) goto done;
+    memcpy(&header, data, sizeof(header));
+    if (header.dwMagic != BCRYPT_ECDSA_PUBLIC_P256_MAGIC || header.cbKey != 32
+            || BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) < 0
+            || BCryptImportKeyPair(algorithm, NULL, BCRYPT_ECCPUBLIC_BLOB, &key, data, length, 0) < 0) goto done;
+    valid = 1;
+done:
+    if (key != NULL) BCryptDestroyKey(key);
+    if (algorithm != NULL) BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (data != NULL) HeapFree(GetProcessHeap(), 0, data);
+    return valid;
+}
+
+static int unrelated_pin(void)
+{
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_KEY_HANDLE key = NULL;
+    BYTE public_key[LAB_PUBLIC_BYTES], actual_hash[32], unrelated_hash[32];
+    DWORD written = 0;
+    ULONGLONG bytes;
+    wchar_t path[H3S_PATH_CHARS];
+    PSECURITY_DESCRIPTOR sd = NULL;
+    char actual_hex[65], unrelated_hex[65];
+    int valid = 0;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) < 0
+            || BCryptGenerateKeyPair(algorithm, &key, 256, 0) < 0 || BCryptFinalizeKeyPair(key, 0) < 0
+            || BCryptExportKey(key, NULL, BCRYPT_ECCPUBLIC_BLOB, public_key, sizeof(public_key), &written, 0) < 0
+            || written != LAB_PUBLIC_BYTES || !h3s_hash_file(host.pin, actual_hash, &bytes)
+            || bytes != LAB_PUBLIC_BYTES || !lab_sha256(public_key, sizeof(public_key), unrelated_hash)
+            || memcmp(actual_hash, unrelated_hash, 32) == 0 || !h3s_join(path, host.data, L"wrong-pin.bin")) goto done;
+    sd = descriptor(0, public_access, public_access, 0);
+    if (sd == NULL || !h3s_write_new(path, public_key, sizeof(public_key), sd)) goto done;
+    lab_hex(actual_hash, 32, actual_hex); lab_hex(unrelated_hash, 32, unrelated_hex);
+    h3s_emit("{\"event\":\"h3s_wrong_pin\",\"bytes\":%u,\"actual_pin_sha256\":\"%s\",\"wrong_pin_sha256\":\"%s\","
+        "\"valid_p256_public_blob\":true,\"unrelated\":true}\n", LAB_PUBLIC_BYTES, actual_hex, unrelated_hex);
+    valid = 1;
+done:
+    if (sd != NULL) LocalFree(sd);
+    if (key != NULL) BCryptDestroyKey(key);
+    if (algorithm != NULL) BCryptCloseAlgorithmProvider(algorithm, 0);
+    SecureZeroMemory(public_key, sizeof(public_key));
+    return valid;
+}
+
+static unsigned int count_text(const char *text, const char *needle)
+{
+    unsigned int count = 0;
+    size_t length = strlen(needle);
+    while ((text = strstr(text, needle)) != NULL) { ++count; text += length; }
+    return count;
+}
+
+static int verify_b0(DWORD positive_exit, DWORD negative_exit)
+{
+    const wchar_t *names[] = {L"broker.stdout.log", L"broker.stderr.log", L"verifier.stdout.log", L"verifier.stderr.log", L"wrongpin.stdout.log", L"wrongpin.stderr.log"};
+    size_t index;
+    unsigned int server_applications = 0;
+    int valid = positive_exit == 0 && negative_exit == 10;
+    for (index = 0; index < ARRAYSIZE(names); ++index) {
+        wchar_t path[H3S_PATH_CHARS];
+        DWORD length;
+        BYTE *data;
+        const char *text;
+        int row_valid;
+        if (!h3s_join(path, host.run, names[index])) return 0;
+        data = h3s_read(path, H3S_LOG_LIMIT, &length);
+        if (data == NULL) return 0;
+        text = (char *)data;
+        row_valid = memchr(data, 0, length) == NULL;
+        if (index % 2) row_valid = row_valid && length == 0;
+        else if (index == 0) {
+            char expected[96];
+            server_applications = count_text(text, "\"event\":\"application\"");
+            row_valid = row_valid && server_applications == 1 && count_text(text, "\"event\":\"challenge\"") == 2
+                && strstr(text, "\"event\":\"application\",\"bytes\":32,\"cumulative_bytes\":32") != NULL;
+            if (FAILED(StringCchPrintfA(expected, ARRAYSIZE(expected), "\"event\":\"ready\",\"pid\":%lu,", host.targets[2].pid))) row_valid = 0;
+            else row_valid = row_valid && strstr(text, expected) != NULL;
+        } else if (index == 2) row_valid = row_valid && count_text(text, "\"event\":\"result\"") == 1
+            && strstr(text, "\"reason\":\"FRESH_NATIVE_PROOF_AND_CANARY_ACK\"") != NULL
+            && strstr(text, "\"proof_verified\":true") != NULL && strstr(text, "\"application_bytes_attempted\":32") != NULL
+            && strstr(text, "\"application_bytes_acknowledged\":32") != NULL;
+        else row_valid = row_valid && count_text(text, "\"event\":\"result\"") == 1
+            && strstr(text, "\"reason\":\"SIGNATURE_INVALID\"") != NULL && strstr(text, "\"challenge_count\":1") != NULL
+            && strstr(text, "\"proof_verified\":false") != NULL && strstr(text, "\"application_bytes_attempted\":0") != NULL
+            && strstr(text, "\"application_bytes_acknowledged\":0") != NULL;
+        HeapFree(GetProcessHeap(), 0, data);
+        valid = valid && row_valid;
+    }
+    h3s_emit("{\"event\":\"h3s_b0\",\"broker_pid\":%lu,\"verifier_pid\":%lu,\"wrongpin_pid\":%lu,"
+        "\"positive_exit\":%lu,\"negative_exit\":%lu,\"server_application_records\":%u,\"valid\":%s}\n",
+        host.targets[2].pid, host.targets[3].pid, host.wrongpin.pid, positive_exit, negative_exit, server_applications, h3s_bool(valid));
+    return valid;
+}
+
+static int owned_service_configuration(SC_HANDLE service)
+{
+    BYTE data[8192];
+    QUERY_SERVICE_CONFIGW *configuration = (QUERY_SERVICE_CONFIGW *)data;
+    wchar_t display[100];
+    DWORD bytes;
+    if (!service_command() || FAILED(StringCchPrintfW(display, ARRAYSIZE(display), L"H3 R7B1-b owned %S", host.ledger.nonce))
+            || !QueryServiceConfigW(service, configuration, sizeof(data), &bytes)) return 0;
+    return configuration->dwServiceType == SERVICE_WIN32_OWN_PROCESS && configuration->dwStartType == SERVICE_DEMAND_START
+        && wcscmp(configuration->lpBinaryPathName, host.command) == 0 && wcscmp(configuration->lpDisplayName, display) == 0
+        && _wcsicmp(configuration->lpServiceStartName, host.account) == 0;
+}
+
+static int stop_delete_service(int *children_stopped)
+{
+    SERVICE_STATUS_PROCESS status;
+    SERVICE_STATUS stopped;
+    SC_HANDLE check;
+    DWORD bytes, error;
+    int absent = 0;
+    if (host.scm == NULL) host.scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (host.scm == NULL) return 0;
+    if (host.service == NULL) {
+        host.service = OpenServiceW(host.scm, host.ledger.service, SERVICE_ALL_ACCESS);
+        if (host.service == NULL) return GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST;
+    }
+    if (!owned_service_configuration(host.service)
+            || !QueryServiceStatusEx(host.service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &bytes)) return 0;
+    if (status.dwCurrentState != SERVICE_STOPPED) {
+        if (!ControlService(host.service, SERVICE_CONTROL_STOP, &stopped)) {
+            error = GetLastError();
+            if (error != ERROR_SERVICE_NOT_ACTIVE && error != ERROR_SERVICE_CANNOT_ACCEPT_CTRL) return 0;
+        }
+        do {
+            if (!QueryServiceStatusEx(host.service, SC_STATUS_PROCESS_INFO, (BYTE *)&status, sizeof(status), &bytes)) return 0;
+            if (status.dwCurrentState == SERVICE_STOPPED) break;
+            Sleep(20);
+        } while (GetTickCount64() < host.cleanup_deadline);
+        if (status.dwCurrentState != SERVICE_STOPPED) { *children_stopped = 0; return 0; }
+    }
+    if (host.targets[1].process != NULL && WaitForSingleObject(host.targets[1].process, 2000) != WAIT_OBJECT_0) {
+        *children_stopped = 0; return 0;
+    }
+    if (!DeleteService(host.service)) {
+        error = GetLastError(); if (error != ERROR_SERVICE_MARKED_FOR_DELETE) return 0;
+    }
+    CloseServiceHandle(host.service); host.service = NULL;
+    do {
+        check = OpenServiceW(host.scm, host.ledger.service, SERVICE_QUERY_STATUS);
+        if (check == NULL) {
+            error = GetLastError();
+            if (error == ERROR_SERVICE_DOES_NOT_EXIST) { absent = 1; break; }
+            if (error != ERROR_SERVICE_MARKED_FOR_DELETE) return 0;
+        } else CloseServiceHandle(check);
+        Sleep(20);
+    } while (GetTickCount64() < host.cleanup_deadline);
+    return absent;
+}
+
+static int delete_profile(PSID sid, int absent_before, const char *role)
+{
+    LPWSTR text = NULL;
+    int present = 0, after = 0, removed = 0, valid = 0;
+    DWORD error = ERROR_SUCCESS;
+    if (!profile_present(sid, &present)) return 0;
+    if (!present) valid = 1;
+    else if (absent_before && ConvertSidToStringSidW(sid, &text)) {
+        do {
+            if (DeleteProfileW(text, NULL, NULL)) { removed = 1; error = ERROR_SUCCESS; break; }
+            error = GetLastError();
+            if (error != ERROR_SHARING_VIOLATION && error != ERROR_BUSY) break;
+            Sleep(50);
+        } while (GetTickCount64() < host.cleanup_deadline);
+        valid = removed && profile_present(sid, &after) && !after;
+    }
+    if (text != NULL) LocalFree(text);
+    h3s_emit("{\"event\":\"h3s_profile_cleanup\",\"role\":\"%s\",\"present_before_cleanup\":%s,"
+        "\"absent_before_use\":%s,\"deleted\":%s,\"absent_after\":%s,\"win32_error\":%lu,\"valid\":%s}\n",
+        role, h3s_bool(present), h3s_bool(absent_before), h3s_bool(removed), h3s_bool(valid), error, h3s_bool(valid));
+    return valid;
+}
+
+static int delete_account(void)
+{
+    USER_INFO_23 *account = NULL;
+    NET_API_STATUS status = NetUserGetInfo(NULL, host.ledger.user, 23, (BYTE **)&account);
+    int own;
+    if (status == NERR_UserNotFound) return 1;
+    if (status != NERR_Success) return 0;
+    own = account->usri23_comment != NULL && wcscmp(account->usri23_comment, host.comment) == 0
+        && (!host.ledger.user_sid_known || EqualSid(account->usri23_user_sid, host.ledger.user_sid));
+    NetApiBufferFree(account); account = NULL;
+    if (!own) return 0;
+    status = NetUserDel(NULL, host.ledger.user);
+    if (status != NERR_Success) return 0;
+    status = NetUserGetInfo(NULL, host.ledger.user, 23, (BYTE **)&account);
+    if (account != NULL) NetApiBufferFree(account);
+    return status == NERR_UserNotFound;
+}
+
+static int preserve_logs(void)
+{
+    const wchar_t *names[] = {L"broker.stdout.log", L"broker.stderr.log", L"verifier.stdout.log", L"verifier.stderr.log",
+        L"wrongpin.stdout.log", L"wrongpin.stderr.log", L"service.ndjson"};
+    size_t index;
+    int valid = 1;
+    for (index = 0; index < ARRAYSIZE(names); ++index) {
+        wchar_t source[H3S_PATH_CHARS], target[H3S_PATH_CHARS];
+        DWORD attributes;
+        if (!h3s_join(source, host.run, names[index]) || !h3s_join(target, host.ledger.evidence, names[index])) { valid = 0; continue; }
+        attributes = GetFileAttributesW(source);
+        if (attributes == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES) continue;
+        if (!copy_receipt(source, names[index], H3S_LOG_LIMIT, "b0", 0, 0)) valid = 0;
+    }
+    return valid;
+}
+
+static int confirmed_service_exit(void)
+{
+    wchar_t path[H3S_PATH_CHARS], image[H3S_PATH_CHARS];
+    BYTE *data = NULL, digest[32];
+    DWORD length, pid = 0, high = 0, low = 0, error, count = ARRAYSIZE(image);
+    ULONGLONG bytes;
+    FILETIME creation, expected, exited, kernel, user;
+    HANDLE process = NULL;
+    char *identity, *receipt, expected_cleanup[128];
+    int valid = 0;
+    if (!host.ledger.service_start_attempted) return 1;
+    if (!h3s_join(path, host.run, L"service.ndjson")) return 0;
+    data = h3s_read(path, H3S_LOG_LIMIT, &length);
+    if (data == NULL || memchr(data, 0, length) != NULL) goto done;
+    identity = strstr((char *)data, "{\"event\":\"h3s_service_identity\"");
+    receipt = strstr((char *)data, "{\"event\":\"h3s_service_cleanup\"");
+    if (identity == NULL || receipt == NULL || count_text((char *)data, "\"event\":\"h3s_service_identity\"") != 1
+            || count_text((char *)data, "\"event\":\"h3s_service_cleanup\"") != 1
+            || sscanf_s(identity, "{\"event\":\"h3s_service_identity\",\"pid\":%lu,\"creation_time\":\"%8lx:%8lx\"", &pid, &high, &low) != 3
+            || !pid || FAILED(StringCchPrintfA(expected_cleanup, ARRAYSIZE(expected_cleanup),
+                "{\"event\":\"h3s_service_cleanup\",\"pid\":%lu,\"children_stopped\":true", pid))
+            || strncmp(receipt, expected_cleanup, strlen(expected_cleanup)) != 0) goto done;
+    expected.dwHighDateTime = high; expected.dwLowDateTime = low;
+    if (host.targets[1].process != NULL) {
+        valid = pid == host.targets[1].pid && CompareFileTime(&expected, &host.targets[1].creation) == 0
+            && WaitForSingleObject(host.targets[1].process, 0) == WAIT_OBJECT_0;
+        goto done;
+    }
+    process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (process == NULL) { error = GetLastError(); valid = error == ERROR_INVALID_PARAMETER; goto done; }
+    if (!GetProcessTimes(process, &creation, &exited, &kernel, &user)) goto done;
+    /* A reused PID proves the recorded process has exited; never operate on its successor. */
+    if (CompareFileTime(&creation, &expected) != 0) { valid = 1; goto done; }
+    if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) { valid = 1; goto done; }
+    if (!QueryFullProcessImageNameW(process, 0, image, &count) || _wcsicmp(image, host.service_image) != 0
+            || !h3s_hash_file(image, digest, &bytes) || memcmp(digest, host.ledger.host_sha256, 32) != 0
+            || !observe_token(process, "service", "cleanup", 2)) goto done;
+    valid = WaitForSingleObject(process, 2000) == WAIT_OBJECT_0;
+done:
+    if (process != NULL) CloseHandle(process);
+    if (data != NULL) HeapFree(GetProcessHeap(), 0, data);
+    h3s_emit("{\"event\":\"h3s_service_exit\",\"pid\":%lu,\"creation_time\":\"%08lx:%08lx\","
+        "\"wrapper_exit_confirmed\":%s,\"child_cleanup_receipt\":%s}\n", pid, high, low, h3s_bool(valid), h3s_bool(valid));
+    return valid;
+}
+
+static int private_ui_absent(void)
+{
+    wchar_t name[80];
+    HWINSTA station;
+    DWORD error;
+    ULONGLONG deadline = GetTickCount64() + 2000;
+    if (!host.ledger_written) return 1;
+    if (FAILED(StringCchPrintfW(name, ARRAYSIZE(name), L"H3b_%S", host.ledger.nonce))) return 0;
+    do {
+        station = OpenWindowStationW(name, FALSE, READ_CONTROL);
+        if (station == NULL) { error = GetLastError(); return error == ERROR_FILE_NOT_FOUND; }
+        if (!CloseWindowStation(station)) return 0;
+        Sleep(20);
+    } while (GetTickCount64() < deadline);
+    return 0;
+}
+
+static int cleanup(int recovery)
+{
+    DWORD index;
+    unsigned int entries = 0;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+    int children = !host.child_cleanup_failed, service_absent = 1, profiles = 1, account_absent = 1;
+    int ui_closed = host.ui_restored, fixture_removed = !host.root_created, controls_removed = !host.control_created, logs_saved;
+    host.cleanup_deadline = GetTickCount64() + H3S_CLEANUP_MS;
+    SecureZeroMemory(host.password, sizeof(host.password));
+    if (host.job != NULL) {
+        if (!TerminateJobObject(host.job, 0)
+                || !QueryInformationJobObject(host.job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)
+                || accounting.ActiveProcesses != 0) children = 0;
+    }
+    if (host.ledger_written) service_absent = stop_delete_service(&children);
+    if (service_absent && !confirmed_service_exit()) children = 0;
+    for (index = 1; index < 4; ++index) {
+        ProcessObservation *process = &host.targets[index];
+        if (process->process != NULL) {
+            if (WaitForSingleObject(process->process, 2000) != WAIT_OBJECT_0) children = 0;
+            CloseHandle(process->process); process->process = NULL;
+        }
+        if (process->thread != NULL) { CloseHandle(process->thread); process->thread = NULL; }
+    }
+    if (host.wrongpin.process != NULL) {
+        if (WaitForSingleObject(host.wrongpin.process, 2000) != WAIT_OBJECT_0) children = 0;
+        CloseHandle(host.wrongpin.process); host.wrongpin.process = NULL;
+    }
+    if (host.wrongpin.thread != NULL) { CloseHandle(host.wrongpin.thread); host.wrongpin.thread = NULL; }
+    if (host.pipe != INVALID_HANDLE_VALUE) { CloseHandle(host.pipe); host.pipe = INVALID_HANDLE_VALUE; }
+    if (host.job != NULL) { CloseHandle(host.job); host.job = NULL; }
+    if (host.service != NULL) { CloseServiceHandle(host.service); host.service = NULL; }
+    if (host.scm != NULL) { CloseServiceHandle(host.scm); host.scm = NULL; }
+    if (children && service_absent) {
+        if (host.ledger.service_sid_known) profiles = delete_profile(host.ledger.service_sid, host.ledger.service_profile_absent_before, "service") && profiles;
+        if (host.ledger.user_sid_known) profiles = delete_profile(host.ledger.user_sid, host.ledger.user_profile_absent_before, "standard") && profiles;
+        if (host.ledger_written) account_absent = delete_account();
+    } else { profiles = 0; account_absent = 0; }
+    if (host.desktop != NULL) { if (!CloseDesktop(host.desktop)) ui_closed = 0; else host.desktop = NULL; }
+    if (host.station != NULL) { if (!CloseWindowStation(host.station)) ui_closed = 0; else host.station = NULL; }
+    if (ui_closed && !private_ui_absent()) ui_closed = 0;
+    logs_saved = host.root_created ? preserve_logs() : 1;
+    if (children && service_absent && profiles && account_absent && ui_closed && logs_saved) {
+        if (host.control_created) controls_removed = h3s_remove_tree(host.ledger.control, 0, &entries);
+        if (host.root_created && controls_removed) fixture_removed = h3s_remove_tree(host.ledger.root, 0, &entries);
+    }
+    h3s_emit("{\"event\":\"h3s_cleanup\",\"recovery\":%s,\"children_stopped\":%s,\"service_absent\":%s,"
+        "\"profiles_absent\":%s,\"profile_absence_scope\":\"SID_REGISTRATION_AND_DELETE_API\","
+        "\"account_absent\":%s,\"private_ui_closed\":%s,\"logs_preserved\":%s,"
+        "\"controls_removed\":%s,\"fixture_removed\":%s,\"cleanup_complete\":%s}\n",
+        h3s_bool(recovery), h3s_bool(children), h3s_bool(service_absent), h3s_bool(profiles), h3s_bool(account_absent),
+        h3s_bool(ui_closed), h3s_bool(logs_saved), h3s_bool(controls_removed), h3s_bool(fixture_removed),
+        h3s_bool(children && service_absent && profiles && account_absent && ui_closed && logs_saved && controls_removed && fixture_removed));
+    return children && service_absent && profiles && account_absent && ui_closed && logs_saved && controls_removed && fixture_removed;
+}
+
+static int installation_root(const wchar_t *root, char nonce[33])
+{
+    wchar_t program_files[H3S_PATH_CHARS], canonical[H3S_PATH_CHARS], expected[H3S_PATH_CHARS];
+    const wchar_t *prefix = L"ContinuityOS_H3_ServiceLab_";
+    const wchar_t *base;
+    DWORD bytes = sizeof(program_files);
+    size_t index, prefix_length = wcslen(prefix);
+    LSTATUS status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+        L"ProgramFilesDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, program_files, &bytes);
+    if (status != ERROR_SUCCESS) { SetLastError((DWORD)status); return 0; }
+    if (!h3s_absolute(program_files, canonical) || !h3s_ordinary(canonical, 0)) return 0;
+    base = wcsrchr(root, L'\\');
+    if (base == NULL || wcsncmp(base + 1, prefix, prefix_length) != 0 || wcslen(base + 1) != prefix_length + 32
+            || !h3s_join(expected, canonical, base + 1) || _wcsicmp(expected, root) != 0) return 0;
+    for (index = 0; index < 32; ++index) {
+        wchar_t value = base[1 + prefix_length + index];
+        if (!((value >= L'0' && value <= L'9') || (value >= L'a' && value <= L'f'))) return 0;
+        nonce[index] = (char)value;
+    }
+    nonce[32] = '\0';
+    return 1;
+}
+
+static int derived_paths(void)
+{
+    return h3s_join(host.ledger_path, host.ledger.root, L"ownership.bin")
+        && h3s_join(host.bin, host.ledger.root, L"bin") && h3s_join(host.data, host.ledger.root, L"data")
+        && h3s_join(host.run, host.ledger.root, L"run") && h3s_join(host.launch, host.ledger.root, L"launch")
+        && h3s_join(host.probe, host.ledger.root, L"probe\\probe.exe")
+        && h3s_join(host.service_image, host.ledger.root, L"bin\\service.exe")
+        && h3s_join(host.broker_image, host.ledger.root, L"bin\\broker.exe")
+        && h3s_join(host.verifier_image, host.ledger.root, L"bin\\verifier.exe") && h3s_join(host.pin, host.ledger.root, L"data\\pin.bin")
+        && SUCCEEDED(StringCchPrintfW(host.account, ARRAYSIZE(host.account), L"NT SERVICE\\%s", host.ledger.service))
+        && SUCCEEDED(StringCchPrintfW(host.comment, ARRAYSIZE(host.comment), L"H3_R7B1B:%S", host.ledger.nonce));
+}
+
+static int stage_copy(const wchar_t *source, const wchar_t *target, const BYTE expected[32], const char *object)
+{
+    BYTE digest[32];
+    ULONGLONG bytes;
+    char hex[65];
+    if (!CopyFileW(source, target, TRUE) || !set_file_sd(target, 0, public_access, public_access)
+            || !h3s_hash_file(target, digest, &bytes) || memcmp(expected, digest, 32) != 0) return 0;
+    lab_hex(digest, 32, hex);
+    h3s_emit("{\"event\":\"h3s_image_copy\",\"object\":\"%s\",\"sha256\":\"%s\",\"bytes\":%llu,\"source_match\":true}\n", object, hex, bytes);
+    return 1;
+}
+
+static int setup(int argc, wchar_t **argv)
+{
+    wchar_t server[H3S_PATH_CHARS], client[H3S_PATH_CHARS], executable[H3S_PATH_CHARS], probe_dir[H3S_PATH_CHARS];
+    wchar_t runner[H3S_PATH_CHARS], runner_canonical[H3S_PATH_CHARS];
+    BYTE digest[32];
+    char root_hex[65];
+    ULONGLONG bytes;
+    DWORD length;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    const char *stage = "SETUP_PATHS";
+    if (argc != 6 || !h3s_absolute(argv[2], host.ledger.root) || !installation_root(host.ledger.root, host.ledger.nonce)
+            || !h3s_ordinary(host.ledger.root, 1) || !h3s_absolute(argv[3], host.ledger.evidence)
+            || !h3s_ordinary(host.ledger.evidence, 0) || !(GetFileAttributesW(host.ledger.evidence) & FILE_ATTRIBUTE_DIRECTORY)
+            || !h3s_absolute(argv[4], server) || !h3s_absolute(argv[5], client)
+            || !h3s_ordinary(server, 0) || !h3s_ordinary(client, 0)) goto fail;
+    length = GetEnvironmentVariableW(L"RUNNER_TEMP", runner, ARRAYSIZE(runner));
+    if (!length || length >= ARRAYSIZE(runner) || !h3s_absolute(runner, runner_canonical)
+            || !h3s_under(host.ledger.evidence, runner_canonical)
+            || !h3s_join(host.ledger.control, host.ledger.evidence, L"control") || !h3s_ordinary(host.ledger.control, 1)) goto fail;
+    stage = "SETUP_CONTROLLER_TOKEN";
+    if (!observe_token(GetCurrentProcess(), "controller", "host", 0)) goto fail;
+    host.ledger.magic = H3S_LEDGER_MAGIC; host.ledger.version = H3S_LEDGER_VERSION; host.ledger.bytes = sizeof(host.ledger);
+    if (FAILED(StringCchPrintfW(host.ledger.service, ARRAYSIZE(host.ledger.service), L"cos_h3b_%S", host.ledger.nonce))
+            || FAILED(StringCchPrintfW(host.ledger.user, ARRAYSIZE(host.ledger.user), L"h3b_%.16S", host.ledger.nonce))
+            || FAILED(StringCchPrintfW(host.ledger.pipe, ARRAYSIZE(host.ledger.pipe), L"\\\\.\\pipe\\cos_h3b_%S", host.ledger.nonce))
+            || FAILED(StringCchPrintfW(host.ledger.endpoint, ARRAYSIZE(host.ledger.endpoint), L"cos_h3_lab_service_%S", host.ledger.nonce))
+            || !derived_paths() || !h3s_valid_ledger(&host.ledger)) goto fail;
+    stage = "SETUP_SOURCE_IMAGES";
+    length = GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable));
+    if (!length || length >= ARRAYSIZE(executable) || !h3s_ordinary(executable, 0)
+            || !h3s_hash_file(executable, host.ledger.host_sha256, &bytes)
+            || !h3s_hash_file(server, host.ledger.broker_sha256, &bytes)
+            || !h3s_hash_file(client, host.ledger.verifier_sha256, &bytes)) goto fail;
+    stage = "SETUP_NAMES_ABSENT";
+    if (!absent_owned_names(host.ledger.nonce, "before")) goto fail;
+    host.ledger.names_absent_before = 1;
+    h3s_emit("{\"event\":\"h3s_names_absent\",\"service_name\":\"%S\",\"user_name\":\"%S\",\"service_absent\":true,\"account_absent\":true}\n",
+        host.ledger.service, host.ledger.user);
+    stage = "SETUP_ROOT";
+    if (!make_directory(host.ledger.root, 0, 0)) goto fail;
+    host.root_created = 1;
+    if (!save_ledger()) goto fail;
+    stage = "SETUP_ACCOUNT";
+    if (!make_account()) goto fail;
+    /* SCM accepts the quoted fixed image path while it is staged below. */
+    stage = "SETUP_SERVICE";
+    if (!create_service()) goto fail;
+    stage = "SETUP_LAYOUT";
+    if (!set_file_sd(host.ledger.root, 1, public_access, public_access)
+            || !make_directory(host.bin, public_access, public_access) || !make_directory(host.data, service_write, public_access)
+            || !make_directory(host.run, service_write, public_access) || !make_directory(host.launch, public_access, public_access)
+            || !h3s_join(probe_dir, host.ledger.root, L"probe") || !make_directory(probe_dir, public_access, public_access)
+            || !make_directory(host.ledger.control, 0, FILE_ALL_ACCESS)) goto fail;
+    host.control_created = 1;
+    if (!stage_copy(executable, host.service_image, host.ledger.host_sha256, "service_image")
+            || !stage_copy(server, host.broker_image, host.ledger.broker_sha256, "broker_image")
+            || !stage_copy(client, host.verifier_image, host.ledger.verifier_sha256, "verifier_image")
+            || !stage_copy(executable, host.probe, host.ledger.host_sha256, "probe_image")
+            || !h3s_environment(host.environment, ARRAYSIZE(host.environment), host.ledger.control)
+            || !service_configuration("before", 1)) goto fail;
+    stage = "SETUP_UI";
+    if (!private_ui()) goto fail;
+    stage = "SETUP_JOB";
+    host.job = CreateJobObjectW(NULL, NULL);
+    if (host.job == NULL) goto fail;
+    ZeroMemory(&limits, sizeof(limits)); limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(host.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto fail;
+    host.targets[0].pid = GetCurrentProcessId();
+    host.targets[0].process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL, FALSE, host.targets[0].pid);
+    if (host.targets[0].process == NULL || FAILED(StringCchCopyW(host.targets[0].image, ARRAYSIZE(host.targets[0].image), executable))
+            || !lab_sha256((BYTE *)host.ledger.root, (ULONG)(wcslen(host.ledger.root) * sizeof(wchar_t)), digest)) goto fail;
+    lab_hex(digest, 32, root_hex);
+    h3s_emit("{\"event\":\"h3s_layout\",\"nonce\":\"%s\",\"service_name\":\"%S\",\"user_name\":\"%S\","
+        "\"root_sha256_utf16le\":\"%s\",\"program_files_installation\":true,\"protected_ledger\":true,\"explicit_environment_keys\":4}\n",
+        host.ledger.nonce, host.ledger.service, host.ledger.user, root_hex);
+    return ancestry();
+fail:
+    h3s_error("controller", stage, GetLastError());
+    return 0;
+}
+
+static DWORD WINAPI watchdog(void *unused)
+{
+    (void)unused;
+    if (WaitForSingleObject(host.finish, H3S_ACTIVE_MS + H3S_CLEANUP_MS) == WAIT_TIMEOUT) {
+        SecureZeroMemory(host.password, sizeof(host.password));
+        if (host.job != NULL) (void)TerminateJobObject(host.job, 95);
+        h3s_emit("{\"event\":\"h3s_summary\",\"status\":\"R7B1B_STANDARD_USER_SERVICE_CUSTODY_FAIL\","
+            "\"reason\":\"HARD_DEADLINE\",\"cleanup_complete\":false,\"production_c0\":\"HOLD\","
+            "\"t11\":\"HOLD\",\"t12\":\"HOLD\",\"t40\":\"HOLD\",\"full_r7b1\":\"HOLD\",\"l37\":\"PARKED\"}\n");
+        ExitProcess(95);
+    }
+    return 0;
+}
+
+static int run_lab(int argc, wchar_t **argv)
+{
+    FileObservation before[8], after[8];
+    const wchar_t *paths[8];
+    const char *objects[] = {"service_image", "broker_image", "verifier_image", "fixture_root", "bin_dir", "data_dir", "run_dir", "pin"};
+    const char *process_objects[] = {"controller", "service", "broker", "verifier"};
+    H3sFrame reply;
+    DWORD index, positive_exit = 99, negative_exit = 99;
+    char ancestor_actual[32];
+    int ok = 0, files_stable = 0, processes_stable = 0, b0_verified = 0, cleaned;
+    const char *stage = "SETUP";
+    host.finish = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (host.finish == NULL) return 1;
+    host.watchdog = CreateThread(NULL, 0, watchdog, NULL, 0, NULL);
+    if (host.watchdog == NULL) { CloseHandle(host.finish); return 1; }
+    if (!setup(argc, argv)) goto done;
+    paths[0] = host.service_image; paths[1] = host.broker_image; paths[2] = host.verifier_image;
+    paths[3] = host.ledger.root; paths[4] = host.bin; paths[5] = host.data; paths[6] = host.run; paths[7] = host.pin;
+    stage = "ARTIFACTS_BEFORE";
+    for (index = 0; index < 7; ++index)
+        if (!snapshot_file(paths[index], objects[index], "before", index >= 3,
+                index == 5 || index == 6 ? service_write : public_access, public_access, &before[index])) goto done;
+    stage = "ARTIFACTS_PROBE";
+    if (!probe_phase("artifacts")) goto done;
+    stage = "SCM_BIND";
+    if (!start_and_bind_service()) goto done;
+    stage = "BROKER_BIND";
+    if (!exchange(H3S_START_BROKER, H3S_BROKER, &reply, 5000)
+            || !bind_child(&host.targets[2], &reply, host.broker_image, "broker")
+            || !exchange(H3S_RESUME_BROKER, H3S_DONE, &reply, 5000) || !wait_ready() || !valid_public_pin()
+            || !set_file_sd(host.pin, 0, public_access, public_access)) goto done;
+    host.targets[2].suspended = 0;
+    stage = "PIN_PROBE";
+    if (!snapshot_file(host.pin, "pin", "before", 0, public_access, public_access, &before[7]) || !probe_phase("pin")) goto done;
+    stage = "VERIFIER_BIND";
+    if (!exchange(H3S_CREATE_VERIFIER, H3S_VERIFIER, &reply, 5000)
+            || !bind_child(&host.targets[3], &reply, host.verifier_image, "verifier")) goto done;
+    stage = "PROCESSES_BEFORE";
+    for (index = 0; index < 4; ++index)
+        if (!process_snapshot(&host.targets[index], process_objects[index], "before", index == 0)) goto done;
+    stage = "PROCESSES_PROBE";
+    if (!probe_phase("processes")) goto done;
+    stage = "PROCESSES_AFTER";
+    for (index = 0; index < 4; ++index)
+        if (!process_snapshot(&host.targets[index], process_objects[index], "after", 0)) goto done;
+    processes_stable = 1;
+    stage = "FILES_AFTER";
+    for (index = 0; index < 8; ++index) {
+        if (!snapshot_file(paths[index], objects[index], "after", index >= 3 && index < 7,
+                index == 5 || index == 6 ? service_write : public_access, public_access, &after[index])
+                || memcmp(&before[index], &after[index], sizeof(before[index])) != 0) goto done;
+    }
+    files_stable = 1;
+    if (!service_configuration("after", 0)) goto done;
+    stage = "B0_POSITIVE";
+    if (!exchange(H3S_RESUME_VERIFIER, H3S_DONE, &reply, 15000)) goto done;
+    positive_exit = reply.exit_code;
+    host.targets[3].suspended = 0;
+    if (positive_exit != 0 || !GetExitCodeProcess(host.targets[3].process, &index) || index != positive_exit) goto done;
+    stage = "B0_WRONG_PIN";
+    if (!unrelated_pin() || !exchange(H3S_WRONG_PIN, H3S_WRONG_PIN, &reply, 5000)
+            || !bind_child(&host.wrongpin, &reply, host.verifier_image, "wrongpin")
+            || !exchange(H3S_RUN_WRONG_PIN, H3S_DONE, &reply, 15000)) goto done;
+    negative_exit = reply.exit_code;
+    host.wrongpin.suspended = 0;
+    if (!GetExitCodeProcess(host.wrongpin.process, &index) || index != negative_exit || !verify_b0(positive_exit, negative_exit)) goto done;
+    b0_verified = 1;
+    ok = host.reports == 3 && host.controls == 3 && remaining(1) != 0;
+done:
+    if (!ok) h3s_error("controller", stage, GetLastError());
+    cleaned = cleanup(0);
+    if (cleaned && host.ledger_written && !absent_owned_names(host.ledger.nonce, "after")) cleaned = 0;
+    ok = ok && cleaned;
+    if (host.probes_passed & 1u) (void)StringCchPrintfA(ancestor_actual, ARRAYSIZE(ancestor_actual), "%lu", host.ancestors * 5u);
+    else (void)StringCchCopyA(ancestor_actual, ARRAYSIZE(ancestor_actual), "null");
+    h3s_emit("{\"event\":\"h3s_summary\",\"status\":\"%s\",\"reports\":%lu,\"controls\":%lu,"
+        "\"fixed_denials_expected\":85,\"fixed_denials\":%s,\"ancestor_count\":%lu,\"ancestor_denials_expected\":%lu,\"ancestor_denials\":%s,\"files_stable\":%s,"
+        "\"processes_stable\":%s,\"b0_verified\":%s,\"cleanup_complete\":%s,\"production_c0\":\"HOLD\","
+        "\"t11\":\"HOLD\",\"t12\":\"HOLD\",\"t40\":\"HOLD\",\"full_r7b1\":\"HOLD\",\"l37\":\"PARKED\"}\n",
+        ok ? "R7B1B_STANDARD_USER_SERVICE_CUSTODY_PASS" : "R7B1B_STANDARD_USER_SERVICE_CUSTODY_FAIL",
+        host.reports, host.controls, host.probes_passed == 7u ? "85" : "null", host.ancestors, host.ancestors * 5u, ancestor_actual, h3s_bool(files_stable),
+        h3s_bool(processes_stable), h3s_bool(b0_verified), h3s_bool(cleaned));
+    SetEvent(host.finish); WaitForSingleObject(host.watchdog, 1000);
+    CloseHandle(host.watchdog); CloseHandle(host.finish);
+    if (host.targets[0].process != NULL) CloseHandle(host.targets[0].process);
+    return ok ? 0 : 1;
+}
+
+static int recovery_descriptor(const wchar_t *path, int directory, int ledger)
+{
+    HANDLE file;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    BY_HANDLE_FILE_INFORMATION information;
+    int valid = 0;
+    file = CreateFileW(path, FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    if (!GetFileInformationByHandle(file, &information)
+            || (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            || !!(information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != !!directory
+            || (!directory && information.nNumberOfLinks != 1)
+            || GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                NULL, NULL, NULL, NULL, &sd) != ERROR_SUCCESS) goto done;
+    if (ledger) valid = expected_sd(sd, 0, host.ledger.service_sid_known ? FILE_GENERIC_READ : 0, 0, 0);
+    else valid = expected_sd(sd, 1, 0, 0, 0)
+        || (host.ledger.user_sid_known && host.ledger.service_sid_known && expected_sd(sd, 1, public_access, public_access, 0));
+done:
+    if (sd != NULL) LocalFree(sd);
+    CloseHandle(file);
+    return valid;
+}
+
+static int recovery_account_binding(void)
+{
+    USER_INFO_23 *account = NULL;
+    NET_API_STATUS status = NetUserGetInfo(NULL, host.ledger.user, 23, (BYTE **)&account);
+    int valid = 0;
+    if (status == NERR_UserNotFound) return 1;
+    if (status != NERR_Success) return 0;
+    if (account->usri23_comment == NULL || wcscmp(account->usri23_comment, host.comment) != 0
+            || !IsValidSid(account->usri23_user_sid)) goto done;
+    if (host.ledger.user_sid_known) valid = EqualSid(account->usri23_user_sid, host.ledger.user_sid);
+    else {
+        valid = CopySid(sizeof(host.ledger.user_sid), host.ledger.user_sid, account->usri23_user_sid) != 0;
+        if (valid) host.ledger.user_sid_known = 1;
+    }
+done:
+    NetApiBufferFree(account);
+    return valid;
+}
+
+static int absent_owned_names(const char *nonce, const char *phase)
+{
+    wchar_t user[21], service[H3S_NAME_CHARS];
+    USER_INFO_23 *account = NULL;
+    SC_HANDLE manager = NULL, object = NULL;
+    NET_API_STATUS status;
+    DWORD error = ERROR_SUCCESS, manager_error = ERROR_SUCCESS;
+    char service_error[32];
+    int valid, attempted = 0;
+    if (FAILED(StringCchPrintfW(user, ARRAYSIZE(user), L"h3b_%.16S", nonce))
+            || FAILED(StringCchPrintfW(service, ARRAYSIZE(service), L"cos_h3b_%S", nonce))) return 0;
+    status = NetUserGetInfo(NULL, user, 23, (BYTE **)&account);
+    if (account != NULL) NetApiBufferFree(account);
+    manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (manager == NULL) manager_error = GetLastError();
+    else {
+        attempted = 1;
+        object = OpenServiceW(manager, service, SERVICE_QUERY_STATUS);
+        error = object == NULL ? GetLastError() : ERROR_SUCCESS;
+    }
+    valid = status == NERR_UserNotFound && attempted && object == NULL && error == ERROR_SERVICE_DOES_NOT_EXIST;
+    if (attempted) (void)StringCchPrintfA(service_error, ARRAYSIZE(service_error), "%lu", error);
+    else (void)StringCchCopyA(service_error, ARRAYSIZE(service_error), "null");
+    h3s_emit("{\"event\":\"h3s_absence\",\"phase\":\"%s\",\"nonce\":\"%s\",\"user_name\":\"%S\",\"service_name\":\"%S\","
+        "\"account_status\":%lu,\"service_error\":%s,\"manager_error\":%lu,\"service_query_attempted\":%s,"
+        "\"account_absent\":%s,\"service_absent\":%s,\"valid\":%s}\n", phase, nonce, user, service,
+        status, service_error, manager_error, h3s_bool(attempted), h3s_bool(status == NERR_UserNotFound),
+        h3s_bool(attempted && object == NULL && error == ERROR_SERVICE_DOES_NOT_EXIST), h3s_bool(valid));
+    if (object != NULL) CloseServiceHandle(object);
+    if (manager != NULL) CloseServiceHandle(manager);
+    return valid;
+}
+
+static DWORD WINAPI recovery_watchdog(void *unused)
+{
+    (void)unused;
+    if (WaitForSingleObject(host.finish, 28000) == WAIT_TIMEOUT) {
+        h3s_emit("{\"event\":\"h3s_recovery\",\"status\":\"INCOMPLETE\",\"reason\":\"RECOVERY_DEADLINE\",\"cleanup_complete\":false}\n");
+        ExitProcess(96);
+    }
+    return 0;
+}
+
+static int recover_owned(int argc, wchar_t **argv)
+{
+    wchar_t input[H3S_PATH_CHARS], root[H3S_PATH_CHARS], expected[H3S_PATH_CHARS], executable[H3S_PATH_CHARS];
+    wchar_t runner[H3S_PATH_CHARS], runner_full[H3S_PATH_CHARS], *slash;
+    char nonce[33] = "";
+    BYTE current_sid[SECURITY_MAX_SID_SIZE], digest[32];
+    PSID sid = NULL;
+    DWORD length, attributes, error;
+    ULONGLONG bytes;
+    int valid = 0, cleaned = 0, already_absent = 0;
+    const char *status = "OWNERSHIP_UNKNOWN";
+    if (argc != 4 || !h3s_absolute(argv[2], input) || FAILED(StringCchCopyW(root, ARRAYSIZE(root), input))) goto done;
+    slash = wcsrchr(root, L'\\');
+    if (slash == NULL || wcscmp(slash + 1, L"ownership.bin") != 0) goto done;
+    *slash = L'\0';
+    if (!installation_root(root, nonce) || wcslen(argv[3]) != 32) goto done;
+    for (length = 0; length < 32; ++length) if ((wchar_t)nonce[length] != argv[3][length]) goto done;
+    attributes = GetFileAttributesW(root); error = GetLastError();
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        if ((error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) && absent_owned_names(nonce, "recovery")) {
+            status = "ALREADY_ABSENT"; cleaned = 1; already_absent = 1;
+        }
+        goto done;
+    }
+    if (!h3s_ordinary(root, 0) || !h3s_ordinary(input, 0) || !h3s_read_ledger(input, &host.ledger)
+            || _wcsicmp(host.ledger.root, root) != 0 || strcmp(host.ledger.nonce, nonce) != 0 || !host.ledger.names_absent_before
+            || !lab_current_sid(current_sid, sizeof(current_sid), &sid) || !EqualSid(sid, host.ledger.controller_sid)
+            || !derived_paths() || _wcsicmp(host.ledger_path, input) != 0
+            || !recovery_descriptor(root, 1, 0) || !recovery_descriptor(input, 0, 1)) goto done;
+    length = GetEnvironmentVariableW(L"RUNNER_TEMP", runner, ARRAYSIZE(runner));
+    if (!length || length >= ARRAYSIZE(runner) || !h3s_absolute(runner, runner_full)
+            || !h3s_under(host.ledger.evidence, runner_full) || !h3s_ordinary(host.ledger.evidence, 0)
+            || !h3s_join(expected, host.ledger.evidence, L"control") || _wcsicmp(expected, host.ledger.control) != 0) goto done;
+    length = GetModuleFileNameW(NULL, executable, ARRAYSIZE(executable));
+    if (!length || length >= ARRAYSIZE(executable) || !h3s_hash_file(executable, digest, &bytes)
+            || memcmp(digest, host.ledger.host_sha256, 32) != 0 || !recovery_account_binding()) goto done;
+    if (host.ledger.service_start_attempted && (!h3s_ordinary(host.service_image, 0)
+            || !h3s_hash_file(host.service_image, digest, &bytes) || memcmp(digest, host.ledger.host_sha256, 32) != 0)) goto done;
+    if (!host.ledger.service_sid_known && lookup_sid(host.account, host.ledger.service_sid)) host.ledger.service_sid_known = 1;
+    host.root_created = 1; host.ledger_written = 1;
+    if (host.ledger.standard_launch_in_progress) host.child_cleanup_failed = 1;
+    attributes = GetFileAttributesW(host.ledger.control); error = GetLastError();
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || !h3s_ordinary(host.ledger.control, 0)) goto done;
+        host.control_created = 1;
+    } else if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) goto done;
+    valid = 1;
+    host.finish = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (host.finish == NULL) goto done;
+    host.watchdog = CreateThread(NULL, 0, recovery_watchdog, NULL, 0, NULL);
+    if (host.watchdog == NULL) { CloseHandle(host.finish); host.finish = NULL; goto done; }
+    cleaned = cleanup(1);
+    if (cleaned && !absent_owned_names(nonce, "recovery")) cleaned = 0;
+    SetEvent(host.finish); WaitForSingleObject(host.watchdog, 1000);
+    CloseHandle(host.watchdog); CloseHandle(host.finish);
+    status = cleaned ? "OWNED_CLEANUP_COMPLETE" : "INCOMPLETE";
+done:
+    if (valid && !cleaned && strcmp(status, "OWNERSHIP_UNKNOWN") == 0) status = "INCOMPLETE";
+    h3s_emit("{\"event\":\"h3s_recovery\",\"status\":\"%s\",\"nonce\":\"%s\",\"cleanup_complete\":%s,\"promotes_primary_result\":false,"
+        "\"root_absent\":%s,\"service_absent\":%s,\"account_absent\":%s,\"profiles_independently_rechecked\":%s}\n",
+        status, nonce, h3s_bool(cleaned), cleaned ? "true" : "null", cleaned ? "true" : "null", cleaned ? "true" : "null",
+        h3s_bool(cleaned && !already_absent && host.ledger.user_sid_known && host.ledger.service_sid_known));
+    return cleaned ? 0 : 1;
+}
+
+int h3s_host_main(int argc, wchar_t **argv)
+{
+    ZeroMemory(&host, sizeof(host)); host.pipe = INVALID_HANDLE_VALUE; host.ui_restored = 1; host.start = GetTickCount64();
+    if (argc >= 2 && wcscmp(argv[1], L"--lab") == 0) return run_lab(argc, argv);
+    if (argc >= 2 && wcscmp(argv[1], L"--cleanup-owned") == 0) return recover_owned(argc, argv);
+    h3s_error("controller", "ARGUMENTS", ERROR_INVALID_PARAMETER);
+    return 2;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+    if (argc >= 2 && wcscmp(argv[1], L"--probe") == 0) return h3s_probe_main(argc, argv);
+    if (argc >= 2 && wcscmp(argv[1], L"--service") == 0) return h3s_service_main(argc, argv);
+    return h3s_host_main(argc, argv);
+}
