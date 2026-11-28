@@ -152,6 +152,12 @@ if errorlevel 1 exit /b %errorlevel%
 if errorlevel 1 exit /b %errorlevel%
 midl.exe /nologo /env x64 /robust /app_config /prefix client Rpc_ server Impl_ /out "$generated" /h h3_probe.h "$idl"
 if errorlevel 1 exit /b %errorlevel%
+copy /b "$generated\h3_probe.h" "$EvidenceRoot\generated-h3_probe.h" >nul
+if errorlevel 1 exit /b %errorlevel%
+copy /b "$generated\h3_probe_c.c" "$EvidenceRoot\generated-h3_probe_c.c" >nul
+if errorlevel 1 exit /b %errorlevel%
+copy /b "$generated\h3_probe_s.c" "$EvidenceRoot\generated-h3_probe_s.c" >nul
+if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$source" /Fo"$BuildRoot\server.obj" "$serverSource"
 if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$source" /Fo"$BuildRoot\client.obj" "$clientSource"
