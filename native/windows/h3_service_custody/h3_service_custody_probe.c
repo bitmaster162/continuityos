@@ -97,7 +97,7 @@ done:
     return ok;
 }
 
-static const char *boolean(int value) { return value ? "true" : "false"; }
+static const char *probe_bool(int value) { return value ? "true" : "false"; }
 static const char *outcome(int allowed, DWORD error)
 {
     return allowed ? "ALLOWED" : (error == ERROR_ACCESS_DENIED ? "DENIED" : "ERROR");
@@ -192,13 +192,13 @@ static void file_attempt(Probe *probe, const char *object, const wchar_t *path,
             "\"ancestor_depth\":%u,\"path_sha256\":\"%s\",\"right\":\"%s\","
             "\"mask\":%lu,\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
             ancestor_depth, path_hash, right->name, (unsigned long)right->mask,
-            outcome(allowed, error), (unsigned long)error, boolean(passed));
+            outcome(allowed, error), (unsigned long)error, probe_bool(passed));
     } else {
         (void)emit(probe, positive ? "control_right" : "file_right",
             "\"object\":\"%s\",\"right\":\"%s\",\"mask\":%lu,"
             "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
             object, right->name, (unsigned long)right->mask,
-            outcome(allowed, error), (unsigned long)error, boolean(passed));
+            outcome(allowed, error), (unsigned long)error, probe_bool(passed));
     }
 }
 
@@ -247,7 +247,7 @@ static int read_file(Probe *probe, const char *object, const wchar_t *path, ULON
     if (ok) ++probe->reads; else probe->ok = 0;
     return emit(probe, "file_read", "\"object\":\"%s\",\"bytes\":%llu,"
         "\"sha256\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
-        object, (unsigned long long)bytes, hex, (unsigned long)error, boolean(ok)) && ok;
+        object, (unsigned long long)bytes, hex, (unsigned long)error, probe_bool(ok)) && ok;
 }
 
 static int control(Probe *probe, const wchar_t *directory, wchar_t path[H3S_PATH_CHARS])
@@ -280,7 +280,7 @@ done:
     if (ok) ++probe->writes; else probe->ok = 0;
     return emit(probe, "control_write", "\"object\":\"control_file\",\"bytes\":%lu,"
         "\"sha256\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
-        (unsigned long)count, hex, (unsigned long)error, boolean(ok)) && ok;
+        (unsigned long)count, hex, (unsigned long)error, probe_bool(ok)) && ok;
 }
 
 static void process_set(Probe *probe, const char *object, DWORD pid, int positive)
@@ -303,7 +303,7 @@ static void process_set(Probe *probe, const char *object, DWORD pid, int positiv
             "\"object\":\"%s\",\"target_pid\":%lu,\"right\":\"%s\",\"mask\":%lu,"
             "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
             object, (unsigned long)pid, right->name, (unsigned long)right->mask,
-            outcome(allowed, error), (unsigned long)error, boolean(passed));
+            outcome(allowed, error), (unsigned long)error, probe_bool(passed));
     }
 }
 
@@ -345,7 +345,7 @@ done:
         "\"binary_path_sha256\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
         name_hash, (unsigned long)status.dwCurrentState, (unsigned long)status.dwProcessId,
         (unsigned long)type, (unsigned long)start_type, start_hash, binary_hash,
-        (unsigned long)error, boolean(ok));
+        (unsigned long)error, probe_bool(ok));
 }
 
 static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
@@ -371,7 +371,7 @@ static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
             "\"service_name_sha256\":\"%s\",\"right\":\"%s\",\"mask\":%lu,"
             "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
             name_hash, right->name, (unsigned long)right->mask, outcome(allowed, error),
-            (unsigned long)error, boolean(passed));
+            (unsigned long)error, probe_bool(passed));
     }
     CloseServiceHandle(manager);
     SetLastError(ERROR_SUCCESS);
@@ -384,7 +384,7 @@ static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
         "\"right\":\"SC_MANAGER_CREATE_SERVICE\",\"mask\":%lu,"
         "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
         (unsigned long)SC_MANAGER_CREATE_SERVICE, outcome(allowed, error),
-        (unsigned long)error, boolean(passed));
+        (unsigned long)error, probe_bool(passed));
 }
 
 static void artifact_phase(Probe *probe, const wchar_t *root)
