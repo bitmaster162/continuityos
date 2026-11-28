@@ -175,6 +175,10 @@ Set an explicit service DACL: controller/System provisioning rights and only
 SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS and READ_CONTROL for the standard
 user. Default service permissions are not accepted as the intended policy.
 Service query and SCM connect are positive controls against the real object.
+Record the SCM connect attempt explicitly, including its requested mask and
+immediate Win32 result. A failed name hash is an unattempted operation with
+unknown API error, not an inferred access denial. Missing service/SCM rows
+fail the phase and do not count as tested denials.
 See [service access rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights).
 
 Each of the three probes writes and reads the exact 32-byte public frame

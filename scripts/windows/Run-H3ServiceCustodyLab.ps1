@@ -302,6 +302,20 @@ function Assert-ChildReport([object[]]$Events, [string]$Phase, [object[]]$Ancest
     Assert-Integer $control.win32_error 'control error'
     Assert-True $control.passed 'control passed'
     Assert-Lab ($summary.write_controls -eq 1 -and $control.object -ceq 'control_file' -and $control.bytes -eq 32 -and $control.win32_error -eq 0 -and $control.sha256 -ceq (Get-TextSha256 $controlText)) 'Public 32-byte read/write control differs.'
+    $connections=@($Events | Where-Object { $_.event -ceq 'scm_connect' })
+    $connectionCount=if ($Phase -ceq 'processes') { 1 } else { 0 }
+    Assert-Lab ($connections.Count -eq $connectionCount) 'Missing/extra SCM connect diagnostic.'
+    if ($connectionCount -eq 1) {
+        $connection=$connections[0]
+        $connectionFields=@('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed')
+        Assert-Lab ($connection.Keys.Count -eq $connectionFields.Count) 'SCM connect diagnostic has missing or unexpected fields.'
+        foreach ($field in $connectionFields) { Assert-Lab (@($connection.Keys) -ccontains $field) "Missing SCM connect diagnostic field: $field" }
+        Assert-Hash $connection.service_name_sha256 'SCM connect service name digest'
+        Assert-True $connection.name_hash_valid 'SCM connect name hash valid'
+        Assert-True $connection.open_attempted 'SCM connect attempted'
+        Assert-Lab ($connection.object -ceq 'scm' -and $connection.service_name_sha256 -ceq $ServiceFacts.service_name_sha256) 'SCM connect diagnostic is not bound to the expected service.'
+        Assert-Right $connection 1 'ALLOWED'
+    }
     $queries=@($Events | Where-Object { $_.event -ceq 'service_query' })
     $queryCount=if ($Phase -ceq 'processes') { 1 } else { 0 }
     Assert-Lab ($queries.Count -eq $queryCount -and $summary.service_queries -eq $queryCount) 'Missing/extra service query positive control.'
@@ -1071,7 +1085,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
         foreach ($field in @('pid','bytes')) { Assert-Integer $copied[$field] "copied report.$field" }
         foreach ($field in @('copied','valid')) { Assert-True $copied[$field] "copied report.$field" }
         Assert-Lab ($copied.actor -ceq 'standard' -and $copied.pid -eq $token.pid -and $copied.source_report -ceq $name -and $copied.bytes -eq $reportBytes.bytes -and $copied.sha256 -ceq $reportBytes.sha256) 'Copied report bytes/actor identity differ.'
-        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','file_read','control_write','control_right','service_query','probe_summary'))
+        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','file_read','control_write','control_right','service_query','probe_summary'))
         $childSummaries+=Assert-ChildReport $childEvents $phase $ancestors $token.pid $targets $files $serviceFacts
         $exit=Get-OneEvent $events 'h3s_probe_exit' @{phase=$phase}
         $exitFields=@('event','actor','phase','pid','exit_code','exit_code_observed','exit_code_query_error','valid')

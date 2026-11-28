@@ -355,9 +355,23 @@ static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
     DWORD error;
     int allowed, passed;
     size_t index;
-    if (!wide_hash(name, name_hash)) { probe->ok = 0; return; }
+    if (!wide_hash(name, name_hash)) {
+        probe->ok = 0;
+        (void)emit(probe, "scm_connect", "\"object\":\"scm\",\"service_name_sha256\":null,"
+            "\"name_hash_valid\":false,\"open_attempted\":false,\"mask\":%lu,"
+            "\"outcome\":\"NOT_ATTEMPTED\",\"win32_error\":null,\"passed\":false",
+            (unsigned long)SC_MANAGER_CONNECT);
+        return;
+    }
+    SetLastError(ERROR_SUCCESS);
     manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (manager == NULL) { probe->ok = 0; return; }
+    allowed = manager != NULL; error = allowed ? ERROR_SUCCESS : GetLastError();
+    (void)emit(probe, "scm_connect", "\"object\":\"scm\",\"service_name_sha256\":\"%s\","
+        "\"name_hash_valid\":true,\"open_attempted\":true,\"mask\":%lu,"
+        "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
+        name_hash, (unsigned long)SC_MANAGER_CONNECT, outcome(allowed, error),
+        (unsigned long)error, probe_bool(allowed));
+    if (!allowed) { probe->ok = 0; return; }
     service_query(probe, manager, name, name_hash, service_pid);
     for (index = 0; index < ARRAYSIZE(service_rights); ++index) {
         const ProbeRight *right = &service_rights[index];
