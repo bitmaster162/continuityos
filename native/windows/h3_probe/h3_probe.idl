@@ -1,0 +1,31 @@
+/* Isolated public-canary lab, NOT the H3 v3 memory interface. */
+[
+    uuid(37446b12-8f76-46b8-bc85-12e13836fc90),
+    version(1.0),
+    pointer_default(ref)
+]
+interface h3_probe
+{
+    typedef struct H3LabProof {
+        unsigned long version;
+        byte nonce[32];
+        byte installation[16];
+        byte session[16];
+        unsigned hyper epoch;
+        byte instance[16];
+        unsigned long client_pid;
+        byte signature[64];
+    } H3LabProof;
+
+    void Challenge(
+        [in] handle_t binding,
+        [in] byte nonce[32],
+        [out] H3LabProof *proof
+    );
+
+    unsigned long SyntheticCanary(
+        [in] handle_t binding,
+        [in] byte nonce[32],
+        [in] byte canary[32]
+    );
+}
