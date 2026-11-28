@@ -258,7 +258,7 @@ int wmain(int argc, wchar_t **argv)
     if (status != RPC_S_OK) fail("ENDPOINT_FAILED", status);
     status = RpcServerRegisterAuthInfoW(NULL, RPC_C_AUTHN_WINNT, NULL, NULL);
     if (status != RPC_S_OK) fail("AUTH_REGISTRATION_FAILED", status);
-    status = RpcServerRegisterIf3(h3_probe_v1_0_s_ifspec, NULL, NULL,
+    status = RpcServerRegisterIf3(Impl_h3_probe_v1_0_s_ifspec, NULL, NULL,
         RPC_IF_ALLOW_LOCAL_ONLY | RPC_IF_ALLOW_SECURE_ONLY | RPC_IF_SEC_NO_CACHE,
         4, 4096, security_callback, descriptor);
     if (status != RPC_S_OK) fail("INTERFACE_REGISTRATION_FAILED", status);
@@ -271,7 +271,7 @@ int wmain(int argc, wchar_t **argv)
     /* Orchestrator terminates only its own child processes. The watchdog also
      * terminates this process if listen/call cleanup is ever stuck. */
     (void)RpcMgmtWaitServerListen();
-    (void)RpcServerUnregisterIf(h3_probe_v1_0_s_ifspec, NULL, TRUE);
+    (void)RpcServerUnregisterIf(Impl_h3_probe_v1_0_s_ifspec, NULL, TRUE);
     LocalFree(descriptor);
     BCryptDestroyKey(signing_key);
     BCryptCloseAlgorithmProvider(signing_algorithm, 0);

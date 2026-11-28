@@ -348,7 +348,7 @@ RPC_STATUS lab_fast_bind(
     if (status != RPC_S_OK) {
         return status;
     }
-    status = RpcBindingBind(NULL, binding, h3_probe_v1_0_c_ifspec);
+    status = RpcBindingBind(NULL, binding, Rpc_h3_probe_v1_0_c_ifspec);
     if (status != RPC_S_OK) {
         /* Failed binds remain unbound: do not call RpcBindingUnbind here. */
         (void)RpcBindingFree(&binding);
