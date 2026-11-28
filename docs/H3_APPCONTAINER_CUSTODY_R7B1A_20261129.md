@@ -85,9 +85,20 @@ capabilities or missing token evidence fails setup. It never falls back to an
 uncontained actor. Child output is instrumented lab evidence, not an OS
 attestation or a production authorization fact.
 
-The probes inherit no handles and receive a small explicit environment. Trusted
-broker/verifier output capture uses an explicit narrow handle list. No target
-process handle, token, key or protected file handle is passed to the probes.
+The probes inherit no handles. The explicit input environment contains only
+`LOCALAPPDATA`, `SystemRoot`, `TEMP`, `TMP` and `WINDIR`. The caller's
+`LOCALAPPDATA` is accepted only as an existing canonical non-reparse directory,
+with the newly created profile folder beneath it. This supplies the Windows
+profile-location input while keeping the rest of the CI environment excluded.
+Windows can reroute AppContainer profile and temporary environment paths, as
+described in the [profile-creation
+documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer#creating-the-profile).
+Trusted broker/verifier output capture uses an explicit narrow handle list. No
+target process handle, token, key or protected file handle is passed to probes.
+
+Launch failures record the failing stage and immediate API error before cleanup.
+A later wrapper's last-error value is not treated as proof of which call failed,
+and a launch error never counts as a successful access denial.
 
 ## Executable acceptance matrix
 

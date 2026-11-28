@@ -64,6 +64,7 @@ typedef struct HostState {
     wchar_t pin[CUSTODY_PATH_CHARS];
     wchar_t verifier[CUSTODY_PATH_CHARS];
     wchar_t endpoint[LAB_MAX_ENDPOINT_CHARS];
+    wchar_t local_appdata[CUSTODY_PATH_CHARS];
     wchar_t environment[CUSTODY_PATH_CHARS * 3u];
     wchar_t trusted_environment[CUSTODY_PATH_CHARS * 3u];
     PSECURITY_DESCRIPTOR protected_dir;
@@ -338,27 +339,29 @@ static int expected_descriptor(PSECURITY_DESCRIPTOR descriptor, int directory)
     return seen == 7;
 }
 
-static int protected_working_directory(void)
+static DWORD protected_working_directory(void)
 {
     HANDLE directory = INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION info;
     PSECURITY_DESCRIPTOR descriptor = NULL;
-    int valid = 0;
+    DWORD status = ERROR_INVALID_DATA;
     if (!ordinary_path(state.launch, 0)) goto done;
     directory = CreateFileW(state.launch, FILE_READ_ATTRIBUTES | READ_CONTROL,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (directory == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(directory, &info)
-            || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-            || GetSecurityInfo(directory, SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
-                NULL, NULL, NULL, NULL, &descriptor) != ERROR_SUCCESS) goto done;
-    valid = expected_descriptor(descriptor, 1);
+    if (directory == INVALID_HANDLE_VALUE) { status = GetLastError(); goto done; }
+    if (!GetFileInformationByHandle(directory, &info)) { status = GetLastError(); goto done; }
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) goto done;
+    status = GetSecurityInfo(directory, SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+        NULL, NULL, NULL, NULL, &descriptor);
+    if (status != ERROR_SUCCESS) goto done;
+    status = expected_descriptor(descriptor, 1) ? ERROR_SUCCESS : ERROR_INVALID_SECURITY_DESCR;
 done:
     if (descriptor != NULL) LocalFree(descriptor);
     if (directory != INVALID_HANDLE_VALUE) CloseHandle(directory);
-    return valid;
+    return status;
 }
 
 static int snapshot_file(const wchar_t *path, const char *object, const char *phase, int directory, HostFile *out)
@@ -400,6 +403,30 @@ done:
     return ok;
 }
 
+static int profile_environment(void)
+{
+    wchar_t local[CUSTODY_PATH_CHARS], profile[CUSTODY_PATH_CHARS];
+    DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, ARRAYSIZE(local));
+    DWORD attributes;
+    if (length == 0) return 0;
+    /* Forward one validated user-profile path, never the inherited environment.
+     * Windows supplies the package-specific redirection when creating the AC. */
+    if (length >= ARRAYSIZE(local) || state.profile_folder == NULL
+            || !absolute_path(local, state.local_appdata)
+            || !absolute_path(state.profile_folder, profile)
+            || !ordinary_path(state.local_appdata, 0) || !ordinary_path(profile, 0)
+            || !path_under(profile, state.local_appdata)) {
+        SetLastError(ERROR_BAD_ENVIRONMENT); return 0;
+    }
+    attributes = GetFileAttributesW(state.local_appdata);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) { SetLastError(ERROR_BAD_ENVIRONMENT); return 0; }
+    attributes = GetFileAttributesW(profile);
+    if (attributes == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) { SetLastError(ERROR_BAD_ENVIRONMENT); return 0; }
+    return 1;
+}
+
 static int make_environment(wchar_t *environment, size_t capacity, const wchar_t *temporary)
 {
     wchar_t windows[CUSTODY_PATH_CHARS];
@@ -411,6 +438,7 @@ static int make_environment(wchar_t *environment, size_t capacity, const wchar_t
     if (FAILED(StringCchPrintfW(next, left, L"%s=%s", (key), (value)))) return 0; \
     used = wcslen(next) + 1; next += used; left -= used; \
 } while (0)
+    ENV_PART(L"LOCALAPPDATA", state.local_appdata);
     ENV_PART(L"SystemRoot", windows);
     ENV_PART(L"TEMP", temporary);
     ENV_PART(L"TMP", temporary);
@@ -436,7 +464,8 @@ static int command_line(wchar_t *out, size_t capacity, const wchar_t *executable
 }
 
 static int launch_process(HostProcess *process, const wchar_t *executable, const wchar_t **arguments,
-        size_t argument_count, int sandbox, const wchar_t *stdout_name, const wchar_t *stderr_name)
+        size_t argument_count, int sandbox, const wchar_t *stdout_name, const wchar_t *stderr_name,
+        const char *actor, const char *phase)
 {
     STARTUPINFOEXW startup;
     SECURITY_CAPABILITIES capabilities;
@@ -446,6 +475,9 @@ static int launch_process(HostProcess *process, const wchar_t *executable, const
     SIZE_T attribute_bytes = 0;
     DWORD count = (sandbox ? 1u : 0u) + (stdout_name != NULL ? 1u : 0u);
     DWORD flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW;
+    DWORD failure_error = ERROR_INVALID_PARAMETER;
+    const char *failure = "LAUNCH_COMMAND_LINE";
+    const char *error_source = "contract";
     unsigned int index;
     int ok = 0, initialized = 0;
     ZeroMemory(process, sizeof(*process));
@@ -453,43 +485,88 @@ static int launch_process(HostProcess *process, const wchar_t *executable, const
     ZeroMemory(&capabilities, sizeof(capabilities));
     ZeroMemory(&inheritable, sizeof(inheritable));
     startup.StartupInfo.cb = sizeof(startup);
-    if (!command_line(command, ARRAYSIZE(command), executable, arguments, argument_count)
-            || FAILED(StringCchCopyW(process->image, ARRAYSIZE(process->image), executable))) goto done;
+    if (!command_line(command, ARRAYSIZE(command), executable, arguments, argument_count)) goto done;
+    failure = "LAUNCH_IMAGE_PATH";
+    if (FAILED(StringCchCopyW(process->image, ARRAYSIZE(process->image), executable))) {
+        failure_error = ERROR_INSUFFICIENT_BUFFER; goto done;
+    }
     /* A live CWD locks its directory against DELETE opens. Use the separate
      * protected launch directory so the trusted_dir positive control is real. */
-    if (stdout_name != NULL && !protected_working_directory()) goto done;
+    if (stdout_name != NULL) {
+        failure = "LAUNCH_PROTECTED_WORKDIR"; error_source = "returned_status";
+        failure_error = protected_working_directory();
+        if (failure_error != ERROR_SUCCESS) goto done;
+    }
     if (count != 0) {
-        (void)InitializeProcThreadAttributeList(NULL, count, 0, &attribute_bytes);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || attribute_bytes == 0) goto done;
+        BOOL queried;
+        failure = "LAUNCH_ATTRIBUTE_SIZE"; error_source = "win32";
+        queried = InitializeProcThreadAttributeList(NULL, count, 0, &attribute_bytes);
+        failure_error = GetLastError();
+        if (queried || attribute_bytes == 0) {
+            failure_error = ERROR_INVALID_DATA; error_source = "contract"; goto done;
+        }
+        if (failure_error != ERROR_INSUFFICIENT_BUFFER) goto done;
+        failure = "LAUNCH_ATTRIBUTE_ALLOCATION"; error_source = "allocation";
         startup.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, attribute_bytes);
-        if (startup.lpAttributeList == NULL || !InitializeProcThreadAttributeList(startup.lpAttributeList, count, 0, &attribute_bytes)) goto done;
+        if (startup.lpAttributeList == NULL) { failure_error = ERROR_NOT_ENOUGH_MEMORY; goto done; }
+        failure = "LAUNCH_ATTRIBUTE_INITIALIZE"; error_source = "win32";
+        if (!InitializeProcThreadAttributeList(startup.lpAttributeList, count, 0, &attribute_bytes)) {
+            failure_error = GetLastError(); goto done;
+        }
         initialized = 1;
         flags |= EXTENDED_STARTUPINFO_PRESENT;
     } else startup.StartupInfo.cb = sizeof(STARTUPINFOW);
     if (sandbox) {
         capabilities.AppContainerSid = state.package;
+        failure = "LAUNCH_SECURITY_CAPABILITIES"; error_source = "win32";
         if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                &capabilities, sizeof(capabilities), NULL, NULL)) goto done;
+                &capabilities, sizeof(capabilities), NULL, NULL)) {
+            failure_error = GetLastError(); goto done;
+        }
     }
     if (stdout_name != NULL) {
+        failure = "LAUNCH_LOG_PATHS"; error_source = "contract"; failure_error = ERROR_INSUFFICIENT_BUFFER;
         if (!join_path(output, state.evidence, stdout_name) || !join_path(error, state.evidence, stderr_name)) goto done;
         inheritable.nLength = sizeof(inheritable); inheritable.bInheritHandle = TRUE;
+        failure = "LAUNCH_STDIN_OPEN"; error_source = "win32";
         inherited[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (inherited[0] == INVALID_HANDLE_VALUE) { failure_error = GetLastError(); goto done; }
+        failure = "LAUNCH_STDOUT_OPEN";
         inherited[1] = CreateFileW(output, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (inherited[1] == INVALID_HANDLE_VALUE) { failure_error = GetLastError(); goto done; }
+        failure = "LAUNCH_STDERR_OPEN";
         inherited[2] = CreateFileW(error, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-        for (index = 0; index < ARRAYSIZE(inherited); ++index) if (inherited[index] == INVALID_HANDLE_VALUE) goto done;
+        if (inherited[2] == INVALID_HANDLE_VALUE) { failure_error = GetLastError(); goto done; }
+        failure = "LAUNCH_HANDLE_LIST";
         if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inherited, sizeof(inherited), NULL, NULL)) goto done;
+                inherited, sizeof(inherited), NULL, NULL)) {
+            failure_error = GetLastError(); goto done;
+        }
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = inherited[0]; startup.StartupInfo.hStdOutput = inherited[1]; startup.StartupInfo.hStdError = inherited[2];
     }
+    failure = "LAUNCH_CREATE_PROCESS"; error_source = "win32";
     if (!CreateProcessW(executable, command, NULL, NULL, stdout_name != NULL, flags,
             stdout_name != NULL ? state.trusted_environment : state.environment,
-            stdout_name != NULL ? state.launch : state.control, &startup.StartupInfo, &process->pi)) goto done;
+            stdout_name != NULL ? state.launch : state.control, &startup.StartupInfo, &process->pi)) {
+        failure_error = GetLastError(); goto done;
+    }
     process->started = 1;
-    if (!AssignProcessToJobObject(state.job, process->pi.hProcess)) goto done;
+    failure = "LAUNCH_ASSIGN_JOB";
+    if (!AssignProcessToJobObject(state.job, process->pi.hProcess)) {
+        failure_error = GetLastError(); goto done;
+    }
     ok = 1;
 done:
+    if (!ok) {
+        /* Capture was immediate at the failing API, before any cleanup call.
+         * Fixed context labels contain no paths or inherited environment. */
+        printf("{\"event\":\"custody_error\",\"reason\":\"%s\",\"win32_error\":%lu,"
+               "\"error_source\":\"%s\",\"sandbox\":%s,\"actor\":\"%s\",\"phase\":\"%s\","
+               "\"pid\":%lu,\"process_created\":%s}\n", failure, failure_error, error_source,
+               json_bool(sandbox), actor, phase, process->pi.dwProcessId, json_bool(process->started));
+        fflush(stdout);
+    }
     if (!ok && process->started) {
         (void)TerminateProcess(process->pi.hProcess, 94);
         if (WaitForSingleObject(process->pi.hProcess, 2000) != WAIT_OBJECT_0) state.child_cleanup_failed = 1;
@@ -499,6 +576,7 @@ done:
     for (index = 0; index < ARRAYSIZE(inherited); ++index) if (inherited[index] != INVALID_HANDLE_VALUE) CloseHandle(inherited[index]);
     if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
     if (startup.lpAttributeList != NULL) HeapFree(GetProcessHeap(), 0, startup.lpAttributeList);
+    if (!ok) SetLastError(failure_error);
     return ok;
 }
 
@@ -654,7 +732,7 @@ static int run_probe(int sandbox, int files)
         arguments[2] = broker_pid; arguments[3] = verifier_pid; arguments[4] = state.control; arguments[5] = report;
         count = 6;
     }
-    if (!launch_process(&process, state.probe, arguments, count, sandbox, NULL, NULL)) goto done;
+    if (!launch_process(&process, state.probe, arguments, count, sandbox, NULL, NULL, actor, phase)) goto done;
     pid = process.pi.dwProcessId;
     if (!check_token(process.pi.hProcess, actor, phase, sandbox, 0) || ResumeThread(process.pi.hThread) == (DWORD)-1) goto done;
     ran = 1;
@@ -866,6 +944,8 @@ static int run_lab(int argc, wchar_t **argv)
     if (!ConvertSidToStringSidW(state.package, &package_text)
             || FAILED(GetAppContainerFolderPath(package_text, &state.profile_folder))) goto done;
     LocalFree(package_text); package_text = NULL;
+    failure = "PROFILE_LOCALAPPDATA_CONTRACT";
+    if (!profile_environment()) goto done;
     failure = "FIXTURE_CREATION";
     state.protected_dir = make_descriptor(1, 0);
     state.protected_file = make_descriptor(0, 0);
@@ -893,7 +973,7 @@ static int run_lab(int argc, wchar_t **argv)
     if (state.job == NULL || !SetInformationJobObject(state.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto done;
     failure = "BROKER_LAUNCH";
     arguments[0] = L"--lab"; arguments[1] = state.endpoint; arguments[2] = state.pin; arguments[3] = L"good";
-    if (!launch_process(&state.broker, server, arguments, 4, 0, L"broker.stdout.log", L"broker.stderr.log")
+    if (!launch_process(&state.broker, server, arguments, 4, 0, L"broker.stdout.log", L"broker.stderr.log", "broker", "processes")
             || !check_token(state.broker.pi.hProcess, "broker", "processes", 0, 1)
             || ResumeThread(state.broker.pi.hThread) == (DWORD)-1 || !wait_broker_ready()
             || !valid_pin() || !apply_file_descriptor(state.pin)) goto done;
@@ -906,7 +986,7 @@ static int run_lab(int argc, wchar_t **argv)
     if (!run_probe(0, 1) || !run_probe(1, 1)) goto done;
     failure = "VERIFIER_LAUNCH";
     arguments[3] = L"verify";
-    if (!launch_process(&state.verifier_process, state.verifier, arguments, 4, 0, L"verifier.stdout.log", L"verifier.stderr.log")
+    if (!launch_process(&state.verifier_process, state.verifier, arguments, 4, 0, L"verifier.stdout.log", L"verifier.stderr.log", "verifier", "processes")
             || !check_token(state.verifier_process.pi.hProcess, "verifier", "processes", 0, 1)
             || !observe_process(&state.broker, "broker", "before", 1)
             || !observe_process(&state.verifier_process, "verifier", "before", 1)) goto done;
