@@ -1,0 +1,90 @@
+{
+  "schema_version": "triage-finding/v0",
+  "repository": {
+    "path": "/workspace/scratch/636853e5c9bf/continuityos",
+    "revision": "d6096405b07fc151e45493a845d6d52f76c924f9"
+  },
+  "findings": [
+    {
+      "triage_item_id": "triage-001",
+      "input_id": "check-141056949966-annotation-111877051129",
+      "source_type": "sarif",
+      "title": "Clear-text logging of sensitive information",
+      "normalized_input": {
+        "vulnerable_component": "continuityos/gate/cli.py preflight --json",
+        "claimed_source": "context_identity(evaluation_context), assigned to trusted_context_identity at gate/engine.py:165",
+        "claimed_sink": "print(json.dumps(r, ensure_ascii=False, sort_keys=True)) at gate/cli.py:1713",
+        "claimed_control": "sensitive-data removal before CLI output",
+        "affected_version_or_path": "PR #221 head d6096405b07fc151e45493a845d6d52f76c924f9",
+        "preconditions": [
+          "caller invokes the local preflight --json command with an existing context database"
+        ],
+        "impact": "CodeQL classifies the returned context metadata as a secret and reports clear-text output",
+        "references": [
+          "https://github.com/bitmaster162/continuityos/pull/221/files#annotation_111877051129",
+          "https://github.com/bitmaster162/continuityos/actions/runs/46170154467/job/141056504014",
+          "https://github.com/github/codeql/blob/codeql-cli/v2.27.5/shared/concepts/codeql/concepts/internal/SensitiveDataHeuristics.qll",
+          "https://github.com/github/codeql/blob/codeql-cli/v2.27.5/python/ql/lib/semmle/python/dataflow/new/SensitiveDataSources.qll"
+        ]
+      },
+      "verdict": "not_actionable",
+      "confidence": "high",
+      "affected_locations": [
+        {
+          "label": "reported source",
+          "path": "continuityos/gate/engine.py",
+          "lines": "165",
+          "detail": "computed context identity is assigned to a variable whose trusted prefix matches the scanner heuristic"
+        },
+        {
+          "label": "producer",
+          "path": "continuityos/db.py",
+          "lines": "45-164",
+          "detail": "returns database identity metadata and content hashes; raw logical rows are not returned"
+        },
+        {
+          "label": "sink",
+          "path": "continuityos/gate/cli.py",
+          "lines": "1704-1715",
+          "detail": "the explicit local JSON command emits the preflight result"
+        }
+      ],
+      "reachable_path": [
+        "context_identity returns local database and scope identity metadata",
+        "preflight assigns that metadata to trusted_context_identity",
+        "result.context.identity retains the same mapping",
+        "the explicit local preflight --json interface serializes that result"
+      ],
+      "boundary_assessment": {
+        "product_surface": "CLI",
+        "source_trust": "trusted_operator",
+        "boundary_crossed": false,
+        "policy_basis": "SECURITY.md scopes CLI and integrity; db.context_identity and preflight define identity metadata as part of the local receipt. No credential read or external disclosure is on the reported source path."
+      },
+      "exploitability_stack_rank": {
+        "rank_queue": null,
+        "rank": null,
+        "rationale": "not actionable: the reported secret classification arises from a local identifier heuristic; static producer tracing shows context metadata rather than credential material",
+        "drivers": []
+      },
+      "evidence": [
+        "Provider check confirms the high-severity rule and sink; UI related-location request identifies the engine assignment.",
+        "CodeQL job log identifies CLI 2.27.5.",
+        "The exact 2.27.5 maybeSecret regex matches trusted, and SensitiveVariableAssignment marks the assigned expression as the source.",
+        "Static inspection traced all fields produced by context_identity: path, path/context hashes, row count, scheme, optional scope binding and recorded source label.",
+        "Provider API confirms the synthetic PR merge 2e98065ff36f84e83eab7ae31c240e07e29da01e and head d6096405b07fc151e45493a845d6d52f76c924f9 have identical tree 634673d386f3d080869bd94bc704fde6e1e0ff70."
+      ],
+      "counterevidence": [
+        "No key, password, token or raw logical database rows are returned by the reported producer.",
+        "The same metadata is intentionally bound into the preflight ledger and consumed by execution/context validation.",
+        "Changing output or deleting identity metadata would alter the existing receipt contract without evidence that it fixes a credential disclosure."
+      ],
+      "proof_gaps": [
+        "The full SARIF and all three rendered dataflow paths were unavailable; only one related source coordinate was exposed. This triage is limited to the observed occurrence and its statically inspected producer, not a repository-wide secrecy certification.",
+        "A fresh CodeQL run is required after the proposed naming clarification."
+      ],
+      "recommended_next_step": "clarify the internal variable name, independently review unchanged semantics, and re-run unchanged CI",
+      "fix_finding_handoff": null
+    }
+  ]
+}
