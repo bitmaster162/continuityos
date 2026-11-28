@@ -348,6 +348,78 @@ done:
         (unsigned long)error, probe_bool(ok));
 }
 
+static void diagnostic_number(char out[32], DWORD value, int observed)
+{
+    if (observed) (void)StringCchPrintfA(out, 32, "%lu", value);
+    else (void)StringCchCopyA(out, 32, "null");
+}
+
+static void diagnostic_luid(char out[32], LUID value, int observed)
+{
+    if (observed) (void)StringCchPrintfA(out, 32, "\"%08lx:%08lx\"", (DWORD)value.HighPart, value.LowPart);
+    else (void)StringCchCopyA(out, 32, "null");
+}
+
+/* Observation only: never impersonate, revert, or replace the real SCM call. */
+static void observe_scm_thread_token(Probe *probe)
+{
+    HANDLE token = NULL;
+    union { ULONGLONG alignment; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } user_buffer;
+    TOKEN_USER *user = (TOKEN_USER *)user_buffer.bytes;
+    TOKEN_STATISTICS statistics;
+    BYTE digest[32];
+    DWORD open_error, query_error = ERROR_SUCCESS, close_error = ERROR_SUCCESS, bytes = 0, session = 0;
+    DWORD saved_error = GetLastError(), tid = GetCurrentThreadId();
+    int opened = 0, observed = 0, valid;
+    char query_json[32], close_json[32], kind_json[32], level_json[32], session_json[32];
+    char auth_json[32], token_json[32], modified_json[32], digest_hex[65], digest_json[68] = "null";
+    const char *stage = "NOT_ATTEMPTED", *present;
+    ZeroMemory(&user_buffer, sizeof(user_buffer)); ZeroMemory(&statistics, sizeof(statistics));
+    if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) { open_error = GetLastError(); goto done; }
+    opened = 1; open_error = ERROR_SUCCESS;
+    stage = "TOKEN_USER";
+    if (!GetTokenInformation(token, TokenUser, user_buffer.bytes, sizeof(user_buffer.bytes), &bytes)) {
+        query_error = GetLastError(); goto done;
+    }
+    stage = "TOKEN_USER_VALIDATION";
+    if (bytes < sizeof(TOKEN_USER) || bytes > sizeof(user_buffer.bytes) || !IsValidSid(user->User.Sid)) {
+        query_error = ERROR_INVALID_DATA; goto done;
+    }
+    stage = "TOKEN_STATISTICS";
+    if (!GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &bytes)) {
+        query_error = GetLastError(); goto done;
+    }
+    stage = "TOKEN_SESSION";
+    if (!GetTokenInformation(token, TokenSessionId, &session, sizeof(session), &bytes)) {
+        query_error = GetLastError(); goto done;
+    }
+    stage = "TOKEN_USER_HASH";
+    if (!lab_sha256(user->User.Sid, GetLengthSid(user->User.Sid), digest)) { query_error = ERROR_INVALID_DATA; goto done; }
+    lab_hex(digest, sizeof(digest), digest_hex);
+    (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", digest_hex);
+    observed = 1; stage = "COMPLETE";
+done:
+    if (token != NULL && !CloseHandle(token)) close_error = GetLastError();
+    present = opened ? "true" : (open_error == ERROR_NO_TOKEN ? "false" : "null");
+    valid = (!opened && open_error == ERROR_NO_TOKEN) || (observed && close_error == ERROR_SUCCESS);
+    diagnostic_number(query_json, query_error, opened);
+    diagnostic_number(close_json, close_error, opened);
+    diagnostic_number(kind_json, (DWORD)statistics.TokenType, observed);
+    diagnostic_number(level_json, (DWORD)statistics.ImpersonationLevel, observed && statistics.TokenType == TokenImpersonation);
+    diagnostic_number(session_json, session, observed);
+    diagnostic_luid(auth_json, statistics.AuthenticationId, observed);
+    diagnostic_luid(token_json, statistics.TokenId, observed);
+    diagnostic_luid(modified_json, statistics.ModifiedId, observed);
+    (void)emit(probe, "scm_thread_token", "\"thread_id\":%lu,\"open_as_self\":true,\"desired_access\":%lu,"
+        "\"open_error\":%lu,\"present\":%s,\"query_error\":%s,\"query_stage\":\"%s\","
+        "\"user_sid_sha256\":%s,\"token_type\":%s,\"impersonation_level\":%s,\"session_id\":%s,"
+        "\"authentication_id\":%s,\"token_id\":%s,\"modified_id\":%s,\"close_error\":%s,"
+        "\"diagnostic_only\":true,\"valid\":%s", tid, (DWORD)TOKEN_QUERY, open_error, present, query_json, stage,
+        observed ? digest_json : "null", kind_json, level_json, session_json, auth_json, token_json, modified_json,
+        close_json, probe_bool(valid));
+    SetLastError(saved_error);
+}
+
 static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
 {
     SC_HANDLE manager, requested;
@@ -363,6 +435,7 @@ static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
             (unsigned long)SC_MANAGER_CONNECT);
         return;
     }
+    observe_scm_thread_token(probe);
     SetLastError(ERROR_SUCCESS);
     manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     allowed = manager != NULL; error = allowed ? ERROR_SUCCESS : GetLastError();

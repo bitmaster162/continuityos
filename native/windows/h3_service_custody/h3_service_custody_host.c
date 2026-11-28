@@ -32,6 +32,21 @@ typedef struct ProbeExitObservation {
     int attempted, observed;
 } ProbeExitObservation;
 
+typedef struct ScmDescriptorObservation {
+    BYTE *data, digest[32];
+    DWORD bytes;
+    int observed, valid;
+} ScmDescriptorObservation;
+
+typedef struct ScmTokenObservation {
+    TOKEN_USER *user;
+    TOKEN_GROUPS *groups;
+    TOKEN_PRIVILEGES *privileges;
+    TOKEN_STATISTICS statistics;
+    DWORD session;
+    int valid;
+} ScmTokenObservation;
+
 typedef struct Host {
     H3sLedger ledger;
     wchar_t ledger_path[H3S_PATH_CHARS], bin[H3S_PATH_CHARS], data[H3S_PATH_CHARS];
@@ -46,10 +61,10 @@ typedef struct Host {
     ProcessObservation targets[4], wrongpin;
     PROCESS_INFORMATION probe_process;
     const char *probe_phase;
-    BYTE service_security[32], service_config[32];
+    BYTE service_security[32], service_config[32], scm_before[32];
     ULONGLONG start, cleanup_deadline;
     DWORD reports, controls, ancestors, probes_passed, job_sequence;
-    int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed, probe_child_exited;
+    int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed, probe_child_exited, scm_before_valid;
 } Host;
 
 static Host host;
@@ -173,6 +188,383 @@ done:
     if (label != NULL) HeapFree(GetProcessHeap(), 0, label);
     if (token != NULL) CloseHandle(token);
     return valid;
+}
+
+/* Existing SCM policy is observed, never replaced with the fixture policy.
+ * QueryServiceObjectSecurity explicitly does not support LABEL information. */
+static void observe_scm_descriptor(const char *phase, DWORD probe_pid, ScmDescriptorObservation *observation)
+{
+    const DWORD information = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    SC_HANDLE manager = NULL;
+    PSID owner = NULL, group = NULL;
+    PACL dacl = NULL;
+    LPWSTR owner_text = NULL, group_text = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0, needed = 0, error = ERROR_SUCCESS, open_error, query_error = 0, close_error = 0;
+    DWORD saved_error = GetLastError(), chunks = 0, offset, index = 0;
+    BOOL owner_defaulted = FALSE, group_defaulted = FALSE, dacl_present = FALSE, dacl_defaulted = FALSE;
+    int query_attempted = 0, close_attempted = 0;
+    char owner_json[256] = "null", group_json[256] = "null", digest_hex[65], digest_json[68] = "null";
+    char query_json[32], close_json[32], bytes_json[32], control_json[32], count_json[32];
+    const char *stage = "OPEN", *same = "null";
+    ZeroMemory(observation, sizeof(*observation));
+    manager = OpenSCManagerW(NULL, NULL, READ_CONTROL | SC_MANAGER_CONNECT);
+    open_error = manager != NULL ? ERROR_SUCCESS : GetLastError();
+    if (manager == NULL) { error = open_error; goto done; }
+    stage = "ALLOCATE";
+    observation->data = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 8192u);
+    if (observation->data == NULL) { error = ERROR_NOT_ENOUGH_MEMORY; goto done; }
+    stage = "QUERY"; query_attempted = 1;
+    if (!QueryServiceObjectSecurity(manager, information, observation->data, 8192u, &needed)) {
+        query_error = GetLastError(); error = query_error; goto done;
+    }
+    stage = "VALIDATE";
+    if (!IsValidSecurityDescriptor(observation->data)) { error = ERROR_INVALID_SECURITY_DESCR; goto done; }
+    observation->bytes = GetSecurityDescriptorLength(observation->data);
+    if (observation->bytes == 0 || observation->bytes > 8192u) { error = ERROR_INVALID_SECURITY_DESCR; goto done; }
+    if (!GetSecurityDescriptorOwner(observation->data, &owner, &owner_defaulted)
+            || !GetSecurityDescriptorGroup(observation->data, &group, &group_defaulted)
+            || !GetSecurityDescriptorDacl(observation->data, &dacl_present, &dacl, &dacl_defaulted)
+            || !GetSecurityDescriptorControl(observation->data, &control, &revision)) {
+        error = GetLastError(); goto done;
+    }
+    if (owner == NULL || group == NULL || !IsValidSid(owner) || !IsValidSid(group)
+            || (dacl != NULL && !IsValidAcl(dacl)) || !(control & SE_SELF_RELATIVE)) {
+        error = ERROR_INVALID_SECURITY_DESCR; goto done;
+    }
+    stage = "SID_TEXT";
+    if (!ConvertSidToStringSidW(owner, &owner_text) || !ConvertSidToStringSidW(group, &group_text)) {
+        error = GetLastError(); goto done;
+    }
+    stage = "SID_FORMAT";
+    if (!h3s_json_wide(owner_text, owner_json, sizeof(owner_json))
+            || !h3s_json_wide(group_text, group_json, sizeof(group_json))) { error = ERROR_INVALID_DATA; goto done; }
+    stage = "HASH";
+    if (!lab_sha256(observation->data, observation->bytes, observation->digest)) { error = ERROR_INVALID_DATA; goto done; }
+    lab_hex(observation->digest, sizeof(observation->digest), digest_hex);
+    (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", digest_hex);
+    observation->observed = 1; chunks = (observation->bytes + 511u) / 512u;
+    if (strcmp(phase, "before_processes") == 0 && host.scm_before_valid)
+        same = h3s_bool(memcmp(host.scm_before, observation->digest, sizeof(host.scm_before)) == 0);
+    stage = "COMPLETE";
+done:
+    if (manager != NULL) {
+        close_attempted = 1;
+        if (!CloseServiceHandle(manager)) {
+            close_error = GetLastError();
+            if (error == ERROR_SUCCESS) { stage = "CLOSE"; error = close_error; }
+        }
+    }
+    observation->valid = observation->observed && error == ERROR_SUCCESS && close_error == ERROR_SUCCESS;
+    diagnostic_dword(query_json, query_error, query_attempted);
+    diagnostic_dword(close_json, close_error, close_attempted);
+    diagnostic_dword(bytes_json, observation->bytes, observation->observed);
+    diagnostic_dword(control_json, (DWORD)control, observation->observed);
+    diagnostic_dword(count_json, dacl != NULL ? (DWORD)dacl->AceCount : 0, observation->observed);
+    h3s_emit("{\"event\":\"h3s_scm_descriptor\",\"phase\":\"%s\",\"controller_pid\":%lu,\"probe_pid\":%lu,"
+        "\"mask\":%lu,\"security_information\":%lu,\"stage\":\"%s\",\"error\":%lu,"
+        "\"open_error\":%lu,\"query_error\":%s,\"close_error\":%s,\"sd_bytes\":%s,\"sd_sha256\":%s,\"chunk_count\":%lu,"
+        "\"owner_sid\":%s,\"group_sid\":%s,\"control\":%s,\"dacl_present\":%s,\"dacl_null\":%s,"
+        "\"dacl_defaulted\":%s,\"ace_count\":%s,\"same_as_before\":%s,\"label_observed\":false,"
+        "\"diagnostic_only\":true,\"valid\":%s}\n",
+        phase, GetCurrentProcessId(), probe_pid, (DWORD)(READ_CONTROL | SC_MANAGER_CONNECT), information,
+        stage, error, open_error, query_json, close_json, bytes_json, digest_json, chunks,
+        observation->observed ? owner_json : "null", observation->observed ? group_json : "null", control_json,
+        observation->observed ? h3s_bool(dacl_present) : "null", observation->observed ? h3s_bool(dacl == NULL) : "null",
+        observation->observed ? h3s_bool(dacl_defaulted) : "null", count_json, same, h3s_bool(observation->valid));
+    if (observation->observed) for (offset = 0; offset < observation->bytes; offset += 512u, ++index) {
+        DWORD count = observation->bytes - offset;
+        char hex[1025];
+        if (count > 512u) count = 512u;
+        lab_hex(observation->data + offset, count, hex);
+        h3s_emit("{\"event\":\"h3s_scm_descriptor_chunk\",\"phase\":\"%s\",\"probe_pid\":%lu,"
+            "\"index\":%lu,\"offset\":%lu,\"bytes\":%lu,\"hex\":\"%s\"}\n", phase, probe_pid, index, offset, count, hex);
+    }
+    if (owner_text != NULL) LocalFree(owner_text);
+    if (group_text != NULL) LocalFree(group_text);
+    SetLastError(saved_error);
+}
+
+static void *scm_token_data(HANDLE token, TOKEN_INFORMATION_CLASS kind, DWORD *length, DWORD *error)
+{
+    DWORD needed = 0, immediate;
+    void *result;
+    BOOL queried = GetTokenInformation(token, kind, NULL, 0, &needed);
+    immediate = queried ? ERROR_SUCCESS : GetLastError();
+    if (queried || immediate != ERROR_INSUFFICIENT_BUFFER) { *error = immediate != 0 ? immediate : ERROR_INVALID_DATA; return NULL; }
+    if (needed == 0 || needed > H3S_REPORT_LIMIT) { *error = ERROR_INVALID_DATA; return NULL; }
+    result = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, needed);
+    if (result == NULL) { *error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!GetTokenInformation(token, kind, result, needed, length)) {
+        *error = GetLastError(); HeapFree(GetProcessHeap(), 0, result); return NULL;
+    }
+    *error = ERROR_SUCCESS;
+    return result;
+}
+
+static void scm_luid_json(char out[32], LUID value, int observed)
+{
+    if (observed) (void)StringCchPrintfA(out, 32, "\"%08lx:%08lx\"", (DWORD)value.HighPart, value.LowPart);
+    else (void)StringCchCopyA(out, 32, "null");
+}
+
+static void observe_scm_token(HANDLE token, DWORD pid, const char *source, ScmTokenObservation *observation)
+{
+    DWORD error = ERROR_SUCCESS, length = 0, user_bytes = 0, group_bytes = 0, privilege_bytes = 0, index;
+    LPWSTR user_text = NULL;
+    char user_json[256] = "null", digest_json[68] = "null", hex[65], kind_json[32], level_json[32], session_json[32];
+    char auth_json[32], token_json[32], modified_json[32], groups_json[32], privileges_json[32];
+    BYTE digest[32];
+    const char *stage = "TOKEN_USER";
+    ZeroMemory(observation, sizeof(*observation));
+    observation->user = scm_token_data(token, TokenUser, &user_bytes, &error);
+    if (observation->user == NULL) goto done;
+    stage = "TOKEN_GROUPS";
+    observation->groups = scm_token_data(token, TokenGroups, &group_bytes, &error);
+    if (observation->groups == NULL) goto done;
+    stage = "TOKEN_PRIVILEGES";
+    observation->privileges = scm_token_data(token, TokenPrivileges, &privilege_bytes, &error);
+    if (observation->privileges == NULL) goto done;
+    stage = "TOKEN_STATISTICS";
+    if (!GetTokenInformation(token, TokenStatistics, &observation->statistics, sizeof(observation->statistics), &length)) {
+        error = GetLastError(); goto done;
+    }
+    stage = "TOKEN_SESSION";
+    if (!GetTokenInformation(token, TokenSessionId, &observation->session, sizeof(observation->session), &length)) {
+        error = GetLastError(); goto done;
+    }
+    stage = "TOKEN_LAYOUT";
+    if (user_bytes < sizeof(TOKEN_USER) || group_bytes < (DWORD)FIELD_OFFSET(TOKEN_GROUPS, Groups)
+            || privilege_bytes < (DWORD)FIELD_OFFSET(TOKEN_PRIVILEGES, Privileges)
+            || observation->groups->GroupCount > 1024u || observation->privileges->PrivilegeCount > 128u
+            || group_bytes < (DWORD)FIELD_OFFSET(TOKEN_GROUPS, Groups) + observation->groups->GroupCount * sizeof(SID_AND_ATTRIBUTES)
+            || privilege_bytes < (DWORD)FIELD_OFFSET(TOKEN_PRIVILEGES, Privileges) + observation->privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES)
+            || observation->statistics.GroupCount != observation->groups->GroupCount
+            || observation->statistics.PrivilegeCount != observation->privileges->PrivilegeCount
+            || !IsValidSid(observation->user->User.Sid)) { error = ERROR_INVALID_DATA; goto done; }
+    for (index = 0; index < observation->groups->GroupCount; ++index)
+        if (!IsValidSid(observation->groups->Groups[index].Sid)) { error = ERROR_INVALID_DATA; goto done; }
+    stage = "TOKEN_USER_SID";
+    if (!ConvertSidToStringSidW(observation->user->User.Sid, &user_text)) { error = GetLastError(); goto done; }
+    stage = "TOKEN_USER_HASH";
+    if (!h3s_json_wide(user_text, user_json, sizeof(user_json))
+            || !lab_sha256(observation->user->User.Sid, GetLengthSid(observation->user->User.Sid), digest)) {
+        error = ERROR_INVALID_DATA; goto done;
+    }
+    lab_hex(digest, sizeof(digest), hex);
+    (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", hex);
+    stage = "TOKEN_GROUP_SID";
+    for (index = 0; index < observation->groups->GroupCount; ++index) {
+        LPWSTR sid_text = NULL;
+        if (!ConvertSidToStringSidW(observation->groups->Groups[index].Sid, &sid_text)) { error = GetLastError(); goto done; }
+        h3s_emit("{\"event\":\"h3s_scm_token_group\",\"phase\":\"processes\",\"pid\":%lu,\"token_source\":\"%s\","
+            "\"index\":%lu,\"sid\":\"%S\",\"attributes\":%lu}\n", pid, source, index,
+            sid_text, observation->groups->Groups[index].Attributes);
+        LocalFree(sid_text);
+    }
+    stage = "TOKEN_PRIVILEGE_NAME";
+    for (index = 0; index < observation->privileges->PrivilegeCount; ++index) {
+        LUID_AND_ATTRIBUTES *privilege = &observation->privileges->Privileges[index];
+        wchar_t name[128];
+        DWORD count = ARRAYSIZE(name);
+        if (!LookupPrivilegeNameW(NULL, &privilege->Luid, name, &count)) { error = GetLastError(); goto done; }
+        h3s_emit("{\"event\":\"h3s_scm_token_privilege\",\"phase\":\"processes\",\"pid\":%lu,\"token_source\":\"%s\","
+            "\"index\":%lu,\"luid\":\"%08lx:%08lx\",\"name\":\"%S\",\"attributes\":%lu}\n", pid, source, index,
+            (DWORD)privilege->Luid.HighPart, privilege->Luid.LowPart, name, privilege->Attributes);
+    }
+    stage = "COMPLETE"; observation->valid = 1;
+done:
+    diagnostic_dword(kind_json, (DWORD)observation->statistics.TokenType, observation->valid);
+    diagnostic_dword(level_json, (DWORD)observation->statistics.ImpersonationLevel,
+        observation->valid && observation->statistics.TokenType == TokenImpersonation);
+    diagnostic_dword(session_json, observation->session, observation->valid);
+    diagnostic_dword(groups_json, observation->statistics.GroupCount, observation->valid);
+    diagnostic_dword(privileges_json, observation->statistics.PrivilegeCount, observation->valid);
+    scm_luid_json(auth_json, observation->statistics.AuthenticationId, observation->valid);
+    scm_luid_json(token_json, observation->statistics.TokenId, observation->valid);
+    scm_luid_json(modified_json, observation->statistics.ModifiedId, observation->valid);
+    h3s_emit("{\"event\":\"h3s_scm_token\",\"phase\":\"processes\",\"pid\":%lu,\"token_source\":\"%s\","
+        "\"stage\":\"%s\",\"error\":%lu,\"user_sid\":%s,\"user_sid_sha256\":%s,\"token_type\":%s,\"impersonation_level\":%s,"
+        "\"session_id\":%s,\"authentication_id\":%s,\"token_id\":%s,\"modified_id\":%s,\"group_count\":%s,"
+        "\"privilege_count\":%s,\"valid\":%s}\n", pid, source, stage, error,
+        observation->valid ? user_json : "null", observation->valid ? digest_json : "null", kind_json, level_json,
+        session_json, auth_json, token_json, modified_json, groups_json, privileges_json, h3s_bool(observation->valid));
+    if (user_text != NULL) LocalFree(user_text);
+}
+
+static void release_scm_token(ScmTokenObservation *observation)
+{
+    if (observation->user != NULL) HeapFree(GetProcessHeap(), 0, observation->user);
+    if (observation->groups != NULL) HeapFree(GetProcessHeap(), 0, observation->groups);
+    if (observation->privileges != NULL) HeapFree(GetProcessHeap(), 0, observation->privileges);
+}
+
+/* Multiset comparison preserves SID/LUID values and attributes, never pointers. */
+static int scm_groups_equal(const TOKEN_GROUPS *first, const TOKEN_GROUPS *second)
+{
+    DWORD index, other;
+    if (first->GroupCount != second->GroupCount) return 0;
+    for (index = 0; index < first->GroupCount; ++index) {
+        DWORD first_matches = 0, second_matches = 0;
+        for (other = 0; other < first->GroupCount; ++other) {
+            if (first->Groups[index].Attributes == first->Groups[other].Attributes
+                    && EqualSid(first->Groups[index].Sid, first->Groups[other].Sid)) ++first_matches;
+            if (first->Groups[index].Attributes == second->Groups[other].Attributes
+                    && EqualSid(first->Groups[index].Sid, second->Groups[other].Sid)) ++second_matches;
+        }
+        if (first_matches != second_matches) return 0;
+    }
+    return 1;
+}
+
+static int scm_privileges_equal(const TOKEN_PRIVILEGES *first, const TOKEN_PRIVILEGES *second)
+{
+    DWORD index, other;
+    if (first->PrivilegeCount != second->PrivilegeCount) return 0;
+    for (index = 0; index < first->PrivilegeCount; ++index) {
+        DWORD first_matches = 0, second_matches = 0;
+        for (other = 0; other < first->PrivilegeCount; ++other) {
+            if (first->Privileges[index].Attributes == first->Privileges[other].Attributes
+                    && same_luid(first->Privileges[index].Luid, first->Privileges[other].Luid)) ++first_matches;
+            if (first->Privileges[index].Attributes == second->Privileges[other].Attributes
+                    && same_luid(first->Privileges[index].Luid, second->Privileges[other].Luid)) ++second_matches;
+        }
+        if (first_matches != second_matches) return 0;
+    }
+    return 1;
+}
+
+static void observe_scm_access(HANDLE process, DWORD pid, const ScmDescriptorObservation *descriptor_observation)
+{
+    HANDLE source = NULL, duplicate = NULL;
+    ScmTokenObservation source_observation, duplicate_observation;
+    GENERIC_MAPPING mapping = {0x00020014u, 0x00020022u, 0x00020009u, 0x000f003fu};
+    union { ULONGLONG alignment; BYTE bytes[8192]; } privilege_buffer;
+    PRIVILEGE_SET *privileges = (PRIVILEGE_SET *)privilege_buffer.bytes;
+    DWORD length = sizeof(privilege_buffer.bytes), granted = 0, immediate = 0, saved_error = GetLastError();
+    DWORD open_error, duplicate_error = 0, source_close = 0, duplicate_close = 0, index;
+    DWORD held_pid, process_identity_error = ERROR_SUCCESS;
+    FILETIME creation, exit_time, kernel_time, user_time;
+    BOOL api_success = FALSE, access_status = FALSE;
+    int duplicate_attempted = 0, attempted = 0, compared = 0, identity = 0, groups = 0, privileges_match = 0, privilege_valid = 0;
+    int source_close_attempted = 0, duplicate_close_attempted = 0, process_identity_observed = 0, valid;
+    char duplicate_json[32], api_error_json[32], access_error_json[32], granted_json[32], count_json[32], control_json[32];
+    char source_close_json[32], duplicate_close_json[32], length_json[32], digest_hex[65], digest_json[68] = "null";
+    char held_pid_json[32], creation_json[32] = "null";
+    ZeroMemory(&source_observation, sizeof(source_observation));
+    ZeroMemory(&duplicate_observation, sizeof(duplicate_observation));
+    ZeroMemory(&privilege_buffer, sizeof(privilege_buffer));
+    held_pid = GetProcessId(process);
+    if (held_pid == 0) process_identity_error = GetLastError();
+    else if (!GetProcessTimes(process, &creation, &exit_time, &kernel_time, &user_time)) process_identity_error = GetLastError();
+    else {
+        process_identity_observed = 1;
+        (void)StringCchPrintfA(creation_json, ARRAYSIZE(creation_json), "\"%08lx:%08lx\"", creation.dwHighDateTime, creation.dwLowDateTime);
+    }
+    diagnostic_dword(held_pid_json, held_pid, held_pid != 0);
+    if (descriptor_observation->observed) {
+        lab_hex(descriptor_observation->digest, sizeof(descriptor_observation->digest), digest_hex);
+        (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", digest_hex);
+    }
+    if (!OpenProcessToken(process, TOKEN_QUERY | TOKEN_DUPLICATE, &source)) { open_error = GetLastError(); goto done; }
+    open_error = ERROR_SUCCESS;
+    observe_scm_token(source, pid, "source", &source_observation);
+    duplicate_attempted = 1;
+    if (!DuplicateTokenEx(source, TOKEN_QUERY, NULL, SecurityImpersonation, TokenImpersonation, &duplicate)) {
+        duplicate_error = GetLastError(); goto done;
+    }
+    observe_scm_token(duplicate, pid, "duplicate", &duplicate_observation);
+    if (source_observation.valid && duplicate_observation.valid) {
+        compared = 1;
+        identity = EqualSid(source_observation.user->User.Sid, duplicate_observation.user->User.Sid)
+            && same_luid(source_observation.statistics.AuthenticationId, duplicate_observation.statistics.AuthenticationId)
+            && source_observation.session == duplicate_observation.session
+            && source_observation.statistics.TokenType == TokenPrimary
+            && duplicate_observation.statistics.TokenType == TokenImpersonation
+            && duplicate_observation.statistics.ImpersonationLevel == SecurityImpersonation;
+        groups = scm_groups_equal(source_observation.groups, duplicate_observation.groups);
+        privileges_match = scm_privileges_equal(source_observation.privileges, duplicate_observation.privileges);
+    }
+    if (!process_identity_observed || held_pid != pid || !descriptor_observation->valid
+            || !compared || !identity || !groups || !privileges_match) goto done;
+    attempted = 1; SetLastError(ERROR_SUCCESS);
+    api_success = AccessCheck(descriptor_observation->data, duplicate, SC_MANAGER_CONNECT,
+        &mapping, privileges, &length, &granted, &access_status);
+    immediate = GetLastError();
+    if (api_success) {
+        privilege_valid = length >= (DWORD)FIELD_OFFSET(PRIVILEGE_SET, Privilege)
+            && length <= sizeof(privilege_buffer.bytes)
+            && privileges->PrivilegeCount <=
+                (length - (DWORD)FIELD_OFFSET(PRIVILEGE_SET, Privilege)) / sizeof(LUID_AND_ATTRIBUTES);
+        if (privilege_valid) for (index = 0; index < privileges->PrivilegeCount; ++index)
+            h3s_emit("{\"event\":\"h3s_scm_access_privilege\",\"phase\":\"processes\",\"pid\":%lu,"
+                "\"index\":%lu,\"luid\":\"%08lx:%08lx\",\"attributes\":%lu}\n", pid, index,
+                (DWORD)privileges->Privilege[index].Luid.HighPart, privileges->Privilege[index].Luid.LowPart,
+                privileges->Privilege[index].Attributes);
+    }
+done:
+    if (duplicate != NULL) {
+        duplicate_close_attempted = 1;
+        if (!CloseHandle(duplicate)) duplicate_close = GetLastError();
+    }
+    if (source != NULL) {
+        source_close_attempted = 1;
+        if (!CloseHandle(source)) source_close = GetLastError();
+    }
+    valid = process_identity_observed && held_pid == pid && descriptor_observation->valid
+        && compared && identity && groups && privileges_match
+        && attempted && api_success && privilege_valid && source_close_attempted && duplicate_close_attempted
+        && source_close == ERROR_SUCCESS && duplicate_close == ERROR_SUCCESS;
+    diagnostic_dword(duplicate_json, duplicate_error, duplicate_attempted);
+    diagnostic_dword(api_error_json, api_success ? ERROR_SUCCESS : immediate, attempted);
+    diagnostic_dword(access_error_json, access_status ? ERROR_SUCCESS : immediate, attempted && api_success);
+    diagnostic_dword(granted_json, granted, attempted && api_success);
+    diagnostic_dword(count_json, privileges->PrivilegeCount, attempted && api_success && privilege_valid);
+    diagnostic_dword(control_json, privileges->Control, attempted && api_success && privilege_valid);
+    diagnostic_dword(length_json, length, attempted);
+    diagnostic_dword(source_close_json, source_close, source_close_attempted);
+    diagnostic_dword(duplicate_close_json, duplicate_close, duplicate_close_attempted);
+    h3s_emit("{\"event\":\"h3s_scm_access_check\",\"phase\":\"processes\",\"pid\":%lu,"
+        "\"held_process_pid\":%s,\"process_creation_time\":%s,\"process_identity_error\":%lu,"
+        "\"descriptor_phase\":\"before_processes\",\"sd_sha256\":%s,\"mask\":%lu,"
+        "\"generic_read\":%lu,\"generic_write\":%lu,\"generic_execute\":%lu,\"generic_all\":%lu,"
+        "\"source_open_error\":%lu,\"duplicate_error\":%s,\"source_query_valid\":%s,\"duplicate_query_valid\":%s,"
+        "\"identity_match\":%s,\"groups_match\":%s,\"privileges_match\":%s,\"check_attempted\":%s,"
+        "\"api_success\":%s,\"api_error\":%s,\"access_status\":%s,\"access_error\":%s,\"granted_access\":%s,"
+        "\"privilege_count\":%s,\"privilege_control\":%s,\"privilege_buffer_bytes\":8192,\"privilege_set_bytes\":%s,"
+        "\"privilege_set_valid\":%s,\"source_close_error\":%s,\"duplicate_close_error\":%s,"
+        "\"diagnostic_only\":true,\"valid\":%s}\n", pid, held_pid_json, creation_json, process_identity_error,
+        digest_json, (DWORD)SC_MANAGER_CONNECT,
+        mapping.GenericRead, mapping.GenericWrite, mapping.GenericExecute, mapping.GenericAll, open_error, duplicate_json,
+        h3s_bool(source_observation.valid), h3s_bool(duplicate_observation.valid), compared ? h3s_bool(identity) : "null",
+        compared ? h3s_bool(groups) : "null", compared ? h3s_bool(privileges_match) : "null", h3s_bool(attempted),
+        attempted ? h3s_bool(api_success) : "null", api_error_json, attempted && api_success ? h3s_bool(access_status) : "null",
+        access_error_json, granted_json, count_json, control_json, length_json,
+        attempted && api_success ? h3s_bool(privilege_valid) : "null", source_close_json, duplicate_close_json, h3s_bool(valid));
+    release_scm_token(&source_observation); release_scm_token(&duplicate_observation);
+    SetLastError(saved_error);
+}
+
+static void observe_scm_before_setup(void)
+{
+    ScmDescriptorObservation observation;
+    DWORD saved_error = GetLastError();
+    observe_scm_descriptor("before_setup", 0, &observation);
+    if (observation.valid) {
+        memcpy(host.scm_before, observation.digest, sizeof(host.scm_before)); host.scm_before_valid = 1;
+    }
+    if (observation.data != NULL) HeapFree(GetProcessHeap(), 0, observation.data);
+    SetLastError(saved_error);
+}
+
+static void observe_scm_before_processes(HANDLE process, DWORD pid)
+{
+    ScmDescriptorObservation observation;
+    DWORD saved_error = GetLastError();
+    observe_scm_descriptor("before_processes", pid, &observation);
+    observe_scm_access(process, pid, &observation);
+    if (observation.data != NULL) HeapFree(GetProcessHeap(), 0, observation.data);
+    SetLastError(saved_error);
 }
 
 static PSECURITY_DESCRIPTOR descriptor(int directory, DWORD service_mask, DWORD user_mask, int service_object)
@@ -814,6 +1206,7 @@ static int probe_phase(const char *phase)
     if (!AssignProcessToJobObject(host.job, process->hProcess)) { error = GetLastError(); goto done; }
     stage = "PROBE_JOB_MEMBERSHIP_AFTER";
     if (!observe_probe_job(phase, "after_assign", session, 1)) { error = GetLastError(); goto done; }
+    if (strcmp(phase, "processes") == 0) observe_scm_before_processes(process->hProcess, process->dwProcessId);
     stage = "PROBE_PROFILE";
     if (!observe_profile(process->hProcess, host.ledger.user_sid, "standard")) goto done;
     stage = "PROBE_RESUME";
@@ -1622,6 +2015,7 @@ static int setup(int argc, wchar_t **argv)
             || !h3s_join(host.ledger.control, host.ledger.evidence, L"control") || !h3s_ordinary(host.ledger.control, 1)) goto fail;
     stage = "SETUP_CONTROLLER_TOKEN";
     if (!observe_token(GetCurrentProcess(), "controller", "host", 0, NULL)) goto fail;
+    observe_scm_before_setup();
     host.ledger.magic = H3S_LEDGER_MAGIC; host.ledger.version = H3S_LEDGER_VERSION; host.ledger.bytes = sizeof(host.ledger);
     if (FAILED(StringCchPrintfW(host.ledger.service, ARRAYSIZE(host.ledger.service), L"cos_h3b_%S", host.ledger.nonce))
             || FAILED(StringCchPrintfW(host.ledger.user, ARRAYSIZE(host.ledger.user), L"h3b_%.16S", host.ledger.nonce))
@@ -1943,5 +2337,6 @@ int wmain(int argc, wchar_t **argv)
 {
     if (argc >= 2 && wcscmp(argv[1], L"--probe") == 0) return h3s_probe_main(argc, argv);
     if (argc >= 2 && wcscmp(argv[1], L"--service") == 0) return h3s_service_main(argc, argv);
+    if (argc >= 2 && wcscmp(argv[1], L"--observe-logon-session") == 0) return h3s_observe_logon_main(argc, argv);
     return h3s_host_main(argc, argv);
 }

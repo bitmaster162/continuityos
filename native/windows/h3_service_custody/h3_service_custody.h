@@ -32,6 +32,8 @@ int h3s_probe_main(int argc, wchar_t **argv);
 /* Native host and SCM service entry points are implemented separately. */
 int h3s_host_main(int argc, wchar_t **argv);
 int h3s_service_main(int argc, wchar_t **argv);
+/* Read-only exact-LUID observation; never establishes profile cleanup. */
+int h3s_observe_logon_main(int argc, wchar_t **argv);
 
 #define H3S_LEDGER_MAGIC 0x48335342u
 #define H3S_LEDGER_VERSION 1u

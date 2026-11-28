@@ -66,7 +66,7 @@ jobs:
           if (Test-Path -LiteralPath $upload) { throw 'Curated upload directory must be fresh.' }
           New-Item -ItemType Directory -Path $upload | Out-Null
           $files = @(
-            'run.json', 'source-files.json', 'toolchain.json', 'compile-command.json',
+            'run.json', 'characterization.json', 'source-files.json', 'toolchain.json', 'compile-command.json',
             'native-artifacts.json', 'b0-build-command.json', 'b0-input-binaries.json',
             'protected-recovery-copy.json', 'protected-recovery-cleanup.json',
             'harness-command.json', 'recovery-command.json',

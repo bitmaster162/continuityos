@@ -139,6 +139,41 @@ function Assert-Hash($Value, [string]$Name) {
     Assert-Lab ($Value -is [string] -and $Value -cmatch '^[0-9a-f]{64}$') "SHA-256 observation required: $Name"
 }
 
+function Assert-Fields($Record, [string[]]$Fields, [string]$Name) {
+    Assert-Lab ($Record -is [Collections.IDictionary] -and $Record.Keys.Count -eq $Fields.Count) "Missing/extra fields: $Name"
+    foreach ($field in $Fields) { Assert-Lab (@($Record.Keys) -ccontains $field) "Missing $Name field: $field" }
+}
+
+function Assert-UInt32($Value, [string]$Name, [switch]$Nullable) {
+    if ($Nullable -and $null -eq $Value) { return }
+    Assert-Integer $Value $Name
+    Assert-Lab ($Value -ge 0 -and $Value -le 4294967295) "Unsigned DWORD required: $Name"
+}
+
+function Assert-NullableBoolean($Value, [string]$Name) {
+    Assert-Lab ($null -eq $Value -or $Value -is [bool]) "Nullable boolean required: $Name"
+}
+
+function Read-ProtectedEventText([string]$Text, [string[]]$AllowedEvents = @()) {
+    Assert-Lab ([Text.Encoding]::UTF8.GetByteCount($Text) -le 1048576) 'Protected event text exceeds its budget.'
+    foreach ($line in ($Text -split '\r?\n')) {
+        if (-not $line.Trim()) { continue }
+        $document=[Text.Json.JsonDocument]::Parse($line)
+        try {
+            Assert-Lab ($document.RootElement.ValueKind -eq [Text.Json.JsonValueKind]::Object) 'Protected event is not an object.'
+            $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                Assert-Lab ($keys.Add($property.Name)) 'Duplicate property in protected event.'
+                Assert-Lab ($property.Value.ValueKind -notin @([Text.Json.JsonValueKind]::Array,[Text.Json.JsonValueKind]::Object)) 'Nested protected event is invalid.'
+            }
+        }
+        finally { $document.Dispose() }
+        $event=$line | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        Assert-Lab ($event.event -is [string] -and ($AllowedEvents.Count -eq 0 -or $AllowedEvents -ccontains $event.event)) 'Unknown protected event.'
+        $event
+    }
+}
+
 function Read-LabEvents([string]$Path, [string[]]$AllowedEvents) {
     [void](Get-FileEvidence $Path ([IO.Path]::GetFileName($Path)) 1048576)
     $events = [Collections.Generic.List[object]]::new()
@@ -305,7 +340,10 @@ function Assert-ChildReport([object[]]$Events, [string]$Phase, [object[]]$Ancest
     $connections=@($Events | Where-Object { $_.event -ceq 'scm_connect' })
     $connectionCount=if ($Phase -ceq 'processes') { 1 } else { 0 }
     Assert-Lab ($connections.Count -eq $connectionCount) 'Missing/extra SCM connect diagnostic.'
+    Assert-Lab (@($Events | Where-Object { $_.event -ceq 'scm_thread_token' }).Count -eq $connectionCount) 'Missing/extra SCM thread-token observation.'
     if ($connectionCount -eq 1) {
+        $threadContext=Assert-ScmThreadToken (Get-OneEvent $Events 'scm_thread_token') $ExpectedPid
+        Assert-Lab ($threadContext -ceq 'CONFIRMED_NO_THREAD_TOKEN') 'Full ordinary-actor admission requires confirmed absence of an SCM calling-thread token.'
         $connection=$connections[0]
         $connectionFields=@('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed')
         Assert-Lab ($connection.Keys.Count -eq $connectionFields.Count) 'SCM connect diagnostic has missing or unexpected fields.'
@@ -535,14 +573,16 @@ cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$b0sou
 if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$b0source" /I"$source" /Fo"$BuildRoot\probe.obj" "$source\h3_service_custody_probe.c"
 if errorlevel 1 exit /b %errorlevel%
-link.exe /NOLOGO /WX /MACHINE:X64 /OUT:"$binary" "$BuildRoot\host.obj" "$BuildRoot\service.obj" "$BuildRoot\custody_common.obj" "$BuildRoot\probe.obj" "$B0BuildRoot\common.obj" "$B0BuildRoot\client_stub.obj" Rpcrt4.lib Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib Netapi32.lib User32.lib Shell32.lib
+cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$b0source" /I"$source" /Fo"$BuildRoot\logon.obj" "$source\h3_service_custody_logon.c"
+if errorlevel 1 exit /b %errorlevel%
+link.exe /NOLOGO /WX /MACHINE:X64 /OUT:"$binary" "$BuildRoot\host.obj" "$BuildRoot\service.obj" "$BuildRoot\custody_common.obj" "$BuildRoot\probe.obj" "$BuildRoot\logon.obj" "$B0BuildRoot\common.obj" "$B0BuildRoot\client_stub.obj" Rpcrt4.lib Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib Netapi32.lib User32.lib Shell32.lib Secur32.lib
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $batch -Encoding ascii
     $compiled = Invoke-BoundedProcess (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d','/c',$batch) $BuildRoot $BuildTimeoutSeconds
     Write-Receipt (Join-Path $EvidenceRoot 'compile-command.json') $compiled
     Assert-Lab (-not $compiled.timed_out -and $compiled.exit_code -eq 0) 'SERVICE_CUSTODY_COMPILE_FAILED: see compile-command.json.'
     $artifacts = @()
-    foreach ($path in @($binary,(Join-Path $BuildRoot 'host.obj'),(Join-Path $BuildRoot 'service.obj'),(Join-Path $BuildRoot 'custody_common.obj'),(Join-Path $BuildRoot 'probe.obj'),(Join-Path $B0BuildRoot 'common.obj'),(Join-Path $B0BuildRoot 'client_stub.obj'))) {
+    foreach ($path in @($binary,(Join-Path $BuildRoot 'host.obj'),(Join-Path $BuildRoot 'service.obj'),(Join-Path $BuildRoot 'custody_common.obj'),(Join-Path $BuildRoot 'probe.obj'),(Join-Path $BuildRoot 'logon.obj'),(Join-Path $B0BuildRoot 'common.obj'),(Join-Path $B0BuildRoot 'client_stub.obj'))) {
         $item = Get-FileEvidence $path ([IO.Path]::GetFileName($path))
         if ($path -ceq $binary) {
             $item['authenticode_status'] = [string](Get-AuthenticodeSignature -LiteralPath $path).Status
@@ -562,22 +602,7 @@ function Get-SidDigest([string]$Sid) {
 }
 
 function Resolve-ServiceProfileIdentity([string]$ProtectedStdout, [string]$Nonce, [string]$InstallRoot) {
-    Assert-Lab ([Text.Encoding]::UTF8.GetByteCount($ProtectedStdout) -le 1048576) 'Profile SID source exceeds the native receipt budget.'
-    $events=@()
-    foreach ($line in ($ProtectedStdout -split '\r?\n')) {
-        if (-not $line.Trim()) { continue }
-        $document=[Text.Json.JsonDocument]::Parse($line)
-        try {
-            Assert-Lab ($document.RootElement.ValueKind -eq [Text.Json.JsonValueKind]::Object) 'Profile SID source is not a native event.'
-            $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-            foreach ($property in $document.RootElement.EnumerateObject()) {
-                Assert-Lab ($keys.Add($property.Name)) 'Duplicate property in profile SID source.'
-                Assert-Lab ($property.Value.ValueKind -notin @([Text.Json.JsonValueKind]::Array,[Text.Json.JsonValueKind]::Object)) 'Nested native profile SID source is invalid.'
-            }
-        }
-        finally { $document.Dispose() }
-        $events+=($line | ConvertFrom-Json -AsHashtable -ErrorAction Stop)
-    }
+    $events=@(Read-ProtectedEventText $ProtectedStdout)
     $layout=Get-OneEvent $events 'h3s_layout'
     $serviceName='cos_h3b_'+$Nonce
     Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.service_name -ceq $serviceName -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE)) 'Profile SID source is not bound to this owned installation.'
@@ -591,13 +616,32 @@ function Resolve-ServiceProfileIdentity([string]$ProtectedStdout, [string]$Nonce
     Assert-Lab ($sid -is [string] -and $sid -cmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$') 'Only an observed virtual-service SID is eligible for profile diagnostics.'
     $canonical=[Security.Principal.SecurityIdentifier]::new($sid)
     Assert-Lab ($canonical.Value -ceq $sid -and $configuration.service_sid_sha256 -ceq (Get-SidDigest $sid)) 'Profile SID binary digest or canonical representation differs.'
-    return [ordered]@{sid=$sid;sid_sha256=$configuration.service_sid_sha256;service_name=$serviceName;nonce=$Nonce;source='PROTECTED_PRIMARY_STDOUT_VALID_SERVICE_CONFIG_BEFORE';source_stdout_sha256=(Get-TextSha256 $ProtectedStdout)}
+    $identity=[ordered]@{sid=$sid;sid_sha256=$configuration.service_sid_sha256;service_name=$serviceName;nonce=$Nonce;source='PROTECTED_PRIMARY_STDOUT_VALID_SERVICE_CONFIG_BEFORE';source_stdout_sha256=(Get-TextSha256 $ProtectedStdout);logon_identity_status='UNAVAILABLE';logon_identity_failure=$null;authentication_id=$null;service_pid=$null;service_creation_time=$null;session_id=$null}
+    try {
+        $token=Get-OneEvent $events 'h3s_token' @{role='service';phase='bound'}
+        [void](Assert-ObservedToken $events 'service' 'bound' $token.pid $sid)
+        $binding=Get-OneEvent $events 'h3s_service_binding'
+        $process=Get-OneEvent $events 'h3s_process' @{object='service';phase='bound'}
+        Assert-True $binding.valid 'logon identity original service binding'
+        Assert-True $process.identity_match 'logon identity original process image'
+        Assert-Lab ($binding.service_pid -eq $token.pid -and $binding.pipe_client_pid -eq $token.pid -and $process.pid -eq $token.pid -and $process.creation_time -cmatch '^[0-9a-f]{8}:[0-9a-f]{8}$') 'Logon session source lacks the parent-bound original service process.'
+        Assert-Lab ($token.authentication_id -cne '00000000:00000000') 'Zero is not an observed service logon session.'
+        $identity.logon_identity_status='BOUND_ORIGINAL_SERVICE_TOKEN'
+        $identity.authentication_id=$token.authentication_id
+        $identity.service_pid=$token.pid
+        $identity.service_creation_time=$process.creation_time
+        $identity.session_id=$token.session_id
+    }
+    catch { $identity.logon_identity_failure=$_.Exception.Message }
+    return $identity
 }
 
 function Invoke-ServiceProfileObservation([string]$Phase, $ServiceIdentity, [bool]$NativeExitConfirmed,
-    $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$Lifecycle) {
-    $observation=[ordered]@{schema='continuityos.h3.exact-service-profile-observation/v1';phase=$Phase;read_only=$true;diagnostic_only=$true;native_exit_confirmed=$NativeExitConfirmed;status='NOT_RUN';identity=$ServiceIdentity;operation_timeout_seconds=3;process_timeout_seconds=8;process=$null;query=$null;diagnostic_failure=$null;lifecycle=$Lifecycle}
+    $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$Lifecycle,
+    [int]$TimeoutSeconds = 6) {
+    $observation=[ordered]@{schema='continuityos.h3.exact-service-profile-observation/v1';phase=$Phase;read_only=$true;diagnostic_only=$true;native_exit_confirmed=$NativeExitConfirmed;status='NOT_RUN';identity=$ServiceIdentity;operation_timeout_seconds=3;process_timeout_seconds=$TimeoutSeconds;process=$null;query=$null;diagnostic_failure=$null;lifecycle=$Lifecycle}
     try {
+        Assert-Lab ($TimeoutSeconds -ge 1 -and $TimeoutSeconds -le 6) 'Profile diagnostic execution budget is exhausted/invalid.'
         Assert-Lab ($Phase -cin @('after_primary','after_recovery') -and $NativeExitConfirmed) 'Profile observation requires the corresponding native invocation to have exited.'
         Assert-Lab ($null -ne $ServiceIdentity -and $ServiceIdentity.sid -cmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$') 'Profile observation has no authoritative exact service SID.'
         [void](Assert-ProtectedRecoveryCopy $ProtectedCopy $ControllerSid)
@@ -643,7 +687,7 @@ exit 1
 '@
         $script=$script.Replace('__OBSERVED_SERVICE_SID__',$ServiceIdentity.sid)
         $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-        $process=Invoke-BoundedProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -WorkingDirectory $ProtectedCopy.directory.path -TimeoutSeconds 8 -MaxOutputBytes 65536 -Lifecycle $Lifecycle
+        $process=Invoke-BoundedProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -WorkingDirectory $ProtectedCopy.directory.path -TimeoutSeconds $TimeoutSeconds -MaxOutputBytes 65536 -Lifecycle $Lifecycle
         $observation.process=$process
         if ($process.stdout.Trim()) { $observation.query=$process.stdout | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
         Assert-Lab (-not $process.timed_out -and $process.exit_code -eq 0 -and $Lifecycle.termination_verified -and $process.stderr -ceq '') 'Bounded profile observation did not return a clean query result.'
@@ -663,6 +707,329 @@ exit 1
     }
     catch { $observation.status='UNAVAILABLE_OR_FAILED';$observation.diagnostic_failure=$_.Exception.Message }
     return $observation
+}
+
+function Assert-LogonQueryRecord($Query, $ServiceIdentity, [long]$ObserverPid, [long]$ExitCode) {
+    $fields=@('event','observer_pid','requested_authentication_id','expected_sid_sha256','input_win32_error','reason','query_attempted','query_ntstatus','query_win32_error','buffer_returned','returned_size','returned_authentication_id','returned_sid_sha256','authentication_id_match','sid_match','logon_type','session_id','buffer_free_attempted','free_ntstatus','free_win32_error','observation_status','read_only','diagnostic_only')
+    Assert-Fields $Query $fields 'LSA observation'
+    Assert-UInt32 $Query.observer_pid 'LSA observer PID'
+    Assert-Lab ($Query.event -ceq 'h3s_logon_session_observation' -and $Query.observer_pid -eq $ObserverPid -and $ObserverPid -gt 0) 'LSA observation is not from the directly held observer process.'
+    foreach ($field in @('read_only','diagnostic_only')) { Assert-True $Query[$field] "LSA.$field" }
+    foreach ($field in @('query_attempted','buffer_free_attempted')) { Assert-Lab ($Query[$field] -is [bool]) "LSA boolean required: $field" }
+    foreach ($field in @('input_win32_error','query_ntstatus','query_win32_error','returned_size','logon_type','session_id','free_ntstatus','free_win32_error')) { Assert-UInt32 $Query[$field] "LSA.$field" -Nullable }
+    foreach ($field in @('buffer_returned','authentication_id_match','sid_match')) { Assert-NullableBoolean $Query[$field] "LSA.$field" }
+    if ($null -ne $Query.requested_authentication_id) { Assert-Lab ($Query.requested_authentication_id -ceq $ServiceIdentity.authentication_id) 'LSA requested LUID differs from the original parent-bound service token.' }
+    if ($null -ne $Query.expected_sid_sha256) { Assert-Hash $Query.expected_sid_sha256 'LSA expected SID';Assert-Lab ($Query.expected_sid_sha256 -ceq $ServiceIdentity.sid_sha256) 'LSA expected SID digest differs.' }
+    if ($null -ne $Query.returned_authentication_id) {
+        Assert-Lab ($Query.returned_authentication_id -is [string] -and $Query.returned_authentication_id -cmatch '^[0-9a-f]{8}:[0-9a-f]{8}$' -and $Query.authentication_id_match -is [bool] -and $Query.authentication_id_match -eq ($Query.returned_authentication_id -ceq $ServiceIdentity.authentication_id)) 'LSA returned LUID/match observation is inconsistent.'
+    }
+    else { Assert-Lab ($null -eq $Query.authentication_id_match) 'Unobserved returned LUID must not have a match result.' }
+    if ($null -ne $Query.returned_sid_sha256) {
+        Assert-Hash $Query.returned_sid_sha256 'LSA returned SID'
+        Assert-Lab ($Query.sid_match -is [bool] -and $Query.sid_match -eq ($Query.returned_sid_sha256 -ceq $ServiceIdentity.sid_sha256)) 'LSA returned SID/match observation is inconsistent.'
+    }
+    else { Assert-Lab ($null -eq $Query.sid_match) 'Unobserved returned SID must not have a match result.' }
+    $conclusive=$Query.observation_status -cin @('PRESENT_MATCHED','SESSION_NOT_FOUND')
+    Assert-Lab ($Query.observation_status -cin @('PRESENT_MATCHED','SESSION_NOT_FOUND','QUERY_ERROR','INVALID_RETURN','IDENTITY_MISMATCH','NOT_ATTEMPTED','BUFFER_RELEASE_FAILED')) 'Unknown LSA observation status.'
+    Assert-Lab ($ExitCode -eq $(if ($conclusive) { 0 } else { 1 })) 'LSA process exit does not agree with its observation status.'
+    if ($Query.query_attempted) {
+        Assert-Lab ($Query.requested_authentication_id -ceq $ServiceIdentity.authentication_id -and $Query.expected_sid_sha256 -ceq $ServiceIdentity.sid_sha256 -and $null -eq $Query.input_win32_error -and $null -ne $Query.query_ntstatus -and $null -ne $Query.query_win32_error -and $Query.buffer_returned -is [bool]) 'Attempted LSA query lacks bound inputs or actual statuses.'
+        Assert-Lab ($Query.buffer_free_attempted -eq $Query.buffer_returned) 'An actual returned LSA buffer must have an observed release attempt.'
+        if ($Query.query_ntstatus -ne 0 -or -not $Query.buffer_returned) {
+            foreach ($field in @('returned_size','returned_authentication_id','returned_sid_sha256','authentication_id_match','sid_match','logon_type','session_id')) { Assert-Lab ($null -eq $Query[$field]) "LSA field was not observed after failed/empty query: $field" }
+        }
+        else { Assert-Lab ($Query.query_win32_error -eq 0 -and $null -ne $Query.returned_size) 'Successful LSA buffer lacks its observed size.' }
+    }
+    else {
+        Assert-Lab ($Query.observation_status -ceq 'NOT_ATTEMPTED' -and -not $Query.buffer_free_attempted) 'Unattempted LSA query cannot claim a result or buffer release.'
+        foreach ($field in @('query_ntstatus','query_win32_error','buffer_returned','returned_size','returned_authentication_id','returned_sid_sha256','authentication_id_match','sid_match','logon_type','session_id')) { Assert-Lab ($null -eq $Query[$field]) "Unattempted LSA query invented $field." }
+    }
+    if ($Query.buffer_free_attempted) { Assert-Lab ($null -ne $Query.free_ntstatus -and $null -ne $Query.free_win32_error) 'LSA buffer release lacks actual status.' }
+    else { Assert-Lab ($null -eq $Query.free_ntstatus -and $null -eq $Query.free_win32_error) 'Unattempted LSA release must have null statuses.' }
+    if ($null -ne $Query.logon_type -or $null -ne $Query.session_id) { Assert-Lab ($Query.authentication_id_match -eq $true -and $Query.sid_match -eq $true -and $null -ne $Query.logon_type -and $null -ne $Query.session_id) 'LSA session facts lack exact observed LUID/SID binding.' }
+    switch -CaseSensitive ($Query.observation_status) {
+        'PRESENT_MATCHED' {
+            # Windows x64 SECURITY_LOGON_SESSION_DATA through the Sid member occupies 80 bytes.
+            Assert-Lab ($Query.query_attempted -and $Query.query_ntstatus -eq 0 -and $Query.query_win32_error -eq 0 -and $Query.buffer_returned -eq $true -and $Query.returned_size -ge 80 -and $Query.authentication_id_match -eq $true -and $Query.sid_match -eq $true -and $null -ne $Query.logon_type -and $null -ne $Query.session_id -and $Query.buffer_free_attempted -and $Query.free_ntstatus -eq 0 -and $Query.free_win32_error -eq 0 -and $null -eq $Query.reason) 'LSA present identity or successful release is unproven.'
+        }
+        'SESSION_NOT_FOUND' { Assert-Lab ($Query.query_attempted -and $Query.query_ntstatus -eq 3221225567 -and $Query.query_win32_error -eq 1312 -and $Query.buffer_returned -eq $false -and -not $Query.buffer_free_attempted -and $null -eq $Query.reason) 'LSA absence requires exact STATUS_NO_SUCH_LOGON_SESSION, its mapped error, and no buffer.' }
+        'QUERY_ERROR' { Assert-Lab ($Query.query_attempted -and $Query.query_ntstatus -ne 0 -and $Query.reason -ceq 'LSA_QUERY_FAILED' -and -not ($Query.query_ntstatus -eq 3221225567 -and $Query.query_win32_error -eq 1312 -and $Query.buffer_returned -eq $false)) 'LSA query-error status is inconsistent.' }
+        'INVALID_RETURN' { Assert-Lab ($Query.query_attempted -and $Query.query_ntstatus -eq 0 -and $Query.reason -cin @('NULL_SUCCESS_BUFFER','RETURNED_SIZE_TOO_SMALL','INVALID_RETURNED_SID','RETURNED_SID_HASH_FAILED')) 'Malformed LSA return lacks a specific observed reason.' }
+        'IDENTITY_MISMATCH' { Assert-Lab ($Query.query_attempted -and $Query.query_ntstatus -eq 0 -and $Query.buffer_returned -eq $true -and ($Query.authentication_id_match -eq $false -or $Query.sid_match -eq $false) -and $Query.reason -ceq 'RETURNED_IDENTITY_MISMATCH') 'LSA identity mismatch is unproven.' }
+        'BUFFER_RELEASE_FAILED' { Assert-Lab ($Query.buffer_free_attempted -and $Query.free_ntstatus -ne 0 -and $Query.reason -ceq 'LSA_BUFFER_RELEASE_FAILED') 'LSA release failure lacks an actual failed release.' }
+        'NOT_ATTEMPTED' { Assert-Lab ($Query.reason -cin @('INVALID_ARGUMENTS','SID_CONVERSION_FAILED','INVALID_SERVICE_SID','SID_COPY_FAILED','INPUT_BUFFER_RELEASE_FAILED','SID_HASH_FAILED')) 'Unattempted LSA query has no exact input-stage reason.' }
+    }
+    if ($Query.buffer_free_attempted -and $Query.observation_status -cne 'BUFFER_RELEASE_FAILED') { Assert-Lab ($Query.free_ntstatus -eq 0 -and $Query.free_win32_error -eq 0) 'A failed LSA buffer release must remain explicit.' }
+    return $conclusive
+}
+
+function Invoke-ServiceLogonObservation([string]$Phase, $ServiceIdentity, [bool]$NativeExitConfirmed,
+    $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$Lifecycle) {
+    $record=[ordered]@{schema='continuityos.h3.exact-service-logon-observation/v1';phase=$Phase;read_only=$true;diagnostic_only=$true;native_exit_confirmed=$NativeExitConfirmed;status='NOT_ATTEMPTED';identity=$ServiceIdentity;process_timeout_seconds=2;process=$null;query=$null;schema_valid=$false;conclusive=$false;diagnostic_failure=$null;lifecycle=$Lifecycle}
+    try {
+        Assert-Lab ($Phase -cin @('after_primary','after_recovery') -and $NativeExitConfirmed) 'LSA observation requires confirmed native exit.'
+        Assert-Lab ($null -ne $ServiceIdentity -and $ServiceIdentity.logon_identity_status -ceq 'BOUND_ORIGINAL_SERVICE_TOKEN' -and $ServiceIdentity.authentication_id -cmatch '^[0-9a-f]{8}:[0-9a-f]{8}$') 'Original service AuthenticationId is unavailable; no LUID fallback is allowed.'
+        [void](Assert-ProtectedRecoveryCopy $ProtectedCopy $ControllerSid)
+        $record.process=Invoke-BoundedProcess -Executable $ProtectedCopy.executable.path -Arguments @('--observe-logon-session',$ServiceIdentity.sid,$ServiceIdentity.authentication_id) -WorkingDirectory $ProtectedCopy.directory.path -TimeoutSeconds 2 -MaxOutputBytes 16384 -Lifecycle $Lifecycle
+        $process=$record.process
+        $queries=@(Read-ProtectedEventText $process.stdout @('h3s_logon_session_observation'))
+        Assert-Lab ($queries.Count -eq 1) 'Expected one exact LSA observation record.'
+        $record.query=$queries[0]
+        Assert-Lab (-not $process.timed_out -and $Lifecycle.termination_verified -and $process.stderr -ceq '') 'LSA observer timeout/termination/stderr requires review.'
+        $record.conclusive=Assert-LogonQueryRecord $record.query $ServiceIdentity $process.pid $process.exit_code
+        $record.schema_valid=$true
+        $record.status='OBSERVED'
+    }
+    catch { $record.status='UNAVAILABLE_OR_FAILED';$record.diagnostic_failure=$_.Exception.Message }
+    return $record
+}
+
+function Invoke-ServiceDiagnosticPair([string]$Phase, $ServiceIdentity, [bool]$NativeExitConfirmed,
+    $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$LogonLifecycle,
+    [hashtable]$ProfileLifecycle) {
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $logon=Invoke-ServiceLogonObservation $Phase $ServiceIdentity $NativeExitConfirmed $ProtectedCopy $ControllerSid $LogonLifecycle
+    $remaining=[Math]::Min(6,[Math]::Floor((8000-$watch.ElapsedMilliseconds)/1000))
+    $timedOut=$null -ne $logon.process -and $logon.process.timed_out
+    if (-not $timedOut -and (-not $LogonLifecycle.started -or $LogonLifecycle.termination_verified) -and $remaining -ge 1) {
+        $profile=Invoke-ServiceProfileObservation $Phase $ServiceIdentity $NativeExitConfirmed $ProtectedCopy $ControllerSid $ProfileLifecycle ([int]$remaining)
+    }
+    else {
+        $profile=[ordered]@{schema='continuityos.h3.exact-service-profile-observation/v1';phase=$Phase;status='NOT_RUN_BUDGET_OR_OBSERVER_TERMINATION';read_only=$true;diagnostic_only=$true;native_exit_confirmed=$NativeExitConfirmed;identity=$ServiceIdentity;process=$null;query=$null;diagnostic_failure='Shared diagnostic budget exhausted, observer timed out, or observer termination is unconfirmed.';lifecycle=$ProfileLifecycle}
+    }
+    $watch.Stop()
+    return [ordered]@{phase=$Phase;logon=$logon;profile=$profile;execution_budget_seconds=8;termination_confirmation_grace_seconds=5;elapsed_milliseconds=$watch.ElapsedMilliseconds;execution_budget_exceeded=($watch.ElapsedMilliseconds -gt 8000);promotes_native_result=$false}
+}
+
+function Assert-LuidText($Value, [string]$Name) {
+    Assert-Lab ($Value -is [string] -and $Value -cmatch '^[0-9a-f]{8}:[0-9a-f]{8}$') "Canonical LUID/FILETIME required: $Name"
+}
+
+function Assert-StringMultiset([string[]]$First, [string[]]$Second, [string]$Name) {
+    $left=@($First | Sort-Object -CaseSensitive)
+    $right=@($Second | Sort-Object -CaseSensitive)
+    Assert-Lab ($left.Count -eq $right.Count) "Incomplete multiset: $Name"
+    for ($index=0;$index -lt $left.Count;++$index) { Assert-Lab ($left[$index] -ceq $right[$index]) "Different multiset member: $Name" }
+}
+
+function Assert-ScmDescriptor([object[]]$Events, [string]$Phase, [long]$ControllerPid,
+    [long]$ProbePid, [string]$BeforeDigest = '') {
+    $record=Get-OneEvent $Events 'h3s_scm_descriptor' @{phase=$Phase}
+    Assert-DiagnosticFields $record 'event phase controller_pid probe_pid mask security_information stage error open_error query_error close_error sd_bytes sd_sha256 chunk_count owner_sid group_sid control dacl_present dacl_null dacl_defaulted ace_count same_as_before label_observed diagnostic_only valid'
+    foreach ($field in @('controller_pid','probe_pid','mask','security_information','error','open_error','query_error','close_error','sd_bytes','chunk_count','control','ace_count')) { Assert-UInt32 $record[$field] "SCM descriptor.$field" }
+    Assert-True $record.valid 'SCM descriptor complete observation'
+    Assert-False $record.label_observed 'SCM descriptor label was not queried'
+    Assert-Lab ($record.controller_pid -eq $ControllerPid -and $record.probe_pid -eq $ProbePid -and $record.mask -eq 131073 -and $record.security_information -eq 7 -and $record.stage -ceq 'COMPLETE') 'SCM descriptor target/query differs from the held controller/probe contract.'
+    Assert-Lab ($record.error -eq 0 -and $record.open_error -eq 0 -and $record.query_error -eq 0 -and $record.close_error -eq 0) 'SCM descriptor query or handle closure is incomplete.'
+    Assert-Hash $record.sd_sha256 'SCM descriptor raw hash'
+    Assert-Lab ($record.sd_bytes -gt 0 -and $record.sd_bytes -le 8192 -and $record.chunk_count -eq [Math]::Ceiling($record.sd_bytes/512.0)) 'SCM descriptor length/chunk count is invalid.'
+    $chunks=@($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor_chunk' -and $_.phase -ceq $Phase })
+    Assert-Lab ($chunks.Count -eq $record.chunk_count) 'SCM descriptor raw chunks are incomplete.'
+    $raw=[byte[]]::new([int]$record.sd_bytes)
+    $seen=[Collections.Generic.HashSet[long]]::new()
+    foreach ($chunk in $chunks) {
+        Assert-Fields $chunk @('event','phase','probe_pid','index','offset','bytes','hex') 'SCM descriptor chunk'
+        foreach ($field in @('probe_pid','index','offset','bytes')) { Assert-UInt32 $chunk[$field] "SCM chunk.$field" }
+        Assert-Lab ($chunk.probe_pid -eq $ProbePid -and $chunk.index -lt $chunks.Count -and $seen.Add([long]$chunk.index) -and $chunk.offset -eq ($chunk.index*512) -and $chunk.bytes -eq [Math]::Min(512,$record.sd_bytes-$chunk.offset)) 'SCM descriptor chunk target/index/range differs.'
+        Assert-Lab ($chunk.hex -is [string] -and $chunk.hex -cmatch '^[0-9a-f]+$' -and $chunk.hex.Length -eq (2*$chunk.bytes)) 'SCM descriptor chunk bytes are malformed.'
+        $bytes=[Convert]::FromHexString($chunk.hex)
+        [Array]::Copy($bytes,0,$raw,[int]$chunk.offset,$bytes.Length)
+        Assert-Lab ([Array]::IndexOf($Events,$chunk) -gt [Array]::IndexOf($Events,$record)) 'SCM descriptor chunks precede their metadata.'
+    }
+    $digest=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()
+    Assert-Lab ($digest -ceq $record.sd_sha256) 'SCM descriptor chunk digest differs from its native observation.'
+    $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($raw,0)
+    Assert-Lab ($descriptor.BinaryLength -eq $raw.Length -and $descriptor.Owner.Value -ceq $record.owner_sid -and $descriptor.Group.Value -ceq $record.group_sid -and [long]$descriptor.ControlFlags -eq $record.control) 'Decoded SCM descriptor owner/group/control differs from raw bytes.'
+    foreach ($field in @('dacl_present','dacl_null','dacl_defaulted')) { Assert-Lab ($record[$field] -is [bool]) "SCM descriptor boolean missing: $field" }
+    $daclPresent=([long]$descriptor.ControlFlags -band 4) -ne 0
+    $daclDefaulted=([long]$descriptor.ControlFlags -band 8) -ne 0
+    $daclNull=$null -eq $descriptor.DiscretionaryAcl
+    $aceCount=if ($daclNull) { 0 } else { $descriptor.DiscretionaryAcl.Count }
+    Assert-Lab (($record.control -band 32768) -ne 0 -and $record.dacl_present -eq $daclPresent -and $record.dacl_null -eq $daclNull -and $record.dacl_defaulted -eq $daclDefaulted -and $record.ace_count -eq $aceCount) 'SCM descriptor DACL facts differ from raw bytes.'
+    if ($Phase -ceq 'before_setup') { Assert-Lab ($null -eq $record.same_as_before) 'Initial SCM descriptor cannot claim a previous comparison.' }
+    else { Assert-Lab ($record.same_as_before -is [bool] -and $record.same_as_before -eq ($record.sd_sha256 -ceq $BeforeDigest)) 'SCM descriptor comparison differs from actual raw hashes.' }
+    return [ordered]@{record=$record;raw_bytes_verified=$true;raw_bytes=$raw.Length;raw_sha256=$digest;label_scope='NOT_QUERIED';chunk_count=$chunks.Count}
+}
+
+function Assert-ScmToken([object[]]$Events, [string]$Source, [long]$ProbePid, $ParentToken) {
+    $record=Get-OneEvent $Events 'h3s_scm_token' @{token_source=$Source}
+    Assert-Fields $record @('event','phase','pid','token_source','stage','error','user_sid','user_sid_sha256','token_type','impersonation_level','session_id','authentication_id','token_id','modified_id','group_count','privilege_count','valid') 'SCM token'
+    foreach ($field in @('pid','error','token_type','session_id','group_count','privilege_count')) { Assert-UInt32 $record[$field] "SCM token.$field" }
+    Assert-True $record.valid 'SCM token readback'
+    Assert-Lab ($record.phase -ceq 'processes' -and $record.pid -eq $ProbePid -and $record.stage -ceq 'COMPLETE' -and $record.error -eq 0) 'SCM token readback is incomplete or targets another process.'
+    foreach ($field in @('authentication_id','token_id','modified_id')) { Assert-LuidText $record[$field] "SCM token.$field" }
+    Assert-Lab ($record.user_sid -ceq $ParentToken.user_sid -and $record.user_sid_sha256 -ceq $ParentToken.user_sid_sha256 -and $record.user_sid_sha256 -ceq (Get-SidDigest $record.user_sid) -and $record.authentication_id -ceq $ParentToken.authentication_id -and $record.session_id -eq $ParentToken.session_id) 'SCM token differs from the original parent-observed standard actor.'
+    if ($Source -ceq 'source') { Assert-Lab ($record.token_type -eq 1 -and $null -eq $record.impersonation_level) 'SCM source must be the actual primary token.' }
+    else { Assert-UInt32 $record.impersonation_level 'SCM duplicate impersonation level';Assert-Lab ($record.token_type -eq 2 -and $record.impersonation_level -eq 2) 'SCM duplicate type/level differs from the unassigned AccessCheck token contract.' }
+    Assert-Lab ($record.group_count -le 1024 -and $record.privilege_count -le 128) 'SCM token row budget exceeded.'
+    $groups=@($Events | Where-Object { $_.event -ceq 'h3s_scm_token_group' -and $_.token_source -ceq $Source })
+    $privileges=@($Events | Where-Object { $_.event -ceq 'h3s_scm_token_privilege' -and $_.token_source -ceq $Source })
+    Assert-Lab ($groups.Count -eq $record.group_count -and $privileges.Count -eq $record.privilege_count) 'SCM token raw rows are incomplete.'
+    $groupKeys=@();$privilegeKeys=@();$privilegeNameKeys=@()
+    $seenGroups=[Collections.Generic.HashSet[long]]::new()
+    foreach ($group in $groups) {
+        Assert-Fields $group @('event','phase','pid','token_source','index','sid','attributes') 'SCM token group'
+        foreach ($field in @('pid','index','attributes')) { Assert-UInt32 $group[$field] "SCM group.$field" }
+        Assert-Lab ($group.phase -ceq 'processes' -and $group.pid -eq $ProbePid -and $group.index -lt $groups.Count -and $seenGroups.Add([long]$group.index) -and $group.sid -is [string] -and ([Security.Principal.SecurityIdentifier]::new($group.sid)).Value -ceq $group.sid) 'SCM group identity/index is invalid.'
+        Assert-Lab ([Array]::IndexOf($Events,$group) -lt [Array]::IndexOf($Events,$record)) 'SCM group row follows its completed token summary.'
+        $groupKeys+="$($group.sid)|$($group.attributes)"
+    }
+    $seenPrivileges=[Collections.Generic.HashSet[long]]::new()
+    foreach ($privilege in $privileges) {
+        Assert-Fields $privilege @('event','phase','pid','token_source','index','luid','name','attributes') 'SCM token privilege'
+        foreach ($field in @('pid','index','attributes')) { Assert-UInt32 $privilege[$field] "SCM privilege.$field" }
+        Assert-LuidText $privilege.luid 'SCM privilege LUID'
+        Assert-Lab ($privilege.phase -ceq 'processes' -and $privilege.pid -eq $ProbePid -and $privilege.index -lt $privileges.Count -and $seenPrivileges.Add([long]$privilege.index) -and $privilege.name -is [string] -and $privilege.name -cmatch '^Se[A-Za-z]+Privilege$') 'SCM privilege identity/index is invalid.'
+        Assert-Lab ([Array]::IndexOf($Events,$privilege) -lt [Array]::IndexOf($Events,$record)) 'SCM privilege row follows its completed token summary.'
+        $privilegeKeys+="$($privilege.luid)|$($privilege.attributes)"
+        $privilegeNameKeys+="$($privilege.name)|$($privilege.attributes)"
+    }
+    $parentGroups=@($Events | Where-Object { $_.event -ceq 'h3s_token_group' -and $_.role -ceq 'standard' -and $_.phase -ceq 'processes' } | ForEach-Object { "$($_.sid)|$($_.attributes)" })
+    $parentPrivileges=@($Events | Where-Object { $_.event -ceq 'h3s_token_privilege' -and $_.role -ceq 'standard' -and $_.phase -ceq 'processes' } | ForEach-Object { "$($_.name)|$($_.attributes)" })
+    Assert-StringMultiset $groupKeys $parentGroups 'SCM groups versus original standard token'
+    Assert-StringMultiset $privilegeNameKeys $parentPrivileges 'SCM privileges versus original standard token'
+    return [ordered]@{record=$record;groups=$groups;privileges=$privileges;group_keys=$groupKeys;privilege_keys=$privilegeKeys;privilege_name_keys=$privilegeNameKeys}
+}
+
+function Assert-ScmThreadToken($Record, [long]$ProbePid) {
+    Assert-DiagnosticFields $Record 'event actor phase pid thread_id open_as_self desired_access open_error present query_error query_stage user_sid_sha256 token_type impersonation_level session_id authentication_id token_id modified_id close_error diagnostic_only valid'
+    foreach ($field in @('pid','thread_id','desired_access','open_error')) { Assert-UInt32 $Record[$field] "SCM thread token.$field" }
+    Assert-Lab ($Record.actor -ceq 'standard' -and $Record.phase -ceq 'processes' -and $Record.pid -eq $ProbePid -and $Record.thread_id -gt 0 -and $Record.desired_access -eq 8) 'SCM thread-token context differs from the actual child.'
+    Assert-True $Record.open_as_self 'SCM thread-token OpenAsSelf'
+    Assert-True $Record.valid 'SCM thread-token complete observation'
+    if ($Record.open_error -eq 1008) {
+        Assert-False $Record.present 'SCM calling thread has no token'
+        Assert-Lab ($Record.query_stage -ceq 'NOT_ATTEMPTED') 'Absent SCM thread token cannot claim a token query.'
+        foreach ($field in @('query_error','user_sid_sha256','token_type','impersonation_level','session_id','authentication_id','token_id','modified_id','close_error')) { Assert-Lab ($null -eq $Record[$field]) "Absent SCM thread token invented $field." }
+        return 'CONFIRMED_NO_THREAD_TOKEN'
+    }
+    Assert-Lab ($Record.open_error -eq 0 -and $Record.query_stage -ceq 'COMPLETE') 'SCM thread-token context is unknown.'
+    Assert-True $Record.present 'SCM actual thread token present'
+    foreach ($field in @('query_error','token_type','session_id','close_error')) { Assert-UInt32 $Record[$field] "SCM thread token.$field" }
+    Assert-Lab ($Record.query_error -eq 0 -and $Record.close_error -eq 0 -and $Record.token_type -in @(1,2)) 'SCM thread-token query/close is incomplete.'
+    Assert-Hash $Record.user_sid_sha256 'SCM actual thread SID'
+    foreach ($field in @('authentication_id','token_id','modified_id')) { Assert-LuidText $Record[$field] "SCM thread token.$field" }
+    if ($Record.token_type -eq 2) { Assert-UInt32 $Record.impersonation_level 'SCM thread impersonation level';Assert-Lab ($Record.impersonation_level -le 3) 'Unknown thread impersonation level.' }
+    else { Assert-Lab ($null -eq $Record.impersonation_level) 'Primary thread-token observation invented an impersonation level.' }
+    return 'ACTUAL_THREAD_TOKEN_PRESENT'
+}
+
+function Assert-ScmCharacterization([object[]]$Events, [string]$NativeEvidence, [long]$ControllerPid,
+    [string]$Nonce, [string]$InstallRoot) {
+    $layout=Get-OneEvent $Events 'h3s_layout'
+    Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE) -and $layout.service_name -ceq ('cos_h3b_'+$Nonce)) 'SCM characterization layout differs from this exact invocation.'
+    $account=Get-OneEvent $Events 'h3s_account'
+    Assert-Lab ($account.name -ceq ('h3b_'+$Nonce.Substring(0,16)) -and $account.user_sid_sha256 -ceq (Get-SidDigest $account.user_sid)) 'SCM characterization standard principal is not the fresh bound account.'
+    foreach ($field in @('created','comment_nonce_match','profile_absent_before','users_membership')) { Assert-True $account[$field] "SCM bound account.$field" }
+    $actor=Get-OneEvent $Events 'h3s_token' @{role='standard';phase='processes'}
+    $actor=Assert-ObservedToken $Events 'standard' 'processes' $actor.pid $account.user_sid
+    Assert-Lab (@($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor' }).Count -eq 2) 'Exactly two SCM descriptor observations are required.'
+    foreach ($row in @($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor_chunk' })) { Assert-Lab ($row.phase -cin @('before_setup','before_processes')) 'Unexpected SCM chunk phase.' }
+    $before=Assert-ScmDescriptor $Events 'before_setup' $ControllerPid 0
+    $current=Assert-ScmDescriptor $Events 'before_processes' $ControllerPid $actor.pid $before.raw_sha256
+    $assigned=Get-OneEvent $Events 'h3s_probe_job_membership' @{phase='processes';stage='after_assign'}
+    Assert-True $assigned.valid 'SCM measured suspended probe job membership'
+    Assert-Lab ($assigned.pid -eq $actor.pid -and [Array]::IndexOf($Events,$before.record) -lt [Array]::IndexOf($Events,$account) -and [Array]::IndexOf($Events,$actor) -lt [Array]::IndexOf($Events,$assigned) -and [Array]::IndexOf($Events,$assigned) -lt [Array]::IndexOf($Events,$current.record)) 'SCM descriptor timing differs from the before-setup/suspended-probe sequence.'
+    $tokenRows=@($Events | Where-Object { $_.event -ceq 'h3s_scm_token' })
+    Assert-Lab ($tokenRows.Count -eq 2) 'SCM source/duplicate token observations are missing or duplicated.'
+    foreach ($row in @($Events | Where-Object { $_.event -cin @('h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege') })) { Assert-Lab ($row.token_source -cin @('source','duplicate') -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'Unbound extra SCM token row.' }
+    $source=Assert-ScmToken $Events 'source' $actor.pid $actor
+    $duplicate=Assert-ScmToken $Events 'duplicate' $actor.pid $actor
+    Assert-StringMultiset $source.group_keys $duplicate.group_keys 'SCM source/duplicate group multiset'
+    Assert-StringMultiset $source.privilege_keys $duplicate.privilege_keys 'SCM source/duplicate privilege LUID multiset'
+    Assert-StringMultiset $source.privilege_name_keys $duplicate.privilege_name_keys 'SCM source/duplicate privilege-name multiset'
+    $access=Get-OneEvent $Events 'h3s_scm_access_check'
+    Assert-DiagnosticFields $access 'event phase pid descriptor_phase sd_sha256 mask generic_read generic_write generic_execute generic_all held_process_pid process_creation_time process_identity_error source_open_error duplicate_error source_query_valid duplicate_query_valid identity_match groups_match privileges_match check_attempted api_success api_error access_status access_error granted_access privilege_count privilege_control privilege_buffer_bytes privilege_set_bytes privilege_set_valid source_close_error duplicate_close_error diagnostic_only valid'
+    foreach ($field in @('pid','mask','generic_read','generic_write','generic_execute','generic_all','held_process_pid','process_identity_error','source_open_error','duplicate_error','api_error','access_error','granted_access','privilege_count','privilege_control','privilege_buffer_bytes','privilege_set_bytes','source_close_error','duplicate_close_error')) { Assert-UInt32 $access[$field] "SCM AccessCheck.$field" }
+    foreach ($field in @('source_query_valid','duplicate_query_valid','identity_match','groups_match','privileges_match','check_attempted','api_success','privilege_set_valid','valid')) { Assert-True $access[$field] "SCM AccessCheck.$field" }
+    Assert-LuidText $access.process_creation_time 'SCM held probe creation time'
+    Assert-Lab ($access.phase -ceq 'processes' -and $access.pid -eq $actor.pid -and $access.held_process_pid -eq $actor.pid -and $access.process_identity_error -eq 0 -and $access.descriptor_phase -ceq 'before_processes' -and $access.sd_sha256 -ceq $current.raw_sha256 -and $access.mask -eq 1) 'SCM AccessCheck is not bound to the actual held probe and measured descriptor.'
+    Assert-Lab ($access.generic_read -eq 131092 -and $access.generic_write -eq 131106 -and $access.generic_execute -eq 131081 -and $access.generic_all -eq 983103) 'SCM generic mapping differs from the specific observed query.'
+    Assert-Lab ($access.source_open_error -eq 0 -and $access.duplicate_error -eq 0 -and $access.api_error -eq 0 -and $access.source_close_error -eq 0 -and $access.duplicate_close_error -eq 0 -and $access.access_status -is [bool]) 'SCM AccessCheck API/handle closure is incomplete.'
+    if ($access.access_status) { Assert-Lab ($access.access_error -eq 0 -and ($access.granted_access -band 1) -eq 1) 'Allowed AccessCheck lacks the requested access.' }
+    # AccessStatus=false is a successful API observation; its immediate GetLastError is preserved without assigning a required value.
+    Assert-Lab ($access.privilege_buffer_bytes -eq 8192 -and $access.privilege_set_bytes -ge 8 -and $access.privilege_set_bytes -le 8192 -and $access.privilege_count -le [Math]::Floor(($access.privilege_set_bytes-8)/12)) 'SCM AccessCheck privilege-set output exceeds its actual returned buffer.'
+    $used=@($Events | Where-Object { $_.event -ceq 'h3s_scm_access_privilege' })
+    Assert-Lab ($used.Count -eq $access.privilege_count) 'SCM AccessCheck used-privilege rows are incomplete.'
+    $seenUsed=[Collections.Generic.HashSet[long]]::new()
+    foreach ($row in $used) {
+        Assert-Fields $row @('event','phase','pid','index','luid','attributes') 'SCM used privilege'
+        foreach ($field in @('pid','index','attributes')) { Assert-UInt32 $row[$field] "SCM used privilege.$field" }
+        Assert-LuidText $row.luid 'SCM used privilege LUID'
+        Assert-Lab ($row.phase -ceq 'processes' -and $row.pid -eq $actor.pid -and $row.index -lt $used.Count -and $seenUsed.Add([long]$row.index) -and @($source.privileges | Where-Object { $_.luid -ceq $row.luid }).Count -gt 0) 'SCM used privilege is not bound to the original token.'
+    }
+    Assert-Lab ([Array]::IndexOf($Events,$current.record) -lt [Array]::IndexOf($Events,$source.record) -and [Array]::IndexOf($Events,$source.record) -lt [Array]::IndexOf($Events,$duplicate.record) -and [Array]::IndexOf($Events,$duplicate.record) -lt [Array]::IndexOf($Events,$access)) 'SCM access/token observations are out of order.'
+    $report=Get-OneEvent $Events 'h3s_report' @{phase='processes'}
+    Assert-True $report.copied 'SCM child raw report preserved'
+    Assert-Lab ($report.actor -ceq 'standard' -and $report.pid -eq $actor.pid -and $report.source_report -ceq 'nonadmin-processes.ndjson' -and [Array]::IndexOf($Events,$access) -lt [Array]::IndexOf($Events,$report)) 'SCM child report is not bound to the measured actor/order.'
+    $path=Join-Path $NativeEvidence 'nonadmin-processes.ndjson'
+    $file=Get-FileEvidence $path 'SCM raw child report' 1048576
+    Assert-Lab ($report.bytes -eq $file.bytes -and $report.sha256 -ceq $file.sha256) 'SCM child raw report changed after the protected parent measured it.'
+    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
+    foreach ($row in $child) { Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'SCM raw child event has an unbound actor/phase/PID.' }
+    $context=Get-OneEvent $child 'scm_thread_token'
+    $contextState=Assert-ScmThreadToken $context $actor.pid
+    $connection=Get-OneEvent $child 'scm_connect'
+    Assert-Fields $connection @('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed') 'SCM actual connect'
+    Assert-True $connection.name_hash_valid 'SCM actual service name hash'
+    Assert-True $connection.open_attempted 'SCM actual connect attempted'
+    foreach ($field in @('mask','win32_error')) { Assert-UInt32 $connection[$field] "SCM connect.$field" }
+    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($child,$connection) -eq ([Array]::IndexOf($child,$context)+1)) 'SCM actual call lacks immediate thread-token/target binding.'
+    if ($connection.win32_error -eq 0) { Assert-Lab ($connection.outcome -ceq 'ALLOWED' -and $connection.passed) 'Successful actual SCM call has an inconsistent result.' }
+    elseif ($connection.win32_error -eq 5) { Assert-Lab ($connection.outcome -ceq 'DENIED' -and -not $connection.passed) 'Actual SCM access denial is inconsistent.' }
+    else { Assert-Lab ($connection.outcome -ceq 'ERROR' -and -not $connection.passed) 'Actual SCM infrastructure failure is inconsistent.' }
+    $comparison='NOT_COMPARABLE_EFFECTIVE_THREAD_TOKEN'
+    if ($contextState -ceq 'CONFIRMED_NO_THREAD_TOKEN') {
+        $comparison=if ($connection.outcome -ceq 'ERROR') { 'ACTUAL_CALL_ERROR' } elseif ($access.access_status -and $connection.outcome -ceq 'ALLOWED') { 'BOTH_ALLOWED_OBSERVED' } elseif (-not $access.access_status -and $connection.outcome -ceq 'DENIED') { 'BOTH_DENIED_OBSERVED' } else { 'OFFLINE_AND_ACTUAL_RESULTS_DIFFER' }
+    }
+    return [ordered]@{before_setup=$before;before_processes=$current;descriptor_bytes_unchanged=($before.raw_sha256 -ceq $current.raw_sha256);actor=$actor;source_token=$source.record;duplicate_token=$duplicate.record;token_multisets_verified=$true;access_check=$access;thread_context=$context;thread_context_status=$contextState;actual_scm_connect=$connection;raw_child_report=$file;comparison=$comparison;causal_attribution='NOT_ESTABLISHED';privilege_used_rows=$used}
+}
+
+function Get-ServiceCustodyCharacterization($Native, [string]$NativeEvidence, $ServiceIdentity,
+    [object[]]$LogonObservations, [string]$Nonce, [string]$InstallRoot) {
+    $result=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='INCOMPLETE_OR_INVALID';validation_passed=$false;read_only=$true;diagnostic_only=$true;promotes_native_result=$false;production_c0='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';full_r7b1='HOLD';l37='PARKED';source_valid=$false;source_failure=$null;protected_stdout_sha256=$null;native_exit_code=$null;scm=[ordered]@{status='NOT_OBSERVED';validation_passed=$false;failure=$null;raw_records=@();observations=$null};logon_sessions=@()}
+    $events=@()
+    try {
+        Assert-Lab ($null -ne $Native -and $Native.termination_verified -and -not $Native.timed_out -and $Native.stderr -ceq '') 'Protected primary output/confirmed exit is unavailable for characterization.'
+        $result.native_exit_code=$Native.exit_code
+        $result.protected_stdout_sha256=Get-TextSha256 $Native.stdout
+        $events=@(Read-ProtectedEventText $Native.stdout)
+        $layout=Get-OneEvent $events 'h3s_layout'
+        Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE)) 'Characterization source belongs to a different invocation.'
+        $result.source_valid=$true
+        $result.scm.raw_records=@($events | Where-Object { $_.event -clike 'h3s_scm_*' })
+    }
+    catch { $result.source_failure=$_.Exception.Message }
+    if ($result.source_valid) {
+        try {
+            $result.scm.observations=Assert-ScmCharacterization $events $NativeEvidence $Native.pid $Nonce $InstallRoot
+            $result.scm.status='VALIDATED_CHARACTERIZATION_ONLY';$result.scm.validation_passed=$true
+        }
+        catch { $result.scm.status='INCOMPLETE_OR_INVALID';$result.scm.failure=$_.Exception.Message }
+    }
+    foreach ($phase in @('after_primary','after_recovery')) {
+        $item=[ordered]@{phase=$phase;status='MISSING_OR_INVALID';schema_valid=$false;conclusive=$false;failure=$null;observation=$null;session_id_matches_original_token=$null;profile_cleanup_proven=$false}
+        try {
+            $matching=@($LogonObservations | Where-Object { $_.phase -ceq $phase })
+            Assert-Lab ($matching.Count -eq 1) 'Original-service LSA observation phase is missing or duplicated.'
+            $observation=$matching[0];$item.observation=$observation
+            Assert-Lab ($result.source_valid -and $null -ne $ServiceIdentity -and $ServiceIdentity.logon_identity_status -ceq 'BOUND_ORIGINAL_SERVICE_TOKEN' -and $ServiceIdentity.source_stdout_sha256 -ceq $result.protected_stdout_sha256) 'Original service logon identity lacks protected primary provenance.'
+            foreach ($field in @('sid','sid_sha256','authentication_id','service_pid','service_creation_time','source_stdout_sha256')) { Assert-Lab ($observation.identity[$field] -ceq $ServiceIdentity[$field]) "LSA observation rebound original identity: $field" }
+            Assert-Lab ($observation.native_exit_confirmed -and $null -ne $observation.process -and $observation.lifecycle.started -and $observation.lifecycle.termination_verified -and $observation.lifecycle.pid -eq $observation.process.pid -and $observation.process.termination_verified -and -not $observation.process.timed_out -and $observation.process.stderr -ceq '') 'LSA observer lifecycle did not complete cleanly.'
+            $arguments=@($observation.process.arguments)
+            Assert-Lab ($arguments.Count -eq 3 -and $arguments[0] -ceq '--observe-logon-session' -and $arguments[1] -ceq $ServiceIdentity.sid -and $arguments[2] -ceq $ServiceIdentity.authentication_id) 'LSA observer command differs from the exact original service identity.'
+            $raw=@(Read-ProtectedEventText $observation.process.stdout @('h3s_logon_session_observation'))
+            Assert-Lab ($raw.Count -eq 1) 'LSA observer has missing/duplicate raw records.'
+            $item.conclusive=Assert-LogonQueryRecord $raw[0] $ServiceIdentity $observation.process.pid $observation.process.exit_code
+            $item.schema_valid=$true;$item.status=$raw[0].observation_status
+            if ($null -ne $raw[0].session_id) { $item.session_id_matches_original_token=$raw[0].session_id -eq $ServiceIdentity.session_id }
+        }
+        catch { $item.failure=$_.Exception.Message }
+        $result.logon_sessions+=$item
+    }
+    $result.validation_passed=$result.source_valid -and $result.scm.validation_passed -and $LogonObservations.Count -eq 2 -and @($result.logon_sessions | Where-Object { -not $_.schema_valid -or -not $_.conclusive }).Count -eq 0
+    if ($result.validation_passed) { $result.status='VALIDATED_CHARACTERIZATION_ONLY' }
+    return $result
 }
 
 function Assert-ProfileObservations([object[]]$Observations, $ServiceIdentity) {
@@ -937,7 +1304,7 @@ function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
 function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog,
     [string]$InstallRoot, [string]$Nonce, $ServerEvidence, $VerifierEvidence,
     $NativeEvidenceBinary, [long]$ExpectedHostPid, [string]$ControllerSid) {
-    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_job_created','h3s_probe_job_membership','h3s_probe_job_retired','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary')
+    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_job_created','h3s_probe_job_membership','h3s_probe_job_retired','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary','h3s_scm_descriptor','h3s_scm_descriptor_chunk','h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege','h3s_scm_access_check','h3s_scm_access_privilege')
     $events=@(Read-LabEvents $HostLog $allowed)
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_error' }).Count -eq 0) 'Native error events require failure review.'
     $layout=Get-OneEvent $events 'h3s_layout'
@@ -1085,7 +1452,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
         foreach ($field in @('pid','bytes')) { Assert-Integer $copied[$field] "copied report.$field" }
         foreach ($field in @('copied','valid')) { Assert-True $copied[$field] "copied report.$field" }
         Assert-Lab ($copied.actor -ceq 'standard' -and $copied.pid -eq $token.pid -and $copied.source_report -ceq $name -and $copied.bytes -eq $reportBytes.bytes -and $copied.sha256 -ceq $reportBytes.sha256) 'Copied report bytes/actor identity differ.'
-        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','file_read','control_write','control_right','service_query','probe_summary'))
+        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
         $childSummaries+=Assert-ChildReport $childEvents $phase $ancestors $token.pid $targets $files $serviceFacts
         $exit=Get-OneEvent $events 'h3s_probe_exit' @{phase=$phase}
         $exitFields=@('event','actor','phase','pid','exit_code','exit_code_observed','exit_code_query_error','valid')
@@ -1244,7 +1611,7 @@ $receipt=[ordered]@{
     github_run_id=$env:GITHUB_RUN_ID;github_run_attempt=$env:GITHUB_RUN_ATTEMPT;github_job=$env:GITHUB_JOB;
     install_root=$installRoot;recovery_root=$recoveryRoot;
     primary_timeout_seconds=$harnessTimeoutSeconds;recovery_timeout_seconds=$recoveryTimeoutSeconds;build_timeout_seconds=$BuildTimeoutSeconds;
-    profile_diagnostic_process_timeout_seconds=8;profile_diagnostic_operation_timeout_seconds=3
+    diagnostic_pair_execution_budget_seconds=8;logon_diagnostic_process_timeout_seconds=2;profile_diagnostic_process_timeout_seconds=6;profile_diagnostic_operation_timeout_seconds=3;process_termination_confirmation_grace_seconds=5;process_output_drain_budget_seconds=5
 }
 $exitCode=1
 $primaryValidated=$false
@@ -1258,8 +1625,12 @@ $native=$null
 $recovery=$null
 $serviceProfileIdentity=$null
 $profileDiagnostics=@()
+$logonDiagnostics=@()
+$diagnosticPairs=@()
+$characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='NOT_RUN';validation_passed=$false;promotes_native_result=$false}
 $profileDiagnosticsVerified=$false
 $profileDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
+$logonDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
 $copy=$null
 $controllerSid=$null
 $identity=$null
@@ -1280,7 +1651,7 @@ try {
     $receipt['windows_build']=$osBuild.CurrentBuildNumber
     $receipt['windows_update_build_revision']=$osBuild.UBR
     $inputs=@()
-    foreach ($relative in @('native/windows/h3_service_custody/h3_service_custody.h','native/windows/h3_service_custody/h3_service_custody_host.c','native/windows/h3_service_custody/h3_service_custody_service.c','native/windows/h3_service_custody/h3_service_custody_common.c','native/windows/h3_service_custody/h3_service_custody_probe.c','native/windows/h3_probe/h3_probe.idl','native/windows/h3_probe/h3_probe_server.c','native/windows/h3_probe/h3_probe_client.c','native/windows/h3_probe/h3_probe_common.c','native/windows/h3_probe/h3_probe_common.h','scripts/windows/Run-H3NativeFeasibility.ps1','scripts/windows/Run-H3ServiceCustodyLab.ps1','.github/workflows/h3-service-custody-lab.yml','docs/H3_SERVICE_CUSTODY_R7B1B_20261129.md')) { $inputs+=Get-FileEvidence (Join-Path $repo $relative) $relative }
+    foreach ($relative in @('native/windows/h3_service_custody/h3_service_custody.h','native/windows/h3_service_custody/h3_service_custody_host.c','native/windows/h3_service_custody/h3_service_custody_service.c','native/windows/h3_service_custody/h3_service_custody_common.c','native/windows/h3_service_custody/h3_service_custody_probe.c','native/windows/h3_service_custody/h3_service_custody_logon.c','native/windows/h3_probe/h3_probe.idl','native/windows/h3_probe/h3_probe_server.c','native/windows/h3_probe/h3_probe_client.c','native/windows/h3_probe/h3_probe_common.c','native/windows/h3_probe/h3_probe_common.h','scripts/windows/Run-H3NativeFeasibility.ps1','scripts/windows/Run-H3ServiceCustodyLab.ps1','.github/workflows/h3-service-custody-lab.yml','docs/H3_SERVICE_CUSTODY_R7B1B_20261129.md')) { $inputs+=Get-FileEvidence (Join-Path $repo $relative) $relative }
     Write-Receipt (Join-Path $evidenceRoot 'source-files.json') $inputs
     $b0=Invoke-BoundedProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoLogo','-NoProfile','-NonInteractive','-File',(Join-Path $repo 'scripts\windows\Run-H3NativeFeasibility.ps1'),'-ExpectedSourceSha',$receipt.expected_source_sha,'-OutputRoot',$b0Root,'-BuildTimeoutSeconds',[string]$BuildTimeoutSeconds,'-BuildOnly') $repo ($BuildTimeoutSeconds+30)
     Write-Receipt (Join-Path $evidenceRoot 'b0-build-command.json') $b0
@@ -1319,12 +1690,15 @@ finally {
         try {
             Assert-Lab ($primaryLifecycle.termination_verified -and $null -ne $native) 'The protected primary stdout/confirmed exit is unavailable for exact-SID diagnostics.'
             $serviceProfileIdentity=Resolve-ServiceProfileIdentity $native.stdout $nonce $installRoot
-            $profileDiagnostics+=Invoke-ServiceProfileObservation 'after_primary' $serviceProfileIdentity $primaryLifecycle.termination_verified $copy $controllerSid $profileDiagnosticLifecycles.after_primary
         }
         catch {
             $receipt['service_profile_identity_failure']=$_.Exception.Message
-            $profileDiagnostics+=[ordered]@{phase='after_primary';status='UNAVAILABLE_OR_FAILED';read_only=$true;diagnostic_only=$true;native_exit_confirmed=$primaryLifecycle.termination_verified;diagnostic_failure=$_.Exception.Message;lifecycle=$profileDiagnosticLifecycles.after_primary}
         }
+        try {
+            $pair=Invoke-ServiceDiagnosticPair 'after_primary' $serviceProfileIdentity $primaryLifecycle.termination_verified $copy $controllerSid $logonDiagnosticLifecycles.after_primary $profileDiagnosticLifecycles.after_primary
+            $diagnosticPairs+=$pair;$logonDiagnostics+=$pair.logon;$profileDiagnostics+=$pair.profile
+        }
+        catch { $receipt['after_primary_diagnostic_pair_failure']=$_.Exception.Message }
         # A failed read-only diagnostic must never skip the existing owned recovery.
         try {
             Assert-Lab $primaryLifecycle.termination_verified 'Primary termination is unknown; concurrent recovery is prohibited.'
@@ -1342,19 +1716,24 @@ finally {
         catch { $receipt['recovery_failure']=$_.Exception.Message }
         finally {
             try {
-                $profileDiagnostics+=Invoke-ServiceProfileObservation 'after_recovery' $serviceProfileIdentity ($recoveryAttempted -and $recoveryLifecycle.termination_verified) $copy $controllerSid $profileDiagnosticLifecycles.after_recovery
+                $pair=Invoke-ServiceDiagnosticPair 'after_recovery' $serviceProfileIdentity ($recoveryAttempted -and $recoveryLifecycle.termination_verified) $copy $controllerSid $logonDiagnosticLifecycles.after_recovery $profileDiagnosticLifecycles.after_recovery
+                $diagnosticPairs+=$pair;$logonDiagnostics+=$pair.logon;$profileDiagnostics+=$pair.profile
             }
-            catch {
-                $profileDiagnostics+=[ordered]@{phase='after_recovery';status='UNAVAILABLE_OR_FAILED';read_only=$true;diagnostic_only=$true;native_exit_confirmed=$recoveryLifecycle.termination_verified;diagnostic_failure=$_.Exception.Message;lifecycle=$profileDiagnosticLifecycles.after_recovery}
-            }
+            catch { $receipt['after_recovery_diagnostic_pair_failure']=$_.Exception.Message }
         }
+    }
+    try {
+        $characterization=Get-ServiceCustodyCharacterization $native $nativeEvidence $serviceProfileIdentity $logonDiagnostics $nonce $installRoot
+    }
+    catch {
+        $characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='INVALID_OR_UNAVAILABLE';validation_passed=$false;diagnostic_failure=$_.Exception.Message;promotes_native_result=$false}
     }
     if ($primaryValidated -and $recoveryValidated) {
         try { Assert-ProfileObservations $profileDiagnostics $serviceProfileIdentity;$profileDiagnosticsVerified=$true }
         catch { $receipt['profile_diagnostic_validation_failure']=$_.Exception.Message }
     }
     try {
-        $diagnosticsTerminated=@($profileDiagnosticLifecycles.Values | Where-Object { $_.started -and -not $_.termination_verified }).Count -eq 0
+        $diagnosticsTerminated=@(@($profileDiagnosticLifecycles.Values)+@($logonDiagnosticLifecycles.Values) | Where-Object { $_.started -and -not $_.termination_verified }).Count -eq 0
         Assert-Lab ((-not $nativeAttempted -or $primaryLifecycle.termination_verified) -and (-not $recoveryAttempted -or $recoveryLifecycle.termination_verified) -and $diagnosticsTerminated) 'Helper removal is blocked until native and diagnostic invocations are confirmed terminated.'
         if ($null -ne $copy) {
             $helperCleanup=Remove-ProtectedRecoveryCopy $copy $controllerSid
@@ -1379,6 +1758,7 @@ finally {
     }
     catch { $receipt['baseline_after_failure']=$_.Exception.Message }
     try {
+        Write-Receipt (Join-Path $evidenceRoot 'characterization.json') $characterization
         foreach ($name in @('run.json','source-files.json','toolchain.json','compile-command.json','native-artifacts.json','generated-h3_probe.h','generated-h3_probe_c.c','generated-h3_probe_s.c')) { Copy-CuratedFile (Join-Path $b0Root 'evidence') $name (Join-Path $evidenceRoot 'b0-build') }
         foreach ($name in @('nonadmin-artifacts.ndjson','nonadmin-pin.ndjson','nonadmin-processes.ndjson','service.ndjson','broker.stdout.log','broker.stderr.log','verifier.stdout.log','verifier.stderr.log','wrongpin.stdout.log','wrongpin.stderr.log')) { Copy-CuratedFile $nativeEvidence $name (Join-Path $evidenceRoot 'native') }
         $curationComplete=$true
@@ -1392,9 +1772,13 @@ finally {
     $receipt['profile_diagnostics']=$profileDiagnostics
     $receipt['profile_diagnostics_verified']=$profileDiagnosticsVerified
     $receipt['profile_diagnostic_lifecycles']=$profileDiagnosticLifecycles
+    $receipt['logon_diagnostics']=$logonDiagnostics
+    $receipt['logon_diagnostic_lifecycles']=$logonDiagnosticLifecycles
+    $receipt['diagnostic_pairs']=$diagnosticPairs
+    $receipt['characterization']=$characterization
     $receipt['helper_provisioning']=$provisioning
     $receipt['finished_at_utc']=[DateTimeOffset]::UtcNow.ToString('o')
-    if ($primaryValidated -and $recoveryValidated -and $profileDiagnosticsVerified -and $helperRemoved -and $sourceStable -and $curationComplete) {
+    if ($primaryValidated -and $recoveryValidated -and $profileDiagnosticsVerified -and $characterization.validation_passed -and $helperRemoved -and $sourceStable -and $curationComplete) {
         $receipt['status']='PASS_R7B1B_STANDARD_USER_SERVICE_CUSTODY_ONLY'
         $exitCode=0
     }

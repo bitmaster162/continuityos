@@ -4,6 +4,11 @@ Date: 2026-11-29, Asia/Bangkok. Verified clean Git baseline:
 `97bff98d1857a0b7cc6b23d324e2c087764541d5`, tree
 `e6c7919a2fac4921ddf587a4d07767c4d149b274`.
 
+C06 characterization revision starts from the separately verified clean
+candidate `dc5e0c0c5d42e30d0400fceb1ff912253df7ab06`, tree
+`e6b4539f71541b609b1b2286352d9f9f6aa76c56`. Earlier candidate source and sealed
+results retain their own identities. C06 does not revise an earlier manifest.
+
 **Specification: Draft. Implementation/execution status must be established by
 the subsequent exact source commit and Windows receipts. This document is not
 a passing test result. Production C0, full T11/T12, T40 and full R7B1 remain
@@ -207,12 +212,104 @@ ProfileList/HKU presence and available State/RefCount values, plus a bounded
 [Win32_UserProfile](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/ee886409(v=vs.85))
 query after each native invocation. Diagnostic failure must not skip recovery,
 and a loaded profile or unavailable observation cannot be treated as absence.
-Each inline diagnostic runs in its own process with an eight-second watchdog
-and a three-second CIM operation timeout; confirm its exit before helper removal.
+Each after-exit diagnostic sequence has an eight-second execution budget:
+at most two seconds for the native exact-LUID observer below, followed by the
+remaining budget, capped at six seconds, for CIM. The CIM operation timeout is
+three seconds. Observer timeout skips the remaining diagnostic sequence and
+does not skip recovery. Each child retains the existing separate five-second
+termination-confirmation grace after an execution timeout; eight seconds is
+not an absolute wall-clock bound. The existing output-drain deadline is a
+separate five seconds. Confirm every diagnostic child's exit before
+helper removal.
 Close every diagnostic registry handle before retrying deletion. Do not force
 unload a hive or synthesize an UnloadUserProfile handle: its documented input
 comes from an owned [LoadUserProfile operation](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-unloaduserprofile).
 Diagnostics do not extend the cleanup budget or change the cleanup gate.
+
+### C06: bounded characterization of the two unresolved failures
+
+[Attempt05](https://github.com/bitmaster162/continuityos/actions/runs/46200185250)
+observed an actual `OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT)`
+failure with immediate error 5, before the nine service/SCM matrix rows. It
+also observed error 32 from owned service-profile deletion, with that exact
+profile still loaded after primary and recovery. Those failures remain
+authoritative for their candidate/run. C06 adds observations to distinguish
+possible causes; it does not add a policy repair or a new PASS definition.
+
+Read the existing SCM security descriptor twice through separate handles
+opened with `SC_MANAGER_CONNECT | READ_CONTROL`: before fixture setup and
+immediately before the suspended processes probe is resumed. Request exactly
+OWNER, GROUP and DACL. Preserve the actual self-relative bytes, bounded to
+8192, as lossless hex chunks of at most 512 bytes with length, digest, phase
+and API/close results. Record the actual owner, group and DACL properties;
+do not require this existing OS object to have the fixture's owner or protected
+DACL policy. `QueryServiceObjectSecurity` does not support mandatory-label
+queries, so no label/SACL observation is claimed. Descriptor equality is an
+observation, not proof of the cause of a later denial or a policy guarantee.
+See [SCM descriptor query](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryserviceobjectsecurity).
+
+Against the second descriptor, call `AccessCheck` with CONNECT mask 1 and the
+SCM generic mapping `{0x20014, 0x20022, 0x20009, 0xF003F}`. Duplicate the exact
+held suspended probe process token as a query-only impersonation token; do not
+create a different logon or install this token on a thread. Bind original and
+duplicate SID, AuthenticationId, SessionId, group/privilege observations and
+token kinds. A new duplicate TokenId is expected and is not required to match.
+Record the API return separately from AccessStatus, GrantedAccess and used
+privileges; undefined or unattempted outputs remain null. Close both token
+handles before ResumeThread. No offline result replaces the original real SCM
+call. See [AccessCheck](https://learn.microsoft.com/en-us/windows/win32/api/securitybaseapi/nf-securitybaseapi-accesscheck)
+and [SCM mapping](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights).
+
+Immediately before that unchanged child SCM call, read the calling thread's
+token with `OpenThreadToken(TOKEN_QUERY, OpenAsSelf=TRUE)`. Only
+`ERROR_NO_TOKEN` establishes absence of a thread token. Other errors leave the
+effective thread-token state unknown; an available token is observed and
+closed. Diagnostic failure still permits the original SCM attempt to run.
+Offline ALLOW with real error 5 localizes a difference in the actual access
+path but does not establish a particular RPC, label or impersonation cause.
+A present thread token can be a complete diagnostic observation, but cannot
+establish that the service/SCM rights were exercised by the measured ordinary
+primary token. Full runtime PASS therefore separately requires confirmed
+absence of a thread token at this call; characterization completion does not
+satisfy that actor-admission condition.
+
+After confirmed primary and recovery exit, the protected helper's new
+`--observe-logon-session <expected-service-SID> <HH:LL>` mode queries exactly
+the original service AuthenticationId from the parent-bound service token in
+protected primary stdout. Require the nonce/configuration/SID binding and the
+same actual service PID; reuse that original identity after recovery. Missing
+bound identity is NOT_ATTEMPTED, never a guessed LUID or a fresh session lookup.
+This mode opens no token/process, SCM, registry, profile or account handles and
+does not enumerate sessions. It calls
+[LsaGetLogonSessionData](https://learn.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsagetlogonsessiondata),
+records raw NTSTATUS and its Win32 mapping, checks structure size before
+reading fields, matches the returned LUID and SID, and frees every returned
+buffer before emitting the observation. No account names, domains, profile
+paths or password-related timestamps from the structure are exported.
+
+`PRESENT_MATCHED` requires a valid matching result and successful buffer
+release. `SESSION_NOT_FOUND` requires raw `STATUS_NO_SUCH_LOGON_SESSION`
+`0xC000005F`, mapped error 1312 and no returned buffer. Other errors, short
+structures, unexpected NULL success, mismatched identity or release failures
+remain explicit errors/unknowns. Neither conclusive state establishes profile
+absence. A surviving original session may indicate surviving token references;
+the query does not identify their holder. An absent original session with a
+loaded profile does not exclude another session for that SID or a separate
+profile-service state. See [LSA session lifetime](https://learn.microsoft.com/en-us/windows/win32/secauthn/lsa-logon-sessions)
+and [NTSTATUS definitions](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55).
+
+SCM documents loading the profile during service startup; the considered
+contract does not promise unload within this lab's budget after service exit.
+That lifecycle assumption is unproven, not a reason to relax the cleanup gate.
+See [service startup](https://learn.microsoft.com/en-us/windows/win32/services/starting-services-on-demand).
+
+Validate the C06 observations even when primary exits unsuccessfully. Keep a
+separate characterization result from the original runtime verdict; incomplete
+diagnostics cannot be called complete. All 85 fixed matrix checks, controls,
+full B0, after snapshots, cleanup budgets and complete cleanup remain required
+for runtime PASS. No global SCM DACL, security policy, extra group/privilege,
+fallback service identity, forced hive unload or guessed-path deletion is part
+of this revision.
 
 Normal cleanup runs on every native path. A separate bounded `--cleanup-owned`
 mode lets PowerShell finally reconcile a controller failure using the protected
