@@ -6,8 +6,11 @@
 #include <string.h>
 #include <wchar.h>
 
-const BYTE custody_control[CUSTODY_CONTROL_BYTES] =
-    "H3_R7B1A_CONTROL_PUBLIC_BYTES_32";
+/* Public byte frame, deliberately not a NUL-terminated C string. */
+const BYTE custody_control[CUSTODY_CONTROL_BYTES] = {
+    'H', '3', '_', 'R', '7', 'B', '1', 'A', '_', 'C', 'O', 'N', 'T', 'R', 'O', 'L',
+    '_', 'P', 'U', 'B', 'L', 'I', 'C', '_', 'B', 'Y', 'T', 'E', 'S', '_', '3', '2'
+};
 
 typedef struct CUSTODY_RIGHT {
     const char *name;
