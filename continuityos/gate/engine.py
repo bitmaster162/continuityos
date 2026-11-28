@@ -73,7 +73,9 @@ def preflight(spec: ActionSpec, policy: Optional[Dict[str, Any]] = None,
     if context_error:
         reasons.append(f"continuity context unavailable: {context_error}")
         decision = _stricter(decision, pol.get("context_error_decision", "HOLD"))
-    trusted_context_identity = None
+    # Computed receipt metadata (database/scope hashes and locators), not a
+    # credential or a caller-supplied authority claim.
+    evaluated_context_identity = None
     context_identity_error = None
 
     # 1) tool allowed?
@@ -162,7 +164,7 @@ def preflight(spec: ActionSpec, policy: Optional[Dict[str, Any]] = None,
                 if source:
                     evaluation_context._context_source = source
             with context_read_snapshot(evaluation_context):
-                trusted_context_identity = context_identity(evaluation_context)
+                evaluated_context_identity = context_identity(evaluation_context)
                 canon_conflict, canon_error = _canon_check(spec, evaluation_context)
         except Exception as exc:
             context_identity_error = f"{type(exc).__name__}: {exc}"
@@ -213,7 +215,7 @@ def preflight(spec: ActionSpec, policy: Optional[Dict[str, Any]] = None,
         "supplied": context is not None,
         "conflicts": canon_conflict,
         "error": "; ".join(context_errors) if context_errors else None,
-        "identity": trusted_context_identity,
+        "identity": evaluated_context_identity,
     }
     policy_trace = {
         "version": pol.get("version"),

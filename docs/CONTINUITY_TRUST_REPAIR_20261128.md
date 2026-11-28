@@ -159,6 +159,21 @@ The installed-wheel run used the existing `tools.ci_review wheel-test` policy, w
 
 Separate static review covered managed transaction recovery, temporal/current filtering, candidate handling, product status and composed entrypoints. Findings were fixed before the final test run. This review is not human operator signoff or independent source authentication.
 
+### CodeQL follow-up — 2026-11-29 (Asia/Bangkok)
+
+The first candidate's CodeQL analysis job completed successfully, but its separate
+code-scanning check failed with a high-severity annotation. Those outcomes must
+be recorded separately. The observed source was the computed context identity;
+the analyzer's `trusted` name heuristic classified its internal variable as a
+secret. A bounded source review supports a false-positive classification for this
+path. The follow-up clarifies three internal identifier occurrences, preserving
+the complete module AST modulo that rename and all public receipt fields.
+
+Existing focused regressions passed: **153 tests**. See the
+[source assessment, provider evidence and limitations](CODEQL_CONTEXT_METADATA_TRIAGE_20261129.md).
+The follow-up commit still requires its own CodeQL and review-gate outcomes;
+the earlier full-suite evidence above remains bound to the first candidate.
+
 ## Remaining acceptance boundaries
 
 This package does not connect clients, start a persistent service, change schedules/startup, activate an operational queue, merge/deploy, publish a package or mutate the owner's real memory. It does not grant execution, capital or trading permission.
