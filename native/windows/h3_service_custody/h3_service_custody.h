@@ -41,6 +41,8 @@ int h3s_service_main(int argc, wchar_t **argv);
 #define H3S_CLEANUP_MS 25000u
 #define H3S_NAME_CHARS 64u
 #define H3S_SID_CHARS 192u
+/* Individual trusted-client rights; never FILE_CREATE_PIPE_INSTANCE. */
+#define H3S_PIPE_CLIENT_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
 
 typedef struct H3sLedger {
     DWORD magic, version, bytes;
@@ -75,6 +77,8 @@ void h3s_set_log(HANDLE log);
 void h3s_emit(const char *format, ...);
 void h3s_error(const char *role, const char *stage, DWORD error);
 const char *h3s_bool(int value);
+/* Produces a complete quoted JSON string token, without changing the input. */
+int h3s_json_wide(const wchar_t *value, char *out, size_t capacity);
 int h3s_join(wchar_t out[H3S_PATH_CHARS], const wchar_t *base, const wchar_t *name);
 int h3s_absolute(const wchar_t *input, wchar_t out[H3S_PATH_CHARS]);
 int h3s_under(const wchar_t *child, const wchar_t *parent);

@@ -756,6 +756,125 @@ static int exchange(DWORD request_type, DWORD response_type, H3sFrame *reply, DW
     return 1;
 }
 
+static void diagnostic_dword(char out[32], DWORD value, int observed)
+{
+    if (observed) (void)StringCchPrintfA(out, 32, "%lu", value);
+    else (void)StringCchCopyA(out, 32, "null");
+}
+
+static void observe_pipe_security(void)
+{
+    PSECURITY_DESCRIPTOR owner_sd = NULL, label_sd = NULL;
+    PSID owner = NULL;
+    PACL dacl = NULL, sacl = NULL;
+    LPWSTR owner_text = NULL, owner_sddl = NULL, label_sddl = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    BOOL present = FALSE, defaulted;
+    DWORD owner_query, label_query, owner_decode = ERROR_SUCCESS, label_decode = ERROR_SUCCESS;
+    DWORD owner_sid_error = ERROR_SUCCESS, owner_sddl_error = ERROR_SUCCESS, label_sddl_error = ERROR_SUCCESS;
+    DWORD owner_json_error = ERROR_SUCCESS, owner_sddl_json_error = ERROR_SUCCESS, label_sddl_json_error = ERROR_SUCCESS;
+    DWORD revision, index, label_rid = 0, label_policy = 0, label_count = 0, saved_error = GetLastError();
+    BYTE digest[32];
+    char owner_json[256] = "null", owner_sddl_json[1024] = "null", label_sddl_json[1024] = "null";
+    char owner_hash[65] = "", label_hash[65] = "", owner_hash_json[68] = "null", label_hash_json[68] = "null";
+    char owner_sid_status[32], owner_decode_status[32], label_decode_status[32];
+    char owner_sddl_status[32], label_sddl_status[32], owner_json_status[32], owner_sddl_json_status[32], label_sddl_json_status[32];
+    char rid_json[32], policy_json[32];
+    const char *dacl_present = "null", *dacl_protected = "null", *label_present = "null";
+    const char *owner_hash_ok = "null", *label_hash_ok = "null";
+    int owner_sddl_observed = 0, label_sddl_observed = 0, owner_observed = 0;
+    owner_query = GetSecurityInfo(host.pipe, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &owner, NULL, &dacl, NULL, &owner_sd);
+    label_query = GetSecurityInfo(host.pipe, SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION,
+        NULL, NULL, NULL, &sacl, &label_sd);
+    if (owner_query == ERROR_SUCCESS) {
+        if (!GetSecurityDescriptorDacl(owner_sd, &present, &dacl, &defaulted)) owner_decode = GetLastError();
+        else dacl_present = h3s_bool(present);
+        if (!GetSecurityDescriptorControl(owner_sd, &control, &revision)) {
+            DWORD error = GetLastError(); if (owner_decode == ERROR_SUCCESS) owner_decode = error;
+        } else dacl_protected = h3s_bool((control & SE_DACL_PROTECTED) != 0);
+        if (owner == NULL || !IsValidSid(owner)) owner_sid_error = ERROR_INVALID_SID;
+        else if (!ConvertSidToStringSidW(owner, &owner_text)) owner_sid_error = GetLastError();
+        else {
+            owner_observed = 1;
+            if (!h3s_json_wide(owner_text, owner_json, ARRAYSIZE(owner_json))) {
+                owner_json_error = ERROR_INSUFFICIENT_BUFFER; (void)StringCchCopyA(owner_json, ARRAYSIZE(owner_json), "null");
+            }
+        }
+        if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(owner_sd, SDDL_REVISION_1,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner_sddl, NULL)) owner_sddl_error = GetLastError();
+        else {
+            owner_sddl_observed = 1;
+            if (!h3s_json_wide(owner_sddl, owner_sddl_json, ARRAYSIZE(owner_sddl_json))) {
+                owner_sddl_json_error = ERROR_INSUFFICIENT_BUFFER; (void)StringCchCopyA(owner_sddl_json, ARRAYSIZE(owner_sddl_json), "null");
+            }
+        }
+        owner_hash_ok = h3s_bool(lab_sha256(owner_sd, GetSecurityDescriptorLength(owner_sd), digest));
+        if (strcmp(owner_hash_ok, "true") == 0) {
+            lab_hex(digest, 32, owner_hash);
+            (void)StringCchPrintfA(owner_hash_json, ARRAYSIZE(owner_hash_json), "\"%s\"", owner_hash);
+        }
+    }
+    if (label_query == ERROR_SUCCESS) {
+        if (!GetSecurityDescriptorSacl(label_sd, &present, &sacl, &defaulted)) label_decode = GetLastError();
+        else {
+            label_present = "false";
+            if (present && sacl != NULL) for (index = 0; index < sacl->AceCount; ++index) {
+                SYSTEM_MANDATORY_LABEL_ACE *ace;
+                PSID sid;
+                if (!GetAce(sacl, index, (void **)&ace)) { label_decode = GetLastError(); break; }
+                if (ace->Header.AceType != SYSTEM_MANDATORY_LABEL_ACE_TYPE) continue;
+                sid = &ace->SidStart;
+                if (!IsValidSid(sid) || *GetSidSubAuthorityCount(sid) == 0) { label_decode = ERROR_INVALID_SID; break; }
+                ++label_count;
+                label_rid = *GetSidSubAuthority(sid, (DWORD)*GetSidSubAuthorityCount(sid) - 1);
+                label_policy = ace->Mask; label_present = "true";
+            }
+            if (label_count > 1) label_decode = ERROR_INVALID_SECURITY_DESCR;
+        }
+        if (!ConvertSecurityDescriptorToStringSecurityDescriptorW(label_sd, SDDL_REVISION_1,
+                LABEL_SECURITY_INFORMATION, &label_sddl, NULL)) label_sddl_error = GetLastError();
+        else {
+            label_sddl_observed = 1;
+            if (!h3s_json_wide(label_sddl, label_sddl_json, ARRAYSIZE(label_sddl_json))) {
+                label_sddl_json_error = ERROR_INSUFFICIENT_BUFFER; (void)StringCchCopyA(label_sddl_json, ARRAYSIZE(label_sddl_json), "null");
+            }
+        }
+        label_hash_ok = h3s_bool(lab_sha256(label_sd, GetSecurityDescriptorLength(label_sd), digest));
+        if (strcmp(label_hash_ok, "true") == 0) {
+            lab_hex(digest, 32, label_hash);
+            (void)StringCchPrintfA(label_hash_json, ARRAYSIZE(label_hash_json), "\"%s\"", label_hash);
+        }
+    }
+    diagnostic_dword(owner_decode_status, owner_decode, owner_query == ERROR_SUCCESS);
+    diagnostic_dword(label_decode_status, label_decode, label_query == ERROR_SUCCESS);
+    diagnostic_dword(owner_sid_status, owner_sid_error, owner_query == ERROR_SUCCESS);
+    diagnostic_dword(owner_sddl_status, owner_sddl_error, owner_query == ERROR_SUCCESS);
+    diagnostic_dword(label_sddl_status, label_sddl_error, label_query == ERROR_SUCCESS);
+    diagnostic_dword(owner_json_status, owner_json_error, owner_observed);
+    diagnostic_dword(owner_sddl_json_status, owner_sddl_json_error, owner_sddl_observed);
+    diagnostic_dword(label_sddl_json_status, label_sddl_json_error, label_sddl_observed);
+    diagnostic_dword(rid_json, label_rid, label_query == ERROR_SUCCESS && label_decode == ERROR_SUCCESS && label_count == 1);
+    diagnostic_dword(policy_json, label_policy, label_query == ERROR_SUCCESS && label_decode == ERROR_SUCCESS && label_count == 1);
+    h3s_emit("{\"event\":\"h3s_pipe_security\",\"role\":\"controller\",\"pid\":%lu,\"client_access\":%lu,"
+        "\"owner_dacl_query_error\":%lu,\"label_query_error\":%lu,\"owner_dacl_decode_error\":%s,\"label_decode_error\":%s,"
+        "\"owner_sid_error\":%s,\"owner_sid_json_error\":%s,\"owner_sid\":%s,"
+        "\"owner_dacl_sddl_error\":%s,\"owner_dacl_sddl_json_error\":%s,\"owner_dacl_sddl\":%s,"
+        "\"label_sddl_error\":%s,\"label_sddl_json_error\":%s,\"label_sddl\":%s,"
+        "\"owner_dacl_hash_ok\":%s,\"owner_dacl_sha256\":%s,\"label_hash_ok\":%s,\"label_sha256\":%s,"
+        "\"dacl_present\":%s,\"dacl_protected\":%s,\"label_present\":%s,\"label_rid\":%s,\"label_policy\":%s,\"diagnostic_only\":true}\n",
+        GetCurrentProcessId(), (DWORD)H3S_PIPE_CLIENT_ACCESS, owner_query, label_query, owner_decode_status, label_decode_status,
+        owner_sid_status, owner_json_status, owner_json, owner_sddl_status, owner_sddl_json_status, owner_sddl_json,
+        label_sddl_status, label_sddl_json_status, label_sddl_json, owner_hash_ok, owner_hash_json, label_hash_ok, label_hash_json,
+        dacl_present, dacl_protected, label_present, rid_json, policy_json);
+    if (owner_text != NULL) LocalFree(owner_text);
+    if (owner_sddl != NULL) LocalFree(owner_sddl);
+    if (label_sddl != NULL) LocalFree(label_sddl);
+    if (owner_sd != NULL) LocalFree(owner_sd);
+    if (label_sd != NULL) LocalFree(label_sd);
+    SetLastError(saved_error);
+}
+
 static int start_and_bind_service(void)
 {
     PSECURITY_DESCRIPTOR sd = NULL;
@@ -769,7 +888,7 @@ static int start_and_bind_service(void)
     int ok = 0, pending = 0;
     const char *stage = "PIPE_DESCRIPTOR";
     /* Precise read/write bits avoid granting FILE_CREATE_PIPE_INSTANCE. */
-    sd = descriptor(0, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, 0);
+    sd = descriptor(0, H3S_PIPE_CLIENT_ACCESS, 0, 0);
     ZeroMemory(&sa, sizeof(sa)); sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = sd;
     ZeroMemory(&operation, sizeof(operation));
     if (sd == NULL) goto done;
@@ -778,6 +897,7 @@ static int start_and_bind_service(void)
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
         sizeof(H3sFrame) * 2u, sizeof(H3sFrame) * 2u, 0, &sa);
     if (host.pipe == INVALID_HANDLE_VALUE) { error = GetLastError(); goto done; }
+    observe_pipe_security();
     operation.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (operation.hEvent == NULL) { error = GetLastError(); goto done; }
     stage = "PIPE_CONNECT";
@@ -1013,12 +1133,72 @@ static int stop_delete_service(int *children_stopped)
     return absent;
 }
 
+static void profile_metadata(PSID sid, const char *role, const char *phase)
+{
+    LPWSTR text = NULL;
+    wchar_t key_path[320];
+    HKEY key = NULL;
+    DWORD saved_error = GetLastError(), sid_error = ERROR_SUCCESS, sid_json_error = ERROR_SUCCESS;
+    DWORD hku_open = ERROR_SUCCESS, hku_close = ERROR_SUCCESS, list_open = ERROR_SUCCESS, list_close = ERROR_SUCCESS;
+    DWORD state_error = ERROR_SUCCESS, reference_error = ERROR_SUCCESS, state = 0, references = 0, bytes;
+    int sid_observed = 0, hku_attempted = 0, list_attempted = 0, hku_closed = 0, list_closed = 0, values_queried = 0;
+    char sid_json[256] = "null", sid_json_status[32], hku_open_status[32], hku_close_status[32];
+    char list_open_status[32], list_close_status[32], state_status[32], reference_status[32], state_json[32], reference_json[32];
+    const char *hku_present = "null", *list_present = "null";
+    if (!ConvertSidToStringSidW(sid, &text)) { sid_error = GetLastError(); goto emit; }
+    sid_observed = 1;
+    if (!h3s_json_wide(text, sid_json, ARRAYSIZE(sid_json))) {
+        sid_json_error = ERROR_INSUFFICIENT_BUFFER; (void)StringCchCopyA(sid_json, ARRAYSIZE(sid_json), "null");
+    }
+    hku_attempted = 1;
+    hku_open = (DWORD)RegOpenKeyExW(HKEY_USERS, text, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+    if (hku_open == ERROR_SUCCESS) {
+        hku_present = "true";
+        hku_close = (DWORD)RegCloseKey(key); key = NULL; hku_closed = 1;
+    } else if (hku_open == ERROR_FILE_NOT_FOUND) hku_present = "false";
+    if (FAILED(StringCchPrintfW(key_path, ARRAYSIZE(key_path),
+            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%s", text))) goto emit;
+    list_attempted = 1;
+    list_open = (DWORD)RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_path, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+    if (list_open == ERROR_SUCCESS) {
+        list_present = "true"; values_queried = 1;
+        bytes = sizeof(state);
+        state_error = (DWORD)RegGetValueW(key, NULL, L"State", RRF_RT_REG_DWORD, NULL, &state, &bytes);
+        bytes = sizeof(references);
+        reference_error = (DWORD)RegGetValueW(key, NULL, L"RefCount", RRF_RT_REG_DWORD, NULL, &references, &bytes);
+        list_close = (DWORD)RegCloseKey(key); key = NULL; list_closed = 1;
+    } else if (list_open == ERROR_FILE_NOT_FOUND) list_present = "false";
+emit:
+    diagnostic_dword(sid_json_status, sid_json_error, sid_observed);
+    diagnostic_dword(hku_open_status, hku_open, hku_attempted);
+    diagnostic_dword(hku_close_status, hku_close, hku_closed);
+    diagnostic_dword(list_open_status, list_open, list_attempted);
+    diagnostic_dword(list_close_status, list_close, list_closed);
+    diagnostic_dword(state_status, state_error, values_queried);
+    diagnostic_dword(reference_status, reference_error, values_queried);
+    diagnostic_dword(state_json, state, values_queried && state_error == ERROR_SUCCESS);
+    diagnostic_dword(reference_json, references, values_queried && reference_error == ERROR_SUCCESS);
+    h3s_emit("{\"event\":\"h3s_profile_metadata\",\"role\":\"%s\",\"phase\":\"%s\",\"sid\":%s,"
+        "\"sid_error\":%lu,\"sid_json_error\":%s,\"hku_open_error\":%s,\"hku_close_error\":%s,\"hku_present\":%s,"
+        "\"profile_list_open_error\":%s,\"profile_list_close_error\":%s,\"profile_list_present\":%s,"
+        "\"state_query_error\":%s,\"state\":%s,\"refcount_query_error\":%s,\"refcount\":%s,"
+        "\"read_only\":true,\"diagnostic_only\":true}\n", role, phase, sid_json, sid_error, sid_json_status,
+        hku_open_status, hku_close_status, hku_present, list_open_status, list_close_status, list_present,
+        state_status, state_json, reference_status, reference_json);
+    if (text != NULL) LocalFree(text);
+    SetLastError(saved_error);
+}
+
 static int delete_profile(PSID sid, int absent_before, const char *role)
 {
     LPWSTR text = NULL;
     int present = 0, after = 0, removed = 0, valid = 0;
     DWORD error = ERROR_SUCCESS;
-    if (!profile_present(sid, &present)) return 0;
+    profile_metadata(sid, role, "before_delete");
+    if (!profile_present(sid, &present)) {
+        DWORD profile_error = GetLastError();
+        profile_metadata(sid, role, "after_delete"); SetLastError(profile_error); return 0;
+    }
     if (!present) valid = 1;
     else if (absent_before && ConvertSidToStringSidW(sid, &text)) {
         do {
@@ -1029,6 +1209,7 @@ static int delete_profile(PSID sid, int absent_before, const char *role)
         } while (GetTickCount64() < host.cleanup_deadline);
         valid = removed && profile_present(sid, &after) && !after;
     }
+    profile_metadata(sid, role, "after_delete");
     if (text != NULL) LocalFree(text);
     h3s_emit("{\"event\":\"h3s_profile_cleanup\",\"role\":\"%s\",\"present_before_cleanup\":%s,"
         "\"absent_before_use\":%s,\"deleted\":%s,\"absent_after\":%s,\"win32_error\":%lu,\"valid\":%s}\n",

@@ -52,6 +52,15 @@ and duplicate the wrapper's original child handles into the controller. A
 reported PID alone does not authorize a target. The service owns a separate
 kill-on-close job for its B0 children.
 
+The pipe client and its service ACE use the same explicit access mask:
+FILE_READ_DATA, FILE_WRITE_DATA, FILE_READ_ATTRIBUTES and SYNCHRONIZE. Do not
+grant FILE_CREATE_PIPE_INSTANCE or generic write to the client; Microsoft
+documents the shared append/create-instance bit in
+[named-pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
+Record the actual pipe descriptor and an early service token observation before
+the connection attempt. These diagnostics do not replace the subsequent SCM
+PID, original process-handle, image and token binding.
+
 The attacker is a fresh local `USER_PRIV_USER` account with a unique name within
 the SAM length limit, an ownership nonce in its account comment, and only the
 needed Builtin Users membership. The native controller generates a random
@@ -174,6 +183,18 @@ SID after all owned processes and handles are stopped/closed. The profile
 cleanup receipt covers exact SID registration absence and the
 [DeleteProfileW API result](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-deleteprofilew).
 Do not guess profile paths or delete directories through a name heuristic.
+
+For failed profile cleanup, record read-only metadata for only the owned SID:
+ProfileList/HKU presence and available State/RefCount values, plus a bounded
+[Win32_UserProfile](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/ee886409(v=vs.85))
+query after each native invocation. Diagnostic failure must not skip recovery,
+and a loaded profile or unavailable observation cannot be treated as absence.
+Each inline diagnostic runs in its own process with an eight-second watchdog
+and a three-second CIM operation timeout; confirm its exit before helper removal.
+Close every diagnostic registry handle before retrying deletion. Do not force
+unload a hive or synthesize an UnloadUserProfile handle: its documented input
+comes from an owned [LoadUserProfile operation](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-unloaduserprofile).
+Diagnostics do not extend the cleanup budget or change the cleanup gate.
 
 Normal cleanup runs on every native path. A separate bounded `--cleanup-owned`
 mode lets PowerShell finally reconcile a controller failure using the protected

@@ -10,6 +10,28 @@ static HANDLE output_handle;
 void h3s_set_log(HANDLE log) { output_handle = log; }
 const char *h3s_bool(int value) { return value ? "true" : "false"; }
 
+int h3s_json_wide(const wchar_t *value, char *out, size_t capacity)
+{
+    size_t index, position = 0;
+    if (value == NULL || capacity < 3) return 0;
+    out[position++] = '"';
+    for (index = 0; value[index] != L'\0'; ++index) {
+        unsigned int character = (unsigned int)value[index];
+        if (character == '"' || character == '\\') {
+            if (position + 4 > capacity) return 0;
+            out[position++] = '\\'; out[position++] = (char)character;
+        } else if (character >= 32 && character <= 126) {
+            if (position + 3 > capacity) return 0;
+            out[position++] = (char)character;
+        } else {
+            if (position + 8 > capacity || FAILED(StringCchPrintfA(out + position, capacity - position, "\\u%04x", character))) return 0;
+            position += 6;
+        }
+    }
+    out[position++] = '"'; out[position] = '\0';
+    return 1;
+}
+
 void h3s_emit(const char *format, ...)
 {
     char line[4096];

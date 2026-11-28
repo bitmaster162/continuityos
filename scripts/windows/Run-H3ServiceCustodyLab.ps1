@@ -547,6 +547,123 @@ function Get-SidDigest([string]$Sid) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
 }
 
+function Resolve-ServiceProfileIdentity([string]$ProtectedStdout, [string]$Nonce, [string]$InstallRoot) {
+    Assert-Lab ([Text.Encoding]::UTF8.GetByteCount($ProtectedStdout) -le 1048576) 'Profile SID source exceeds the native receipt budget.'
+    $events=@()
+    foreach ($line in ($ProtectedStdout -split '\r?\n')) {
+        if (-not $line.Trim()) { continue }
+        $document=[Text.Json.JsonDocument]::Parse($line)
+        try {
+            Assert-Lab ($document.RootElement.ValueKind -eq [Text.Json.JsonValueKind]::Object) 'Profile SID source is not a native event.'
+            $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($property in $document.RootElement.EnumerateObject()) {
+                Assert-Lab ($keys.Add($property.Name)) 'Duplicate property in profile SID source.'
+                Assert-Lab ($property.Value.ValueKind -notin @([Text.Json.JsonValueKind]::Array,[Text.Json.JsonValueKind]::Object)) 'Nested native profile SID source is invalid.'
+            }
+        }
+        finally { $document.Dispose() }
+        $events+=($line | ConvertFrom-Json -AsHashtable -ErrorAction Stop)
+    }
+    $layout=Get-OneEvent $events 'h3s_layout'
+    $serviceName='cos_h3b_'+$Nonce
+    Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.service_name -ceq $serviceName -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE)) 'Profile SID source is not bound to this owned installation.'
+    Assert-True $layout.protected_ledger 'profile SID protected ledger source'
+    [void](Assert-NamesAbsent $events 'before' $Nonce)
+    $configuration=Get-OneEvent $events 'h3s_service_config' @{phase='before'}
+    Assert-True $configuration.valid 'profile SID service configuration'
+    $command='"{0}" "--service" "{1}"' -f (Join-Path $InstallRoot 'bin\service.exe'),(Join-Path $InstallRoot 'ownership.bin')
+    Assert-Lab ($configuration.name -ceq $serviceName -and $configuration.account -ceq ('NT SERVICE\'+$serviceName) -and $configuration.sid_type -eq 1 -and $configuration.service_type -eq 16 -and $configuration.start_type -eq 3 -and $configuration.binary_path_sha256_utf16le -ceq (Get-TextSha256 $command -Utf16LE)) 'Profile SID service name/command differs from the owned receipt.'
+    $sid=$configuration.service_sid
+    Assert-Lab ($sid -is [string] -and $sid -cmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$') 'Only an observed virtual-service SID is eligible for profile diagnostics.'
+    $canonical=[Security.Principal.SecurityIdentifier]::new($sid)
+    Assert-Lab ($canonical.Value -ceq $sid -and $configuration.service_sid_sha256 -ceq (Get-SidDigest $sid)) 'Profile SID binary digest or canonical representation differs.'
+    return [ordered]@{sid=$sid;sid_sha256=$configuration.service_sid_sha256;service_name=$serviceName;nonce=$Nonce;source='PROTECTED_PRIMARY_STDOUT_VALID_SERVICE_CONFIG_BEFORE';source_stdout_sha256=(Get-TextSha256 $ProtectedStdout)}
+}
+
+function Invoke-ServiceProfileObservation([string]$Phase, $ServiceIdentity, [bool]$NativeExitConfirmed,
+    $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$Lifecycle) {
+    $observation=[ordered]@{schema='continuityos.h3.exact-service-profile-observation/v1';phase=$Phase;read_only=$true;diagnostic_only=$true;native_exit_confirmed=$NativeExitConfirmed;status='NOT_RUN';identity=$ServiceIdentity;operation_timeout_seconds=3;process_timeout_seconds=8;process=$null;query=$null;diagnostic_failure=$null;lifecycle=$Lifecycle}
+    try {
+        Assert-Lab ($Phase -cin @('after_primary','after_recovery') -and $NativeExitConfirmed) 'Profile observation requires the corresponding native invocation to have exited.'
+        Assert-Lab ($null -ne $ServiceIdentity -and $ServiceIdentity.sid -cmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$') 'Profile observation has no authoritative exact service SID.'
+        [void](Assert-ProtectedRecoveryCopy $ProtectedCopy $ControllerSid)
+        # Trusted inline code; never load a diagnostic script from attacker-writable build/evidence paths.
+        # The CIM deadline is supplemented by an actual disposable-process watchdog.
+        $script=@'
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+Set-StrictMode -Version Latest
+$sid='__OBSERVED_SERVICE_SID__'
+$filter="SID = '$sid'"
+$watch=[Diagnostics.Stopwatch]::StartNew()
+$result=[ordered]@{schema='continuityos.h3.exact-service-profile-query/v1';sid=$sid;namespace='root/cimv2';class_name='Win32_UserProfile';filter=$filter;read_only=$true;query_attempted=$false;query_succeeded=$false;row_count=$null;profile=$null;error_type=$null;error_message=$null;hresult=$null;cim_native_error_code=$null;fully_qualified_error_id=$null;started_at_utc=[DateTimeOffset]::UtcNow.ToString('o');finished_at_utc=$null;elapsed_milliseconds=$null}
+try {
+    if ($sid -cnotmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$') { throw 'Exact virtual-service SID required.' }
+    Import-Module -Name (Join-Path $PSHOME 'Modules\CimCmdlets\CimCmdlets.psd1') -ErrorAction Stop
+    $result.query_attempted=$true
+    $profiles=@(CimCmdlets\Get-CimInstance -Namespace 'root/cimv2' -ClassName Win32_UserProfile -Filter $filter -Property SID,Loaded,refCount,LocalPath,Special -OperationTimeoutSec 3 -ErrorAction Stop)
+    $result.row_count=$profiles.Count
+    if ($profiles.Count -gt 1) { throw 'Exact profile query returned multiple rows.' }
+    if ($profiles.Count -eq 1) {
+        $profile=$profiles[0]
+        if ($profile.SID -cne $sid) { throw 'Profile provider returned a different SID; unrelated fields are not retained.' }
+        $result.profile=[ordered]@{SID=$profile.SID;Loaded=$profile.Loaded;refCount=$profile.refCount;LocalPath=$profile.LocalPath;Special=$profile.Special}
+    }
+    $result.query_succeeded=$true
+}
+catch {
+    $result.error_type=$_.Exception.GetType().FullName
+    $result.error_message=$_.Exception.Message
+    $result.hresult=$_.Exception.HResult
+    $result.fully_qualified_error_id=$_.FullyQualifiedErrorId
+    if ($null -ne $_.Exception.PSObject.Properties['NativeErrorCode']) { $result.cim_native_error_code=[string]$_.Exception.NativeErrorCode }
+}
+finally {
+    $watch.Stop()
+    $result.elapsed_milliseconds=$watch.ElapsedMilliseconds
+    $result.finished_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+}
+$result | ConvertTo-Json -Depth 6 -Compress | Write-Output
+if ($result.query_succeeded) { exit 0 }
+exit 1
+'@
+        $script=$script.Replace('__OBSERVED_SERVICE_SID__',$ServiceIdentity.sid)
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+        $process=Invoke-BoundedProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -WorkingDirectory $ProtectedCopy.directory.path -TimeoutSeconds 8 -MaxOutputBytes 65536 -Lifecycle $Lifecycle
+        $observation.process=$process
+        if ($process.stdout.Trim()) { $observation.query=$process.stdout | ConvertFrom-Json -AsHashtable -ErrorAction Stop }
+        Assert-Lab (-not $process.timed_out -and $process.exit_code -eq 0 -and $Lifecycle.termination_verified -and $process.stderr -ceq '') 'Bounded profile observation did not return a clean query result.'
+        $query=$observation.query
+        Assert-Lab ($null -ne $query -and $query.schema -ceq 'continuityos.h3.exact-service-profile-query/v1' -and $query.sid -ceq $ServiceIdentity.sid -and $query.namespace -ceq 'root/cimv2' -and $query.class_name -ceq 'Win32_UserProfile' -and $query.filter -ceq ("SID = '"+$ServiceIdentity.sid+"'")) 'Profile query is not bound to the exact authorized SID.'
+        foreach ($field in @('read_only','query_attempted','query_succeeded')) { Assert-True $query[$field] "profile query.$field" }
+        foreach ($field in @('row_count','elapsed_milliseconds')) { Assert-Integer $query[$field] "profile query.$field" }
+        Assert-Lab ($query.row_count -in @(0,1) -and $query.elapsed_milliseconds -ge 0) 'Profile query observations are malformed.'
+        if ($query.row_count -eq 0) { Assert-Lab ($null -eq $query.profile) 'An absent profile must not carry invented fields.' }
+        else {
+            Assert-Lab ($null -ne $query.profile -and $query.profile.SID -ceq $ServiceIdentity.sid) 'Profile row SID differs from the bound service.'
+            foreach ($field in @('Loaded','Special')) { Assert-Lab ($null -eq $query.profile[$field] -or $query.profile[$field] -is [bool]) "Profile $field has an unexpected type." }
+            if ($null -ne $query.profile.refCount) { Assert-Integer $query.profile.refCount 'profile refCount';Assert-Lab ($query.profile.refCount -ge 0) 'Profile refCount cannot be negative.' }
+            Assert-Lab ($null -eq $query.profile.LocalPath -or ($query.profile.LocalPath -is [string] -and $query.profile.LocalPath.Length -le 4096)) 'Profile LocalPath has an unexpected type/size.'
+        }
+        $observation.status='OBSERVED'
+    }
+    catch { $observation.status='UNAVAILABLE_OR_FAILED';$observation.diagnostic_failure=$_.Exception.Message }
+    return $observation
+}
+
+function Assert-ProfileObservations([object[]]$Observations, $ServiceIdentity) {
+    Assert-Lab ($Observations.Count -eq 2 -and $null -ne $ServiceIdentity) 'Both bounded exact-SID profile observations are required for a complete successful receipt.'
+    foreach ($phase in @('after_primary','after_recovery')) {
+        $matches=@($Observations | Where-Object { $_.phase -ceq $phase })
+        Assert-Lab ($matches.Count -eq 1) 'Profile observation phase is missing or duplicated.'
+        $record=$matches[0]
+        Assert-Lab ($record.status -ceq 'OBSERVED' -and $record.identity.sid -ceq $ServiceIdentity.sid -and $record.identity.sid_sha256 -ceq $ServiceIdentity.sid_sha256) 'A failed/unbound diagnostic is not verified profile evidence.'
+        foreach ($field in @('read_only','diagnostic_only','native_exit_confirmed')) { Assert-True $record[$field] "profile observation.$field" }
+        Assert-True $record.lifecycle.termination_verified 'profile diagnostic child termination'
+        Assert-Lab ($record.query.row_count -eq 0 -and $null -eq $record.query.profile) 'Native cleanup success conflicts with the post-exit exact-SID profile observation.'
+    }
+}
+
 function Assert-ObservedToken([object[]]$Events, [string]$Role, [string]$Phase,
                               [long]$ObservedPid, [string]$ExpectedSid) {
     $token=Get-OneEvent $Events 'h3s_token' @{role=$Role;phase=$Phase}
@@ -606,6 +723,97 @@ function Assert-NamesAbsent([object[]]$Events, [string]$Phase, [string]$Nonce) {
     return $absence
 }
 
+function Assert-DiagnosticFields($Record, [string]$Names) {
+    $fields=$Names.Split(' ',[StringSplitOptions]::RemoveEmptyEntries)
+    Assert-Lab ($Record.Keys.Count -eq $fields.Count) 'Diagnostic event contains missing or unexpected fields.'
+    foreach ($field in $fields) { Assert-Lab (@($Record.Keys) -ccontains $field) "Missing diagnostic field: $field" }
+    Assert-True $Record.diagnostic_only 'diagnostic-only boundary'
+}
+
+function Assert-ProfileMetadata([object[]]$Events, [string]$Role, [string]$ExpectedSid = '') {
+    $before=Get-OneEvent $Events 'h3s_profile_metadata' @{role=$Role;phase='before_delete'}
+    $after=Get-OneEvent $Events 'h3s_profile_metadata' @{role=$Role;phase='after_delete'}
+    Assert-Lab ([Array]::IndexOf($Events,$before) -lt [Array]::IndexOf($Events,$after)) 'Registry diagnostics do not surround the owned profile cleanup.'
+    foreach ($record in @($before,$after)) {
+        Assert-DiagnosticFields $record 'event role phase sid sid_error sid_json_error hku_open_error hku_close_error hku_present profile_list_open_error profile_list_close_error profile_list_present state_query_error state refcount_query_error refcount read_only diagnostic_only'
+        Assert-True $record.read_only 'registry diagnostic read-only boundary'
+        Assert-Integer $record.sid_error 'registry diagnostic SID conversion error'
+        Assert-Lab ($record.sid_error -eq 0 -and $record.sid_json_error -eq 0 -and $record.sid -is [string] -and ([Security.Principal.SecurityIdentifier]::new($record.sid)).Value -ceq $record.sid) 'Registry diagnostic SID is not a successful canonical observation.'
+        Assert-Lab ($record.sid -ceq $before.sid -and (-not $ExpectedSid -or $record.sid -ceq $ExpectedSid)) 'Registry diagnostic targets a different SID.'
+        foreach ($prefix in @('hku','profile_list')) {
+            $errorField=$prefix+'_open_error';$closeField=$prefix+'_close_error';$presentField=$prefix+'_present'
+            Assert-Integer $record[$errorField] "registry diagnostic.$errorField"
+            if ($record[$errorField] -eq 0) {
+                Assert-True $record[$presentField] "registry diagnostic.$presentField"
+                Assert-Integer $record[$closeField] "registry diagnostic.$closeField"
+                Assert-Lab ($record[$closeField] -eq 0) 'Registry diagnostic handle closure failed.'
+            }
+            elseif ($record[$errorField] -eq 2) {
+                Assert-False $record[$presentField] "registry diagnostic.$presentField"
+                Assert-Lab ($null -eq $record[$closeField]) 'An absent registry key must not claim handle closure.'
+            }
+            else { Assert-Lab ($null -eq $record[$presentField] -and $null -eq $record[$closeField]) 'Registry access failure must retain unknown presence.' }
+        }
+        foreach ($name in @('state','refcount')) {
+            $errorField=$name+'_query_error'
+            if ($record.profile_list_open_error -eq 0) {
+                Assert-Integer $record[$errorField] "registry diagnostic.$errorField"
+                if ($record[$errorField] -eq 0) { Assert-Integer $record[$name] "registry diagnostic.$name";Assert-Lab ($record[$name] -ge 0) 'Registry DWORD observation cannot be negative.' }
+                else { Assert-Lab ($null -eq $record[$name]) 'Missing/failed registry value must remain unknown.' }
+            }
+            else { Assert-Lab ($null -eq $record[$errorField] -and $null -eq $record[$name]) 'An unopened profile key must not claim value queries.' }
+        }
+    }
+}
+
+function Assert-PipeDiagnostic($Record, [long]$ExpectedPid, [string]$ControllerSid) {
+    Assert-DiagnosticFields $Record 'event role pid client_access owner_dacl_query_error label_query_error owner_dacl_decode_error label_decode_error owner_sid_error owner_sid_json_error owner_sid owner_dacl_sddl_error owner_dacl_sddl_json_error owner_dacl_sddl label_sddl_error label_sddl_json_error label_sddl owner_dacl_hash_ok owner_dacl_sha256 label_hash_ok label_sha256 dacl_present dacl_protected label_present label_rid label_policy diagnostic_only'
+    foreach ($field in @('pid','client_access','owner_dacl_query_error','label_query_error')) { Assert-Integer $Record[$field] "pipe diagnostic.$field" }
+    Assert-Lab ($Record.role -ceq 'controller' -and $Record.pid -eq $ExpectedPid -and $Record.client_access -eq 1048707) 'Pipe diagnostic differs from the actual controller and shared client mask.'
+    foreach ($field in @('owner_dacl_decode_error','label_decode_error','owner_sid_error','owner_sid_json_error','owner_dacl_sddl_error','owner_dacl_sddl_json_error','label_sddl_error','label_sddl_json_error','label_rid','label_policy')) { if ($null -ne $Record[$field]) { Assert-Integer $Record[$field] "pipe diagnostic.$field" } }
+    foreach ($field in @('owner_dacl_hash_ok','label_hash_ok','dacl_present','dacl_protected','label_present')) { Assert-Lab ($null -eq $Record[$field] -or $Record[$field] -is [bool]) "Pipe $field must retain boolean/unknown truth." }
+    foreach ($prefix in @('owner_dacl','label')) {
+        $queryError=$prefix+'_query_error';$hashOk=$prefix+'_hash_ok';$hash=$prefix+'_sha256';$sddl=$prefix+'_sddl';$sddlError=$prefix+'_sddl_error';$jsonError=$prefix+'_sddl_json_error'
+        if ($Record[$queryError] -ne 0) {
+            foreach ($field in @($hashOk,$hash,$sddl,$sddlError,$jsonError,($prefix+'_decode_error'))) { Assert-Lab ($null -eq $Record[$field]) 'Failed SD query must not claim dependent observations.' }
+        }
+        else {
+            Assert-Lab ($Record[$hashOk] -is [bool]) 'An attempted SD hash needs its actual outcome.'
+            if ($Record[$hashOk]) { Assert-Hash $Record[$hash] "pipe diagnostic.$hash" }
+            else { Assert-Lab ($null -eq $Record[$hash]) 'Failed SD hashing must not invent a digest.' }
+            if ($Record[$sddlError] -eq 0 -and $Record[$jsonError] -eq 0) { Assert-Lab ($Record[$sddl] -is [string]) 'Successful SD conversion must retain its actual SDDL.' }
+            else { Assert-Lab ($null -eq $Record[$sddl]) 'Failed SD conversion must not invent SDDL.' }
+        }
+    }
+    if ($null -ne $Record.owner_sid) { Assert-Lab ($Record.owner_sid -ceq $ControllerSid -and $Record.owner_sid_error -eq 0 -and $Record.owner_sid_json_error -eq 0) 'Observed pipe owner differs from its provisioning controller.' }
+    if ($Record.owner_dacl_query_error -eq 0 -and $Record.owner_dacl_decode_error -eq 0) { foreach ($field in @('dacl_present','dacl_protected')) { Assert-True $Record[$field] "pipe diagnostic.$field" } }
+    if ($Record.label_query_error -eq 0 -and $Record.label_decode_error -eq 0 -and $Record.label_present -eq $true) {
+        Assert-Integer $Record.label_rid 'observed mandatory label RID';Assert-Integer $Record.label_policy 'observed mandatory label policy'
+    }
+    else { Assert-Lab ($null -eq $Record.label_rid -and $null -eq $Record.label_policy) 'Absent/unknown label must not invent an implicit integrity level.' }
+}
+
+function Assert-PreconnectTokenDiagnostic($Record, $ServiceBound, $ServiceToken) {
+    Assert-DiagnosticFields $Record 'event role pid creation_time client_access token_open_error user_query_error user_sid_decode_error user_sid_error user_sid_json_error user_sid_hash_ok user_sid user_sid_sha256 integrity_query_error integrity_decode_error integrity_rid elevation_query_error elevated type_query_error token_type primary expected_sid_match token_close_error controller_bound diagnostic_only'
+    foreach ($field in @('pid','client_access','token_open_error')) { Assert-Integer $Record[$field] "preconnect diagnostic.$field" }
+    Assert-Lab ($Record.role -ceq 'service' -and $Record.pid -eq $ServiceBound.pid -and $Record.creation_time -ceq $ServiceBound.creation_time -and $Record.client_access -eq 1048707) 'Preconnect diagnostic is not the subsequently measured original SCM process.'
+    Assert-False $Record.controller_bound 'preconnect observation is not controller-bound authority'
+    foreach ($field in @('user_query_error','user_sid_decode_error','user_sid_error','user_sid_json_error','integrity_query_error','integrity_decode_error','integrity_rid','elevation_query_error','elevated','type_query_error','token_type','token_close_error')) { if ($null -ne $Record[$field]) { Assert-Integer $Record[$field] "preconnect diagnostic.$field" } }
+    foreach ($field in @('user_sid_hash_ok','primary','expected_sid_match')) { Assert-Lab ($null -eq $Record[$field] -or $Record[$field] -is [bool]) "Preconnect $field must retain boolean/unknown truth." }
+    if ($Record.token_open_error -ne 0) {
+        foreach ($field in @('user_query_error','user_sid_decode_error','user_sid_error','user_sid_json_error','user_sid_hash_ok','user_sid','user_sid_sha256','integrity_query_error','integrity_decode_error','integrity_rid','elevation_query_error','elevated','type_query_error','token_type','primary','expected_sid_match','token_close_error')) { Assert-Lab ($null -eq $Record[$field]) 'Unopened token must not claim dependent observations.' }
+    }
+    else { Assert-Lab ($Record.token_close_error -eq 0) 'Preconnect diagnostic token closure failed.' }
+    if ($null -ne $Record.user_sid) { Assert-Lab ($Record.user_sid -ceq $ServiceToken.user_sid -and $Record.user_sid_error -eq 0 -and $Record.user_sid_json_error -eq 0) 'Preconnect TokenUser differs from later original-handle token observation.' }
+    if ($Record.user_sid_hash_ok -eq $true) { Assert-Lab ($Record.user_sid_sha256 -ceq $ServiceToken.user_sid_sha256) 'Preconnect SID digest differs from the observed SCM principal.' }
+    else { Assert-Lab ($null -eq $Record.user_sid_sha256) 'Unknown/failed SID hashing must not invent a digest.' }
+    if ($null -ne $Record.expected_sid_match) { Assert-True $Record.expected_sid_match 'preconnect observed expected SID match' }
+    if ($null -ne $Record.integrity_rid) { Assert-Lab ($Record.integrity_query_error -eq 0 -and $Record.integrity_decode_error -eq 0 -and $Record.integrity_rid -eq $ServiceToken.integrity_rid) 'Preconnect integrity differs from the parent measurement.' }
+    if ($null -ne $Record.elevated) { Assert-Lab ($Record.elevation_query_error -eq 0 -and $Record.elevated -eq $ServiceToken.elevated) 'Preconnect elevation differs from the parent measurement.' }
+    if ($Record.type_query_error -eq 0 -and $null -ne $Record.type_query_error) { Assert-Lab ($Record.token_type -eq 1) 'Preconnect token type differs from the observed primary token.';Assert-True $Record.primary 'preconnect primary token' }
+    else { Assert-Lab ($null -eq $Record.token_type -and $null -eq $Record.primary) 'Unknown token type must not claim primary-token evidence.' }
+}
+
 function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
                            $ServiceToken, $WrongpinToken, $B0) {
     foreach ($name in @('broker.stderr.log','verifier.stderr.log','wrongpin.stderr.log')) {
@@ -662,7 +870,7 @@ function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
 function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog,
     [string]$InstallRoot, [string]$Nonce, $ServerEvidence, $VerifierEvidence,
     $NativeEvidenceBinary, [long]$ExpectedHostPid, [string]$ControllerSid) {
-    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_cleanup','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary')
+    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary')
     $events=@(Read-LabEvents $HostLog $allowed)
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_error' }).Count -eq 0) 'Native error events require failure review.'
     $layout=Get-OneEvent $events 'h3s_layout'
@@ -694,6 +902,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
     foreach ($field in @('name','account','service_type','start_type','sid_type','required_privileges','recovery_action_count','binary_path_sha256_utf16le','start_name_sha256_utf16le','security_sha256','service_sid','service_sid_sha256')) { Assert-Lab ($configurationBefore[$field] -ceq $configurationAfter[$field]) "Service configuration changed: $field" }
     Assert-Lab ($account.user_sid -cne $ControllerSid -and $account.user_sid -cne $configurationBefore.service_sid -and $configurationBefore.service_sid -cne $ControllerSid) 'The three custody principals are not distinct.'
     $controller=Assert-ObservedToken $events 'controller' 'host' $ExpectedHostPid $ControllerSid
+    Assert-PipeDiagnostic (Get-OneEvent $events 'h3s_pipe_security') $ExpectedHostPid $ControllerSid
     $binding=Get-OneEvent $events 'h3s_service_binding'
     foreach ($field in @('service_pid','pipe_client_pid','scm_state')) { Assert-Integer $binding[$field] "service binding.$field" }
     foreach ($field in @('first_pipe_instance','remote_clients_rejected','valid')) { Assert-True $binding[$field] "service binding.$field" }
@@ -828,9 +1037,12 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
         Assert-Lab ($copy.bytes -eq $file.bytes -and $copy.sha256 -ceq $file.sha256) 'Raw service/B0 log differs from the parent preserved bytes.'
     }
     $b0=Assert-B0Evidence $NativeEvidence $targets $files.pin $serviceToken $tokens.wrongpin (Get-OneEvent $events 'h3s_b0')
-    $serviceEvents=@(Read-LabEvents (Join-Path $NativeEvidence 'service.ndjson') @('h3s_service_identity','h3s_service_started','h3s_service_cleanup'))
+    $serviceEvents=@(Read-LabEvents (Join-Path $NativeEvidence 'service.ndjson') @('h3s_service_identity','h3s_service_preconnect_token','h3s_service_started','h3s_service_cleanup'))
     $serviceIdentity=Get-OneEvent $serviceEvents 'h3s_service_identity'
     Assert-Lab ($serviceIdentity.pid -eq $targets.service -and $serviceIdentity.creation_time -ceq $serviceBound.creation_time) 'SCM service log identity differs from its held original process.'
+    $preconnect=Get-OneEvent $serviceEvents 'h3s_service_preconnect_token'
+    Assert-PreconnectTokenDiagnostic $preconnect $serviceBound $serviceToken
+    Assert-Lab ([Array]::IndexOf($serviceEvents,$preconnect) -gt [Array]::IndexOf($serviceEvents,$serviceIdentity)) 'Preconnect token does not follow its actual service identity receipt.'
     $started=Get-OneEvent $serviceEvents 'h3s_service_started'
     Assert-Lab ($started.pid -eq $targets.service) 'SCM service receipt has a different PID.'
     Assert-True $started.scm_dispatcher 'real SCM dispatcher'
@@ -841,12 +1053,15 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
     Assert-Lab ($serviceExit.pid -eq $targets.service -and $serviceExit.creation_time -ceq $serviceBound.creation_time) 'Parent exit observation differs from the original SCM process.'
     foreach ($field in @('wrapper_exit_confirmed','child_cleanup_receipt')) { Assert-True $serviceExit[$field] "service exit.$field" }
     foreach ($role in @('standard','service')) {
+        $profileSid=if ($role -ceq 'standard') { $account.user_sid } else { $configurationBefore.service_sid }
+        Assert-ProfileMetadata $events $role $profileSid
         $profile=Get-OneEvent $events 'h3s_profile_cleanup' @{role=$role}
         foreach ($field in @('absent_before_use','absent_after','valid')) { Assert-True $profile[$field] "profile cleanup.$field" }
         Assert-Integer $profile.win32_error 'profile cleanup error'
         Assert-Lab ($profile.win32_error -eq 0 -and $profile.present_before_cleanup -is [bool] -and $profile.deleted -is [bool] -and ($profile.deleted -or -not $profile.present_before_cleanup)) 'Profile cleanup result is incomplete.'
     }
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_profile_cleanup' }).Count -eq 2) 'Missing/extra profile cleanup observations.'
+    Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_profile_metadata' }).Count -eq 4) 'Missing/extra exact-SID registry diagnostic observations.'
     $cleanup=Get-OneEvent $events 'h3s_cleanup'
     Assert-CompleteCleanup $cleanup $false
     $absenceAfter=Assert-NamesAbsent $events 'after' $Nonce
@@ -864,7 +1079,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
 
 function Assert-RecoveryEvidence([string]$Log, [string]$InstallRoot,
     [string]$NativeEvidence, [string]$Nonce, [bool]$PrimaryValidated) {
-    $events=@(Read-LabEvents $Log @('h3s_error','h3s_absence','h3s_profile_cleanup','h3s_log','h3s_service_exit','h3s_token','h3s_token_group','h3s_token_privilege','h3s_cleanup','h3s_recovery'))
+    $events=@(Read-LabEvents $Log @('h3s_error','h3s_absence','h3s_profile_metadata','h3s_profile_cleanup','h3s_log','h3s_service_exit','h3s_token','h3s_token_group','h3s_token_privilege','h3s_cleanup','h3s_recovery'))
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_error' }).Count -eq 0) 'Recovery emitted an error.'
     $result=Get-OneEvent $events 'h3s_recovery'
     Assert-Lab ($result.nonce -ceq $Nonce -and $result.status -cin @('OWNED_CLEANUP_COMPLETE','ALREADY_ABSENT')) 'Recovery is incomplete or ownership is unknown.'
@@ -879,11 +1094,13 @@ function Assert-RecoveryEvidence([string]$Log, [string]$InstallRoot,
         $profileRoles=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         foreach ($profile in $profileRows) {
             Assert-Lab ($profile.role -cin @('standard','service') -and $profileRoles.Add($profile.role)) 'Recovery profile role is duplicate or unknown.'
+            Assert-ProfileMetadata $events $profile.role
             foreach ($field in @('absent_before_use','absent_after','valid')) { Assert-True $profile[$field] "recovery profile.$field" }
             Assert-Integer $profile.win32_error 'recovery profile error'
             Assert-Lab ($profile.win32_error -eq 0 -and $profile.present_before_cleanup -is [bool] -and $profile.deleted -is [bool] -and ($profile.deleted -or -not $profile.present_before_cleanup)) 'Recovery profile observation is incomplete.'
         }
         Assert-Lab ($result.profiles_independently_rechecked -eq ($profileRows.Count -eq 2)) 'Recovery profile scope differs from the independently observed known SID registrations.'
+        Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_profile_metadata' }).Count -eq (2*$profileRows.Count)) 'Recovery registry diagnostics differ from the known owned profile cleanup calls.'
         $exitRows=@($events | Where-Object { $_.event -ceq 'h3s_service_exit' })
         Assert-Lab ($exitRows.Count -le 1) 'Recovery contains duplicate service exit observations.'
         if ($exitRows.Count -eq 1) {
@@ -905,7 +1122,7 @@ function Assert-RecoveryEvidence([string]$Log, [string]$InstallRoot,
     }
     else {
         Assert-False $result.profiles_independently_rechecked 'already-absent profile recheck'
-        Assert-Lab (@($events | Where-Object { $_.event -cin @('h3s_cleanup','h3s_profile_cleanup','h3s_service_exit','h3s_token','h3s_token_group','h3s_token_privilege','h3s_log') }).Count -eq 0) 'Already-absent recovery must not fabricate cleanup or token observations.'
+        Assert-Lab (@($events | Where-Object { $_.event -cin @('h3s_cleanup','h3s_profile_cleanup','h3s_profile_metadata','h3s_service_exit','h3s_token','h3s_token_group','h3s_token_privilege','h3s_log') }).Count -eq 0) 'Already-absent recovery must not fabricate cleanup or token observations.'
     }
     Assert-Lab (-not (Test-Path -LiteralPath $InstallRoot) -and -not (Test-Path -LiteralPath (Join-Path $NativeEvidence 'control'))) 'Owned install/control directory remains after recovery.'
     return [ordered]@{status=$result.status;cleanup_complete=$true;final_names_absent=$absence;profile_rechecked_in_recovery=$result.profiles_independently_rechecked;primary_profile_validation_available=$PrimaryValidated;promotes_primary_result=$false}
@@ -945,7 +1162,8 @@ $receipt=[ordered]@{
     image_os=$env:ImageOS;image_version=$env:ImageVersion;runner_environment=$env:RUNNER_ENVIRONMENT;
     github_run_id=$env:GITHUB_RUN_ID;github_run_attempt=$env:GITHUB_RUN_ATTEMPT;github_job=$env:GITHUB_JOB;
     install_root=$installRoot;recovery_root=$recoveryRoot;
-    primary_timeout_seconds=$harnessTimeoutSeconds;recovery_timeout_seconds=$recoveryTimeoutSeconds;build_timeout_seconds=$BuildTimeoutSeconds
+    primary_timeout_seconds=$harnessTimeoutSeconds;recovery_timeout_seconds=$recoveryTimeoutSeconds;build_timeout_seconds=$BuildTimeoutSeconds;
+    profile_diagnostic_process_timeout_seconds=8;profile_diagnostic_operation_timeout_seconds=3
 }
 $exitCode=1
 $primaryValidated=$false
@@ -955,6 +1173,12 @@ $sourceStable=$false
 $curationComplete=$false
 $nativeAttempted=$false
 $recoveryAttempted=$false
+$native=$null
+$recovery=$null
+$serviceProfileIdentity=$null
+$profileDiagnostics=@()
+$profileDiagnosticsVerified=$false
+$profileDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
 $copy=$null
 $controllerSid=$null
 $identity=$null
@@ -1012,6 +1236,16 @@ catch {
 finally {
     if ($nativeAttempted) {
         try {
+            Assert-Lab ($primaryLifecycle.termination_verified -and $null -ne $native) 'The protected primary stdout/confirmed exit is unavailable for exact-SID diagnostics.'
+            $serviceProfileIdentity=Resolve-ServiceProfileIdentity $native.stdout $nonce $installRoot
+            $profileDiagnostics+=Invoke-ServiceProfileObservation 'after_primary' $serviceProfileIdentity $primaryLifecycle.termination_verified $copy $controllerSid $profileDiagnosticLifecycles.after_primary
+        }
+        catch {
+            $receipt['service_profile_identity_failure']=$_.Exception.Message
+            $profileDiagnostics+=[ordered]@{phase='after_primary';status='UNAVAILABLE_OR_FAILED';read_only=$true;diagnostic_only=$true;native_exit_confirmed=$primaryLifecycle.termination_verified;diagnostic_failure=$_.Exception.Message;lifecycle=$profileDiagnosticLifecycles.after_primary}
+        }
+        # A failed read-only diagnostic must never skip the existing owned recovery.
+        try {
             Assert-Lab $primaryLifecycle.termination_verified 'Primary termination is unknown; concurrent recovery is prohibited.'
             [void](Assert-ProtectedRecoveryCopy $copy $controllerSid)
             $recoveryAttempted=$true
@@ -1025,9 +1259,22 @@ finally {
             $recoveryValidated=$true
         }
         catch { $receipt['recovery_failure']=$_.Exception.Message }
+        finally {
+            try {
+                $profileDiagnostics+=Invoke-ServiceProfileObservation 'after_recovery' $serviceProfileIdentity ($recoveryAttempted -and $recoveryLifecycle.termination_verified) $copy $controllerSid $profileDiagnosticLifecycles.after_recovery
+            }
+            catch {
+                $profileDiagnostics+=[ordered]@{phase='after_recovery';status='UNAVAILABLE_OR_FAILED';read_only=$true;diagnostic_only=$true;native_exit_confirmed=$recoveryLifecycle.termination_verified;diagnostic_failure=$_.Exception.Message;lifecycle=$profileDiagnosticLifecycles.after_recovery}
+            }
+        }
+    }
+    if ($primaryValidated -and $recoveryValidated) {
+        try { Assert-ProfileObservations $profileDiagnostics $serviceProfileIdentity;$profileDiagnosticsVerified=$true }
+        catch { $receipt['profile_diagnostic_validation_failure']=$_.Exception.Message }
     }
     try {
-        Assert-Lab ((-not $nativeAttempted -or $primaryLifecycle.termination_verified) -and (-not $recoveryAttempted -or $recoveryLifecycle.termination_verified)) 'Helper removal is blocked until both native invocations are confirmed terminated.'
+        $diagnosticsTerminated=@($profileDiagnosticLifecycles.Values | Where-Object { $_.started -and -not $_.termination_verified }).Count -eq 0
+        Assert-Lab ((-not $nativeAttempted -or $primaryLifecycle.termination_verified) -and (-not $recoveryAttempted -or $recoveryLifecycle.termination_verified) -and $diagnosticsTerminated) 'Helper removal is blocked until native and diagnostic invocations are confirmed terminated.'
         if ($null -ne $copy) {
             $helperCleanup=Remove-ProtectedRecoveryCopy $copy $controllerSid
             Write-Receipt (Join-Path $evidenceRoot 'protected-recovery-cleanup.json') $helperCleanup
@@ -1061,9 +1308,12 @@ finally {
     $receipt['protected_helper_cleanup_verified']=$helperRemoved
     $receipt['primary_lifecycle']=$primaryLifecycle
     $receipt['recovery_lifecycle']=$recoveryLifecycle
+    $receipt['profile_diagnostics']=$profileDiagnostics
+    $receipt['profile_diagnostics_verified']=$profileDiagnosticsVerified
+    $receipt['profile_diagnostic_lifecycles']=$profileDiagnosticLifecycles
     $receipt['helper_provisioning']=$provisioning
     $receipt['finished_at_utc']=[DateTimeOffset]::UtcNow.ToString('o')
-    if ($primaryValidated -and $recoveryValidated -and $helperRemoved -and $sourceStable -and $curationComplete) {
+    if ($primaryValidated -and $recoveryValidated -and $profileDiagnosticsVerified -and $helperRemoved -and $sourceStable -and $curationComplete) {
         $receipt['status']='PASS_R7B1B_STANDARD_USER_SERVICE_CUSTODY_ONLY'
         $exitCode=0
     }

@@ -1,5 +1,6 @@
 /* Real SCM wrapper. Its only executable targets are the staged, unchanged B0s. */
 #include "h3_service_custody.h"
+#include <sddl.h>
 #include <strsafe.h>
 #include <string.h>
 
@@ -147,6 +148,89 @@ static int stop_children(void)
     return valid;
 }
 
+static void diagnostic_dword(char out[32], DWORD value, int observed)
+{
+    if (observed) (void)StringCchPrintfA(out, 32, "%lu", value);
+    else (void)StringCchCopyA(out, 32, "null");
+}
+
+/* Self-observation only. The controller must still bind the SCM process/token. */
+static void preconnect_token(const FILETIME *creation)
+{
+    union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } user_info;
+    union { TOKEN_MANDATORY_LABEL label; BYTE bytes[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]; } label_info;
+    TOKEN_ELEVATION elevation;
+    TOKEN_TYPE type;
+    HANDLE token = NULL;
+    LPWSTR sid_text = NULL;
+    DWORD saved_error = GetLastError(), open_error = ERROR_SUCCESS, close_error = ERROR_SUCCESS, bytes;
+    DWORD user_error = ERROR_SUCCESS, user_decode = ERROR_SUCCESS, sid_error = ERROR_SUCCESS, sid_json_error = ERROR_SUCCESS;
+    DWORD integrity_error = ERROR_SUCCESS, integrity_decode = ERROR_SUCCESS, elevation_error = ERROR_SUCCESS, type_error = ERROR_SUCCESS;
+    DWORD integrity = 0;
+    BYTE digest[32];
+    char sid_json[256] = "null", sid_hash[65], sid_hash_json[68] = "null";
+    char user_status[32], decode_status[32], sid_status[32], sid_json_status[32], integrity_status[32], integrity_decode_status[32];
+    char elevation_status[32], type_status[32], close_status[32], integrity_json[32], elevated_json[32], type_json[32];
+    const char *hash_ok = "null", *primary = "null", *expected_sid_match = "null";
+    int queried = 0, user_decoded = 0, sid_converted = 0;
+    ZeroMemory(&user_info, sizeof(user_info)); ZeroMemory(&label_info, sizeof(label_info));
+    ZeroMemory(&elevation, sizeof(elevation)); type = TokenPrimary;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) open_error = GetLastError();
+    else {
+        queried = 1;
+        if (!GetTokenInformation(token, TokenUser, &user_info, (DWORD)sizeof(user_info), &bytes)) user_error = GetLastError();
+        else if (!IsValidSid(user_info.user.User.Sid)) user_decode = ERROR_INVALID_SID;
+        else {
+            user_decoded = 1;
+            expected_sid_match = h3s_bool(EqualSid(user_info.user.User.Sid, config.service_sid));
+            if (!ConvertSidToStringSidW(user_info.user.User.Sid, &sid_text)) sid_error = GetLastError();
+            else {
+                sid_converted = 1;
+                if (!h3s_json_wide(sid_text, sid_json, ARRAYSIZE(sid_json))) {
+                    sid_json_error = ERROR_INSUFFICIENT_BUFFER; (void)StringCchCopyA(sid_json, ARRAYSIZE(sid_json), "null");
+                }
+            }
+            hash_ok = h3s_bool(lab_sha256(user_info.user.User.Sid, GetLengthSid(user_info.user.User.Sid), digest));
+            if (strcmp(hash_ok, "true") == 0) {
+                lab_hex(digest, 32, sid_hash);
+                (void)StringCchPrintfA(sid_hash_json, ARRAYSIZE(sid_hash_json), "\"%s\"", sid_hash);
+            }
+        }
+        if (!GetTokenInformation(token, TokenIntegrityLevel, &label_info, (DWORD)sizeof(label_info), &bytes)) integrity_error = GetLastError();
+        else if (!IsValidSid(label_info.label.Label.Sid) || *GetSidSubAuthorityCount(label_info.label.Label.Sid) == 0)
+            integrity_decode = ERROR_INVALID_SID;
+        else integrity = *GetSidSubAuthority(label_info.label.Label.Sid, (DWORD)*GetSidSubAuthorityCount(label_info.label.Label.Sid) - 1);
+        if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &bytes)) elevation_error = GetLastError();
+        if (!GetTokenInformation(token, TokenType, &type, sizeof(type), &bytes)) type_error = GetLastError();
+        else primary = h3s_bool(type == TokenPrimary);
+        if (!CloseHandle(token)) close_error = GetLastError();
+        token = NULL;
+    }
+    diagnostic_dword(user_status, user_error, queried);
+    diagnostic_dword(decode_status, user_decode, queried && user_error == ERROR_SUCCESS);
+    diagnostic_dword(sid_status, sid_error, user_decoded);
+    diagnostic_dword(sid_json_status, sid_json_error, sid_converted);
+    diagnostic_dword(integrity_status, integrity_error, queried);
+    diagnostic_dword(integrity_decode_status, integrity_decode, queried && integrity_error == ERROR_SUCCESS);
+    diagnostic_dword(elevation_status, elevation_error, queried);
+    diagnostic_dword(type_status, type_error, queried);
+    diagnostic_dword(close_status, close_error, queried);
+    diagnostic_dword(integrity_json, integrity, queried && integrity_error == ERROR_SUCCESS && integrity_decode == ERROR_SUCCESS);
+    diagnostic_dword(elevated_json, elevation.TokenIsElevated, queried && elevation_error == ERROR_SUCCESS);
+    diagnostic_dword(type_json, (DWORD)type, queried && type_error == ERROR_SUCCESS);
+    h3s_emit("{\"event\":\"h3s_service_preconnect_token\",\"role\":\"service\",\"pid\":%lu,\"creation_time\":\"%08lx:%08lx\",\"client_access\":%lu,"
+        "\"token_open_error\":%lu,\"user_query_error\":%s,\"user_sid_decode_error\":%s,\"user_sid_error\":%s,\"user_sid_json_error\":%s,"
+        "\"user_sid_hash_ok\":%s,\"user_sid\":%s,\"user_sid_sha256\":%s,\"integrity_query_error\":%s,\"integrity_decode_error\":%s,"
+        "\"integrity_rid\":%s,\"elevation_query_error\":%s,\"elevated\":%s,\"type_query_error\":%s,\"token_type\":%s,\"primary\":%s,"
+        "\"expected_sid_match\":%s,\"token_close_error\":%s,\"controller_bound\":false,\"diagnostic_only\":true}\n",
+        GetCurrentProcessId(), creation->dwHighDateTime, creation->dwLowDateTime, (DWORD)H3S_PIPE_CLIENT_ACCESS,
+        open_error, user_status, decode_status, sid_status, sid_json_status, hash_ok, sid_json, sid_hash_json,
+        integrity_status, integrity_decode_status, integrity_json, elevation_status, elevated_json, type_status, type_json,
+        primary, expected_sid_match, close_status);
+    if (sid_text != NULL) LocalFree(sid_text);
+    SetLastError(saved_error);
+}
+
 static void WINAPI service_entry(DWORD argc, wchar_t **argv)
 {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
@@ -180,8 +264,9 @@ static void WINAPI service_entry(DWORD argc, wchar_t **argv)
     if (service_job == NULL) { error = GetLastError(); goto done; }
     ZeroMemory(&limits, sizeof(limits)); limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(service_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) { error = GetLastError(); goto done; }
+    preconnect_token(&creation);
     stage = "SERVICE_PIPE_OPEN";
-    service_pipe = CreateFileW(config.pipe, FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE, 0, NULL,
+    service_pipe = CreateFileW(config.pipe, H3S_PIPE_CLIENT_ACCESS, 0, NULL,
         OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     if (service_pipe == INVALID_HANDLE_VALUE) { error = GetLastError(); goto done; }
     stage = "SERVICE_RUNNING";
