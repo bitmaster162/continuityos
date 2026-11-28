@@ -27,6 +27,11 @@ typedef struct ProcessObservation {
     int suspended;
 } ProcessObservation;
 
+typedef struct ProbeExitObservation {
+    DWORD code, error;
+    int attempted, observed;
+} ProbeExitObservation;
+
 typedef struct Host {
     H3sLedger ledger;
     wchar_t ledger_path[H3S_PATH_CHARS], bin[H3S_PATH_CHARS], data[H3S_PATH_CHARS];
@@ -39,16 +44,19 @@ typedef struct Host {
     HWINSTA station, original_station;
     HDESK desktop, original_desktop;
     ProcessObservation targets[4], wrongpin;
+    PROCESS_INFORMATION probe_process;
+    const char *probe_phase;
     BYTE service_security[32], service_config[32];
     ULONGLONG start, cleanup_deadline;
-    DWORD reports, controls, ancestors, probes_passed;
-    int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed;
+    DWORD reports, controls, ancestors, probes_passed, job_sequence;
+    int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed, probe_child_exited;
 } Host;
 
 static Host host;
 static const DWORD public_access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
 static const DWORD service_write = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
 static int absent_owned_names(const char *nonce, const char *phase);
+static void diagnostic_dword(char out[32], DWORD value, int observed);
 
 static DWORD remaining(DWORD requested)
 {
@@ -76,7 +84,7 @@ static int same_luid(LUID first, LUID second)
     return first.LowPart == second.LowPart && first.HighPart == second.HighPart;
 }
 
-static int observe_token(HANDLE process, const char *role, const char *phase, int policy)
+static int observe_token(HANDLE process, const char *role, const char *phase, int policy, DWORD *observed_session)
 {
     HANDLE token = NULL;
     TOKEN_USER *user = NULL;
@@ -146,6 +154,7 @@ static int observe_token(HANDLE process, const char *role, const char *phase, in
         valid = valid && EqualSid(user->User.Sid, host.ledger.service_sid) && !admin_present && !dangerous
             && restricted->GroupCount == 0 && !IsTokenRestricted(token) && only_change && privileges->PrivilegeCount == 1;
     }
+    if (valid && observed_session != NULL) *observed_session = session;
     h3s_emit("{\"event\":\"h3s_token\",\"role\":\"%s\",\"phase\":\"%s\",\"pid\":%lu,"
         "\"user_sid\":\"%S\",\"user_sid_sha256\":\"%s\",\"primary\":%s,\"appcontainer\":%lu,"
         "\"integrity_rid\":%lu,\"elevated\":%lu,\"elevation_type\":%u,\"restricted_count\":%lu,"
@@ -605,16 +614,178 @@ done:
     return valid;
 }
 
+static int create_probe_job(const char *phase)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits, actual;
+    DWORD create_error = ERROR_SUCCESS, set_error = ERROR_SUCCESS, query_error = ERROR_SUCCESS, handle_error = ERROR_SUCCESS;
+    DWORD handle_flags = 0, error = ERROR_INVALID_DATA;
+    char set_status[32], query_status[32], handle_status[32], flags_json[32], handle_json[32];
+    int created = 0, queried = 0, valid = 0;
+    ZeroMemory(&limits, sizeof(limits)); ZeroMemory(&actual, sizeof(actual));
+    host.job = CreateJobObjectW(NULL, NULL);
+    if (host.job == NULL) { create_error = GetLastError(); error = create_error; goto emit; }
+    created = 1; ++host.job_sequence;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(host.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        set_error = GetLastError(); error = set_error; goto emit;
+    }
+    queried = 1;
+    if (!QueryInformationJobObject(host.job, JobObjectExtendedLimitInformation, &actual, sizeof(actual), NULL))
+        query_error = GetLastError();
+    if (!GetHandleInformation(host.job, &handle_flags)) handle_error = GetLastError();
+    valid = query_error == ERROR_SUCCESS && handle_error == ERROR_SUCCESS
+        && actual.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE && handle_flags == 0;
+    if (query_error != ERROR_SUCCESS) error = query_error;
+    else if (handle_error != ERROR_SUCCESS) error = handle_error;
+emit:
+    diagnostic_dword(set_status, set_error, created);
+    diagnostic_dword(query_status, query_error, queried);
+    diagnostic_dword(handle_status, handle_error, queried);
+    diagnostic_dword(flags_json, actual.BasicLimitInformation.LimitFlags, queried && query_error == ERROR_SUCCESS);
+    diagnostic_dword(handle_json, handle_flags, queried && handle_error == ERROR_SUCCESS);
+    h3s_emit("{\"event\":\"h3s_probe_job_created\",\"actor\":\"standard\",\"phase\":\"%s\",\"job_sequence\":%lu,"
+        "\"name_is_null\":true,\"create_error\":%lu,\"limit_set_error\":%s,\"limit_query_error\":%s,\"limit_flags\":%s,"
+        "\"handle_query_error\":%s,\"handle_flags\":%s,\"valid\":%s}\n",
+        phase, host.job_sequence, create_error, set_status, query_status, flags_json, handle_status, handle_json, h3s_bool(valid));
+    if (!valid) SetLastError(error);
+    return valid;
+}
+
+static int observe_probe_job(const char *phase, const char *stage, DWORD session, int assigned)
+{
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+    BOOL any = FALSE, owned = FALSE;
+    DWORD any_error = ERROR_SUCCESS, owned_error = ERROR_SUCCESS, accounting_error = ERROR_SUCCESS, error = ERROR_INVALID_DATA;
+    char total_json[32], active_json[32], terminated_json[32];
+    int valid;
+    ZeroMemory(&accounting, sizeof(accounting));
+    if (!IsProcessInJob(host.probe_process.hProcess, NULL, &any)) any_error = GetLastError();
+    if (!IsProcessInJob(host.probe_process.hProcess, host.job, &owned)) owned_error = GetLastError();
+    if (!QueryInformationJobObject(host.job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL))
+        accounting_error = GetLastError();
+    valid = any_error == ERROR_SUCCESS && owned_error == ERROR_SUCCESS && accounting_error == ERROR_SUCCESS
+        && (assigned ? any && owned : !owned)
+        && accounting.TotalProcesses == (assigned ? 1u : 0u) && accounting.ActiveProcesses == (assigned ? 1u : 0u)
+        && accounting.TotalTerminatedProcesses == 0;
+    if (any_error != ERROR_SUCCESS) error = any_error;
+    else if (owned_error != ERROR_SUCCESS) error = owned_error;
+    else if (accounting_error != ERROR_SUCCESS) error = accounting_error;
+    diagnostic_dword(total_json, accounting.TotalProcesses, accounting_error == ERROR_SUCCESS);
+    diagnostic_dword(active_json, accounting.ActiveProcesses, accounting_error == ERROR_SUCCESS);
+    diagnostic_dword(terminated_json, accounting.TotalTerminatedProcesses, accounting_error == ERROR_SUCCESS);
+    h3s_emit("{\"event\":\"h3s_probe_job_membership\",\"actor\":\"standard\",\"phase\":\"%s\",\"stage\":\"%s\","
+        "\"pid\":%lu,\"session_id\":%lu,\"job_sequence\":%lu,\"any_job_error\":%lu,\"in_any_job\":%s,"
+        "\"owned_job_error\":%lu,\"in_owned_job\":%s,\"accounting_error\":%lu,\"total_processes\":%s,"
+        "\"active_processes\":%s,\"total_terminated_processes\":%s,\"valid\":%s}\n",
+        phase, stage, host.probe_process.dwProcessId, session, host.job_sequence, any_error,
+        any_error == ERROR_SUCCESS ? h3s_bool(any) : "null", owned_error,
+        owned_error == ERROR_SUCCESS ? h3s_bool(owned) : "null", accounting_error,
+        total_json, active_json, terminated_json, h3s_bool(valid));
+    if (!valid) SetLastError(error);
+    return valid;
+}
+
+static int retire_probe_job(const char *context, ProbeExitObservation *exit)
+{
+    PROCESS_INFORMATION *process = &host.probe_process;
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+    ULONGLONG deadline = GetTickCount64() + 2000;
+    DWORD wait = WAIT_OBJECT_0, wait_error = ERROR_SUCCESS, terminate_error = ERROR_SUCCESS;
+    DWORD accounting_error = ERROR_SUCCESS, thread_error = ERROR_SUCCESS, process_error = ERROR_SUCCESS;
+    DWORD job_error = ERROR_SUCCESS, journal_error = ERROR_SUCCESS, error = ERROR_INVALID_STATE;
+    char wait_status[32], terminate_status[32], accounting_status[32], active_json[32];
+    char thread_status[32], process_status[32], job_status[32], journal_status[32];
+    int child_created = process->hProcess != NULL || process->dwProcessId != 0;
+    int child_gone = !child_created || host.probe_child_exited, wait_queried = 0, terminate_attempted = 0;
+    int accounting_queried = 0, thread_closed = 0, process_closed = 0, job_closed = 0, journal_cleared = 0, valid = 0;
+    ZeroMemory(&accounting, sizeof(accounting));
+    if (process->hProcess != NULL) {
+        wait_queried = 1;
+        wait = WaitForSingleObject(process->hProcess, 0);
+        if (wait != WAIT_OBJECT_0) {
+            terminate_attempted = 1;
+            if (!TerminateProcess(process->hProcess, 94)) terminate_error = GetLastError();
+            wait = WaitForSingleObject(process->hProcess, 2000);
+        }
+        if (wait == WAIT_OBJECT_0) {
+            child_gone = 1; host.probe_child_exited = 1;
+            if (!exit->attempted) {
+                exit->attempted = 1;
+                if (GetExitCodeProcess(process->hProcess, &exit->code)) exit->observed = 1;
+                else exit->error = GetLastError();
+            }
+        } else wait_error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+    }
+    if (host.job != NULL) {
+        accounting_queried = 1;
+        for (;;) {
+            if (!QueryInformationJobObject(host.job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)) {
+                accounting_error = GetLastError(); break;
+            }
+            if (accounting.ActiveProcesses == 0 || !child_gone || GetTickCount64() >= deadline) break;
+            Sleep(10);
+        }
+    }
+    if (!child_gone) { error = wait_error; goto emit; }
+    if (!accounting_queried) goto emit;
+    if (accounting_error != ERROR_SUCCESS) { error = accounting_error; goto emit; }
+    if (accounting.ActiveProcesses != 0) { error = ERROR_BUSY; goto emit; }
+    if (process->hThread != NULL) {
+        thread_closed = 1;
+        if (!CloseHandle(process->hThread)) { thread_error = GetLastError(); error = thread_error; goto emit; }
+        process->hThread = NULL;
+    }
+    if (process->hProcess != NULL) {
+        process_closed = 1;
+        if (!CloseHandle(process->hProcess)) { process_error = GetLastError(); error = process_error; goto emit; }
+        process->hProcess = NULL;
+    }
+    job_closed = 1;
+    if (!CloseHandle(host.job)) { job_error = GetLastError(); error = job_error; goto emit; }
+    host.job = NULL;
+    host.ledger.standard_launch_in_progress = 0;
+    journal_cleared = 1;
+    if (!save_ledger()) {
+        journal_error = GetLastError(); error = journal_error; host.ledger.standard_launch_in_progress = 1; goto emit;
+    }
+    valid = 1;
+emit:
+    diagnostic_dword(wait_status, wait_error, wait_queried);
+    diagnostic_dword(terminate_status, terminate_error, terminate_attempted);
+    diagnostic_dword(accounting_status, accounting_error, accounting_queried);
+    diagnostic_dword(active_json, accounting.ActiveProcesses, accounting_queried && accounting_error == ERROR_SUCCESS);
+    diagnostic_dword(thread_status, thread_error, thread_closed);
+    diagnostic_dword(process_status, process_error, process_closed);
+    diagnostic_dword(job_status, job_error, job_closed);
+    diagnostic_dword(journal_status, journal_error, journal_cleared);
+    h3s_emit("{\"event\":\"h3s_probe_job_retired\",\"actor\":\"standard\",\"phase\":\"%s\",\"context\":\"%s\","
+        "\"pid\":%lu,\"job_sequence\":%lu,\"child_created\":%s,\"child_exit_confirmed\":%s,\"child_wait_error\":%s,"
+        "\"terminate_attempted\":%s,\"terminate_error\":%s,\"accounting_error\":%s,\"active_processes\":%s,"
+        "\"thread_close_error\":%s,\"process_close_error\":%s,\"job_close_error\":%s,\"journal_clear_error\":%s,\"valid\":%s}\n",
+        host.probe_phase, context, process->dwProcessId, host.job_sequence, h3s_bool(child_created),
+        child_created ? h3s_bool(child_gone) : "null", wait_status, h3s_bool(terminate_attempted), terminate_status,
+        accounting_status, active_json, thread_status, process_status, job_status, journal_status, h3s_bool(valid));
+    if (!valid) { host.child_cleanup_failed = 1; SetLastError(error); }
+    return valid;
+}
+
 static int probe_phase(const char *phase)
 {
-    PROCESS_INFORMATION process;
+    PROCESS_INFORMATION *process = &host.probe_process;
+    ProbeExitObservation exit;
     STARTUPINFOW startup;
     const wchar_t *arguments[10];
     wchar_t phase_w[32], report_name[80], report[H3S_PATH_CHARS], command[H3S_COMMAND_CHARS], pids[4][32];
-    DWORD index, exit_code = 99, wait, error = ERROR_INVALID_DATA;
+    DWORD index, wait, session = 0, error = ERROR_INVALID_DATA;
+    char exit_json[32], exit_error_json[32];
     const char *stage = "PROBE_ARGUMENTS";
     int ok = 0, resumed = 0, saved = 0, report_valid, control_valid;
-    ZeroMemory(&process, sizeof(process)); ZeroMemory(&startup, sizeof(startup));
+    if (host.job != NULL || process->hProcess != NULL || process->hThread != NULL) {
+        h3s_error("controller", "PROBE_JOB_UNRETIRED", ERROR_INVALID_STATE);
+        SetLastError(ERROR_INVALID_STATE); return 0;
+    }
+    ZeroMemory(process, sizeof(*process)); ZeroMemory(&exit, sizeof(exit)); ZeroMemory(&startup, sizeof(startup));
+    host.probe_phase = phase; host.probe_child_exited = 0;
     startup.cb = sizeof(startup); startup.lpDesktop = host.desktop_name;
     if (!remaining(1) || FAILED(StringCchPrintfW(phase_w, ARRAYSIZE(phase_w), L"%S", phase))
             || FAILED(StringCchPrintfW(report_name, ARRAYSIZE(report_name), L"nonadmin-%S.ndjson", phase))
@@ -625,51 +796,59 @@ static int probe_phase(const char *phase)
     arguments[3] = host.ledger.control; arguments[4] = host.ledger.service; arguments[5] = report;
     for (index = 0; index < 4; ++index) arguments[index + 6] = pids[index];
     if (!h3s_command(command, ARRAYSIZE(command), host.probe, arguments, ARRAYSIZE(arguments))) goto done;
+    stage = "PROBE_JOB_CREATE";
+    if (!create_probe_job(phase)) { error = GetLastError(); goto done; }
     stage = "PROBE_LAUNCH_JOURNAL";
     host.ledger.standard_launch_in_progress = 1;
     if (!save_ledger()) { error = GetLastError(); goto done; }
     stage = "PROBE_CREATE_WITH_LOGON";
     if (!CreateProcessWithLogonW(host.ledger.user, L".", host.password, 0, host.probe, command,
             CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            host.environment, host.launch, &startup, &process)) { error = GetLastError(); goto done; }
+            host.environment, host.launch, &startup, process)) { error = GetLastError(); goto done; }
     if (strcmp(phase, "processes") == 0) SecureZeroMemory(host.password, sizeof(host.password));
-    stage = "PROBE_ASSIGN_JOB";
-    if (!AssignProcessToJobObject(host.job, process.hProcess)) { error = GetLastError(); goto done; }
     stage = "PROBE_TOKEN";
-    if (!observe_token(process.hProcess, "standard", phase, 1) || !observe_profile(process.hProcess, host.ledger.user_sid, "standard")) goto done;
+    if (!observe_token(process->hProcess, "standard", phase, 1, &session)) goto done;
+    stage = "PROBE_JOB_MEMBERSHIP_BEFORE";
+    if (!observe_probe_job(phase, "before_assign", session, 0)) { error = GetLastError(); goto done; }
+    stage = "PROBE_ASSIGN_JOB";
+    if (!AssignProcessToJobObject(host.job, process->hProcess)) { error = GetLastError(); goto done; }
+    stage = "PROBE_JOB_MEMBERSHIP_AFTER";
+    if (!observe_probe_job(phase, "after_assign", session, 1)) { error = GetLastError(); goto done; }
+    stage = "PROBE_PROFILE";
+    if (!observe_profile(process->hProcess, host.ledger.user_sid, "standard")) goto done;
     stage = "PROBE_RESUME";
-    if (ResumeThread(process.hThread) != 1) { error = GetLastError(); goto done; }
+    if (ResumeThread(process->hThread) != 1) { error = GetLastError(); goto done; }
     resumed = 1;
     stage = "PROBE_WAIT";
-    wait = WaitForSingleObject(process.hProcess, remaining(10000));
+    wait = WaitForSingleObject(process->hProcess, remaining(10000));
     if (wait != WAIT_OBJECT_0) { error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError(); goto done; }
-    if (!GetExitCodeProcess(process.hProcess, &exit_code)) { error = GetLastError(); goto done; }
+    exit.attempted = 1;
+    if (!GetExitCodeProcess(process->hProcess, &exit.code)) { exit.error = GetLastError(); error = exit.error; goto done; }
+    exit.observed = 1;
     saved = 1;
-    report_valid = copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process.dwProcessId, 1);
-    control_valid = check_control(phase, process.dwProcessId);
+    report_valid = copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process->dwProcessId, 1);
+    control_valid = check_control(phase, process->dwProcessId);
     stage = "PROBE_RECEIPT"; error = ERROR_INVALID_DATA;
-    if (exit_code != 0 || !report_valid || !control_valid) goto done;
+    if (exit.code != 0 || !report_valid || !control_valid) goto done;
     host.probes_passed |= strcmp(phase, "artifacts") == 0 ? 1u : strcmp(phase, "pin") == 0 ? 2u : 4u;
     ok = 1;
 done:
     if (!ok) h3s_error("controller", stage, error);
-    if (process.hProcess != NULL) {
-        if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) {
-            (void)TerminateProcess(process.hProcess, 94);
-            if (WaitForSingleObject(process.hProcess, 2000) != WAIT_OBJECT_0) { host.child_cleanup_failed = 1; ok = 0; }
+    if (host.job != NULL || process->hProcess != NULL || process->hThread != NULL) {
+        if (!retire_probe_job("probe_exit", &exit)) {
+            DWORD retirement_error = GetLastError();
+            h3s_error("controller", "PROBE_JOB_RETIRE", retirement_error);
+            if (ok) error = retirement_error;
+            ok = 0;
         }
-        if (resumed && !saved && WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0)
-            (void)copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process.dwProcessId, 1);
-        if (WaitForSingleObject(process.hProcess, 0) == WAIT_OBJECT_0) host.ledger.standard_launch_in_progress = 0;
-        CloseHandle(process.hThread); CloseHandle(process.hProcess);
-    } else host.ledger.standard_launch_in_progress = 0;
-    if (!host.ledger.standard_launch_in_progress && host.ledger_written && !save_ledger()) {
-        error = GetLastError();
-        h3s_error("controller", "PROBE_LAUNCH_JOURNAL_CLEAR", error);
-        ok = 0;
     }
-    h3s_emit("{\"event\":\"h3s_probe_exit\",\"actor\":\"standard\",\"phase\":\"%s\",\"pid\":%lu,\"exit_code\":%lu,\"valid\":%s}\n",
-        phase, process.dwProcessId, exit_code, h3s_bool(ok));
+    if (resumed && !saved && host.probe_child_exited)
+        (void)copy_receipt(report, report_name, H3S_REPORT_LIMIT, phase, process->dwProcessId, 1);
+    diagnostic_dword(exit_json, exit.code, exit.observed);
+    diagnostic_dword(exit_error_json, exit.error, exit.attempted);
+    h3s_emit("{\"event\":\"h3s_probe_exit\",\"actor\":\"standard\",\"phase\":\"%s\",\"pid\":%lu,\"exit_code\":%s,"
+        "\"exit_code_observed\":%s,\"exit_code_query_error\":%s,\"valid\":%s}\n",
+        phase, process->dwProcessId, exit_json, h3s_bool(exit.observed), exit_error_json, h3s_bool(ok));
     if (!ok) SetLastError(error);
     return ok;
 }
@@ -738,7 +917,7 @@ static int bind_child(ProcessObservation *child, const H3sFrame *reply, const wc
     child->suspended = 1;
     valid = child->pid == reply->pid && GetThreadId(child->thread) == reply->tid
         && GetProcessIdOfThread(child->thread) == child->pid && WaitForSingleObject(child->process, 0) == WAIT_TIMEOUT
-        && observe_token(child->process, role, "bound", 2) && process_snapshot(child, role, "bound", 1);
+        && observe_token(child->process, role, "bound", 2, NULL) && process_snapshot(child, role, "bound", 1);
     h3s_emit("{\"event\":\"h3s_child_binding\",\"role\":\"%s\",\"wrapper_pid\":%lu,\"pid\":%lu,\"tid\":%lu,"
         "\"original_handles_duplicated\":true,\"valid\":%s}\n", role, host.targets[1].pid, child->pid, reply->tid, h3s_bool(valid));
     return valid;
@@ -934,7 +1113,7 @@ static int start_and_bind_service(void)
     host.targets[1].process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE | SYNCHRONIZE | READ_CONTROL | PROCESS_TERMINATE, FALSE, client_pid);
     if (host.targets[1].process == NULL) { error = GetLastError(); goto done; }
     stage = "SCM_PROCESS_BIND";
-    if (!observe_token(host.targets[1].process, "service", "bound", 2)
+    if (!observe_token(host.targets[1].process, "service", "bound", 2, NULL)
             || !process_snapshot(&host.targets[1], "service", "bound", 1)
             || !observe_profile(host.targets[1].process, host.ledger.service_sid, "service")) goto done;
     stage = "PIPE_HELLO";
@@ -1289,7 +1468,7 @@ static int confirmed_service_exit(void)
     if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) { valid = 1; goto done; }
     if (!QueryFullProcessImageNameW(process, 0, image, &count) || _wcsicmp(image, host.service_image) != 0
             || !h3s_hash_file(image, digest, &bytes) || memcmp(digest, host.ledger.host_sha256, 32) != 0
-            || !observe_token(process, "service", "cleanup", 2)) goto done;
+            || !observe_token(process, "service", "cleanup", 2, NULL)) goto done;
     valid = WaitForSingleObject(process, 2000) == WAIT_OBJECT_0;
 done:
     if (process != NULL) CloseHandle(process);
@@ -1320,15 +1499,19 @@ static int cleanup(int recovery)
 {
     DWORD index;
     unsigned int entries = 0;
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting;
+    ProbeExitObservation probe_exit;
     int children = !host.child_cleanup_failed, service_absent = 1, profiles = 1, account_absent = 1;
     int ui_closed = host.ui_restored, fixture_removed = !host.root_created, controls_removed = !host.control_created, logs_saved;
     host.cleanup_deadline = GetTickCount64() + H3S_CLEANUP_MS;
     SecureZeroMemory(host.password, sizeof(host.password));
-    if (host.job != NULL) {
-        if (!TerminateJobObject(host.job, 0)
-                || !QueryInformationJobObject(host.job, JobObjectBasicAccountingInformation, &accounting, sizeof(accounting), NULL)
-                || accounting.ActiveProcesses != 0) children = 0;
+    if (host.job != NULL && !TerminateJobObject(host.job, 0)) {
+        DWORD error = GetLastError();
+        h3s_error("controller", "CLEANUP_PROBE_JOB_TERMINATE", error);
+        host.child_cleanup_failed = 1; children = 0;
+    }
+    if (host.job != NULL || host.probe_process.hProcess != NULL || host.probe_process.hThread != NULL) {
+        ZeroMemory(&probe_exit, sizeof(probe_exit));
+        if (!retire_probe_job("cleanup", &probe_exit)) children = 0;
     }
     if (host.ledger_written) service_absent = stop_delete_service(&children);
     if (service_absent && !confirmed_service_exit()) children = 0;
@@ -1346,7 +1529,6 @@ static int cleanup(int recovery)
     }
     if (host.wrongpin.thread != NULL) { CloseHandle(host.wrongpin.thread); host.wrongpin.thread = NULL; }
     if (host.pipe != INVALID_HANDLE_VALUE) { CloseHandle(host.pipe); host.pipe = INVALID_HANDLE_VALUE; }
-    if (host.job != NULL) { CloseHandle(host.job); host.job = NULL; }
     if (host.service != NULL) { CloseServiceHandle(host.service); host.service = NULL; }
     if (host.scm != NULL) { CloseServiceHandle(host.scm); host.scm = NULL; }
     if (children && service_absent) {
@@ -1428,7 +1610,6 @@ static int setup(int argc, wchar_t **argv)
     char root_hex[65];
     ULONGLONG bytes;
     DWORD length;
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
     const char *stage = "SETUP_PATHS";
     if (argc != 6 || !h3s_absolute(argv[2], host.ledger.root) || !installation_root(host.ledger.root, host.ledger.nonce)
             || !h3s_ordinary(host.ledger.root, 1) || !h3s_absolute(argv[3], host.ledger.evidence)
@@ -1440,7 +1621,7 @@ static int setup(int argc, wchar_t **argv)
             || !h3s_under(host.ledger.evidence, runner_canonical)
             || !h3s_join(host.ledger.control, host.ledger.evidence, L"control") || !h3s_ordinary(host.ledger.control, 1)) goto fail;
     stage = "SETUP_CONTROLLER_TOKEN";
-    if (!observe_token(GetCurrentProcess(), "controller", "host", 0)) goto fail;
+    if (!observe_token(GetCurrentProcess(), "controller", "host", 0, NULL)) goto fail;
     host.ledger.magic = H3S_LEDGER_MAGIC; host.ledger.version = H3S_LEDGER_VERSION; host.ledger.bytes = sizeof(host.ledger);
     if (FAILED(StringCchPrintfW(host.ledger.service, ARRAYSIZE(host.ledger.service), L"cos_h3b_%S", host.ledger.nonce))
             || FAILED(StringCchPrintfW(host.ledger.user, ARRAYSIZE(host.ledger.user), L"h3b_%.16S", host.ledger.nonce))
@@ -1482,11 +1663,6 @@ static int setup(int argc, wchar_t **argv)
             || !service_configuration("before", 1)) goto fail;
     stage = "SETUP_UI";
     if (!private_ui()) goto fail;
-    stage = "SETUP_JOB";
-    host.job = CreateJobObjectW(NULL, NULL);
-    if (host.job == NULL) goto fail;
-    ZeroMemory(&limits, sizeof(limits)); limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if (!SetInformationJobObject(host.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) goto fail;
     host.targets[0].pid = GetCurrentProcessId();
     host.targets[0].process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL, FALSE, host.targets[0].pid);
     if (host.targets[0].process == NULL || FAILED(StringCchCopyW(host.targets[0].image, ARRAYSIZE(host.targets[0].image), executable))
@@ -1506,7 +1682,7 @@ static DWORD WINAPI watchdog(void *unused)
     (void)unused;
     if (WaitForSingleObject(host.finish, H3S_ACTIVE_MS + H3S_CLEANUP_MS) == WAIT_TIMEOUT) {
         SecureZeroMemory(host.password, sizeof(host.password));
-        if (host.job != NULL) (void)TerminateJobObject(host.job, 95);
+        /* Noninheritable KILL_ON_JOB_CLOSE handles close on exit; the launch journal covers an unassigned child. */
         h3s_emit("{\"event\":\"h3s_summary\",\"status\":\"R7B1B_STANDARD_USER_SERVICE_CUSTODY_FAIL\","
             "\"reason\":\"HARD_DEADLINE\",\"cleanup_complete\":false,\"production_c0\":\"HOLD\","
             "\"t11\":\"HOLD\",\"t12\":\"HOLD\",\"t40\":\"HOLD\",\"full_r7b1\":\"HOLD\",\"l37\":\"PARKED\"}\n");

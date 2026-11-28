@@ -814,6 +814,59 @@ function Assert-PreconnectTokenDiagnostic($Record, $ServiceBound, $ServiceToken)
     else { Assert-Lab ($null -eq $Record.token_type -and $null -eq $Record.primary) 'Unknown token type must not claim primary-token evidence.' }
 }
 
+function Assert-ProbeJobLifecycle([object[]]$Events, [string]$Phase, [int]$Sequence, $Token) {
+    $created=Get-OneEvent $Events 'h3s_probe_job_created' @{phase=$Phase}
+    $before=Get-OneEvent $Events 'h3s_probe_job_membership' @{phase=$Phase;stage='before_assign'}
+    $after=Get-OneEvent $Events 'h3s_probe_job_membership' @{phase=$Phase;stage='after_assign'}
+    $retired=Get-OneEvent $Events 'h3s_probe_job_retired' @{phase=$Phase;context='probe_exit'}
+    $schemas=@(
+        @{record=$created;fields='event actor phase job_sequence name_is_null create_error limit_set_error limit_query_error limit_flags handle_query_error handle_flags valid'},
+        @{record=$before;fields='event actor phase stage pid session_id job_sequence any_job_error in_any_job owned_job_error in_owned_job accounting_error total_processes active_processes total_terminated_processes valid'},
+        @{record=$after;fields='event actor phase stage pid session_id job_sequence any_job_error in_any_job owned_job_error in_owned_job accounting_error total_processes active_processes total_terminated_processes valid'},
+        @{record=$retired;fields='event actor phase context pid job_sequence child_created child_exit_confirmed child_wait_error terminate_attempted terminate_error accounting_error active_processes thread_close_error process_close_error job_close_error journal_clear_error valid'}
+    )
+    foreach ($schema in $schemas) {
+        $record=$schema.record;$fields=$schema.fields.Split(' ',[StringSplitOptions]::RemoveEmptyEntries)
+        Assert-Lab ($record.Keys.Count -eq $fields.Count) 'Probe job event contains missing or unexpected fields.'
+        foreach ($field in $fields) { Assert-Lab (@($record.Keys) -ccontains $field) "Missing probe job field: $field" }
+        Assert-Integer $record.job_sequence 'probe job sequence'
+        Assert-Lab ($record.actor -ceq 'standard' -and $record.phase -ceq $Phase -and $record.job_sequence -eq $Sequence) 'Probe job sequencing metadata is not bound to the expected phase.'
+        Assert-True $record.valid 'actual probe job lifecycle observation'
+    }
+    Assert-True $created.name_is_null 'fresh unnamed probe job'
+    foreach ($field in @('create_error','limit_set_error','limit_query_error','handle_query_error')) {
+        Assert-Integer $created[$field] "job creation.$field"
+        Assert-Lab ($created[$field] -eq 0) 'Probe job creation/configuration query failed.'
+    }
+    foreach ($field in @('limit_flags','handle_flags')) { Assert-Integer $created[$field] "job creation.$field" }
+    Assert-Lab ($created.limit_flags -eq 8192 -and ($created.handle_flags -band 1) -eq 0) 'Probe job lacks observed KILL_ON_JOB_CLOSE/noninheritance.'
+    foreach ($membership in @($before,$after)) {
+        foreach ($field in @('pid','session_id','any_job_error','owned_job_error','accounting_error','total_processes','active_processes','total_terminated_processes')) { Assert-Integer $membership[$field] "job membership.$field" }
+        Assert-Lab ($membership.pid -eq $Token.pid -and $membership.session_id -eq $Token.session_id -and $membership.any_job_error -eq 0 -and $membership.owned_job_error -eq 0 -and $membership.accounting_error -eq 0) 'Job membership is not a successful observation of the held actual standard-user process.'
+        Assert-Lab ($membership.in_any_job -is [bool] -and $membership.in_owned_job -is [bool]) 'Job membership must be an observed boolean.'
+    }
+    Assert-False $before.in_owned_job 'unassigned child in fresh probe job'
+    Assert-Lab ($before.total_processes -eq 0 -and $before.active_processes -eq 0 -and $before.total_terminated_processes -eq 0) 'Fresh probe job already contains process history.'
+    Assert-True $after.in_any_job 'assigned child job membership'
+    Assert-True $after.in_owned_job 'assigned child exact owned-job membership'
+    Assert-Lab ($after.total_processes -eq 1 -and $after.active_processes -eq 1 -and $after.total_terminated_processes -eq 0) 'Suspended assigned child lacks the expected actual job accounting.'
+    foreach ($field in @('pid','child_wait_error','accounting_error','active_processes','thread_close_error','process_close_error','job_close_error','journal_clear_error')) { Assert-Integer $retired[$field] "job retirement.$field" }
+    Assert-Lab ($retired.pid -eq $Token.pid) 'Job retirement belongs to a different held child.'
+    foreach ($field in @('child_created','child_exit_confirmed')) { Assert-True $retired[$field] "job retirement.$field" }
+    foreach ($field in @('child_wait_error','accounting_error','active_processes','thread_close_error','process_close_error','job_close_error','journal_clear_error')) { Assert-Lab ($retired[$field] -eq 0) 'Probe job retirement/owned child/journal clearance is incomplete.' }
+    Assert-Lab ($retired.terminate_attempted -is [bool]) 'Job termination attempt must retain actual truth.'
+    if ($retired.terminate_attempted) { Assert-Integer $retired.terminate_error 'job termination error';Assert-Lab ($retired.terminate_error -eq 0) 'Attempted owned-job termination failed.' }
+    else { Assert-Lab ($null -eq $retired.terminate_error) 'An unattempted termination must not invent a success code.' }
+    $report=Get-OneEvent $Events 'h3s_report' @{phase=$Phase}
+    $control=Get-OneEvent $Events 'h3s_control' @{phase=$Phase}
+    $exit=Get-OneEvent $Events 'h3s_probe_exit' @{phase=$Phase}
+    $order=@($created,$Token,$before,$after,$report,$control,$retired,$exit)
+    for ($index=1;$index -lt $order.Count;++$index) {
+        Assert-Lab ([Array]::IndexOf($Events,$order[$index-1]) -lt [Array]::IndexOf($Events,$order[$index])) 'Probe job creation/membership/report/retirement order differs from the held-child lifecycle.'
+    }
+    return $retired
+}
+
 function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
                            $ServiceToken, $WrongpinToken, $B0) {
     foreach ($name in @('broker.stderr.log','verifier.stderr.log','wrongpin.stderr.log')) {
@@ -870,7 +923,7 @@ function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
 function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog,
     [string]$InstallRoot, [string]$Nonce, $ServerEvidence, $VerifierEvidence,
     $NativeEvidenceBinary, [long]$ExpectedHostPid, [string]$ControllerSid) {
-    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary')
+    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_job_created','h3s_probe_job_membership','h3s_probe_job_retired','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary')
     $events=@(Read-LabEvents $HostLog $allowed)
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_error' }).Count -eq 0) 'Native error events require failure review.'
     $layout=Get-OneEvent $events 'h3s_layout'
@@ -993,12 +1046,22 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
     }
     $ui=Get-OneEvent $events 'h3s_private_ui'
     foreach ($field in @('station_created_only','explicit_acl','controller_restored')) { Assert-True $ui[$field] "private UI.$field" }
-    foreach ($name in @('h3s_report','h3s_control','h3s_probe_exit')) { Assert-Lab (@($events | Where-Object { $_.event -ceq $name }).Count -eq 3) "Missing/extra $name events." }
+    foreach ($name in @('h3s_report','h3s_control','h3s_probe_job_created','h3s_probe_job_retired','h3s_probe_exit')) { Assert-Lab (@($events | Where-Object { $_.event -ceq $name }).Count -eq 3) "Missing/extra $name events." }
+    Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_probe_job_membership' }).Count -eq 6) 'Missing/extra actual probe-job membership observations.'
     $serviceFacts=@{service_name_sha256=(Get-TextSha256 $layout.service_name -Utf16LE); start_name_sha256=$configurationBefore.start_name_sha256_utf16le; binary_path_sha256=$configurationBefore.binary_path_sha256_utf16le}
     $childSummaries=@()
+    $jobRetirements=@()
+    $jobSequence=0
+    $previousRetired=$null
     foreach ($phase in @('artifacts','pin','processes')) {
+        ++$jobSequence
         $token=Get-OneEvent $events 'h3s_token' @{role='standard';phase=$phase}
         [void](Assert-ObservedToken $events 'standard' $phase $token.pid $account.user_sid)
+        $retired=Assert-ProbeJobLifecycle $events $phase $jobSequence $token
+        $created=Get-OneEvent $events 'h3s_probe_job_created' @{phase=$phase}
+        if ($null -ne $previousRetired) { Assert-Lab ([Array]::IndexOf($events,$previousRetired) -lt [Array]::IndexOf($events,$created)) 'A subsequent phase started before the preceding owned job retired.' }
+        $previousRetired=$retired
+        $jobRetirements+=$retired
         $phaseTargets=if ($phase -ceq 'artifacts') { @($targets.controller) } elseif ($phase -ceq 'pin') { @($targets.controller,$targets.service,$targets.broker) } else { @($targets.controller,$targets.service,$targets.broker,$targets.verifier) }
         Assert-Lab ($token.pid -notin $phaseTargets) 'Actor PID overlaps a simultaneous trusted process.'
         $name="nonadmin-$phase.ndjson"
@@ -1011,9 +1074,13 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
         $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','file_read','control_write','control_right','service_query','probe_summary'))
         $childSummaries+=Assert-ChildReport $childEvents $phase $ancestors $token.pid $targets $files $serviceFacts
         $exit=Get-OneEvent $events 'h3s_probe_exit' @{phase=$phase}
-        foreach ($field in @('pid','exit_code')) { Assert-Integer $exit[$field] "probe exit.$field" }
+        $exitFields=@('event','actor','phase','pid','exit_code','exit_code_observed','exit_code_query_error','valid')
+        Assert-Lab ($exit.Keys.Count -eq $exitFields.Count) 'Probe exit has missing or unexpected observation fields.'
+        foreach ($field in $exitFields) { Assert-Lab (@($exit.Keys) -ccontains $field) "Missing probe exit field: $field" }
+        foreach ($field in @('pid','exit_code','exit_code_query_error')) { Assert-Integer $exit[$field] "probe exit.$field" }
+        Assert-True $exit.exit_code_observed 'held-child actual exit code observation'
         Assert-True $exit.valid 'probe exit valid'
-        Assert-Lab ($exit.actor -ceq 'standard' -and $exit.pid -eq $token.pid -and $exit.exit_code -eq 0) 'Measured probe exit failed/differs.'
+        Assert-Lab ($exit.actor -ceq 'standard' -and $exit.pid -eq $token.pid -and $exit.exit_code -eq 0 -and $exit.exit_code_query_error -eq 0) 'Measured probe exit failed/differs; a sentinel or unknown code is not evidence.'
         $control=Get-OneEvent $events 'h3s_control' @{phase=$phase}
         foreach ($field in @('pid','bytes')) { Assert-Integer $control[$field] "parent control.$field" }
         Assert-True $control.match 'parent independent control read'
@@ -1074,7 +1141,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
     foreach ($field in @('files_stable','processes_stable','b0_verified','cleanup_complete')) { Assert-True $summary[$field] "native summary.$field" }
     foreach ($field in @('production_c0','t11','t12','t40','full_r7b1')) { Assert-Lab ($summary[$field] -ceq 'HOLD') 'Lab evidence must preserve the production boundary.' }
     Assert-Lab ($summary.l37 -ceq 'PARKED') 'Lab evidence must preserve L37 PARKED.'
-    return [ordered]@{status='PASS_OBSERVED_R7B1B_ONLY'; child_reports=$childSummaries; fixed_denials=85; ancestor_count=$ancestors.Count; ancestor_denials=(5*$ancestors.Count); controls_verified=3; standard_user_sid_sha256=$account.user_sid_sha256; service_sid_sha256=$configurationBefore.service_sid_sha256; b0=$b0; cleanup_verified=$true; profile_absence_scope='SID_REGISTRATION_AND_DELETE_API';final_names_absent=$absenceAfter}
+    return [ordered]@{status='PASS_OBSERVED_R7B1B_ONLY'; child_reports=$childSummaries; probe_job_retirements=$jobRetirements; fixed_denials=85; ancestor_count=$ancestors.Count; ancestor_denials=(5*$ancestors.Count); controls_verified=3; standard_user_sid_sha256=$account.user_sid_sha256; service_sid_sha256=$configurationBefore.service_sid_sha256; b0=$b0; cleanup_verified=$true; profile_absence_scope='SID_REGISTRATION_AND_DELETE_API';final_names_absent=$absenceAfter}
 }
 
 function Assert-RecoveryEvidence([string]$Log, [string]$InstallRoot,

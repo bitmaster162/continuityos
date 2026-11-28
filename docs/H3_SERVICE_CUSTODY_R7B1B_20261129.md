@@ -78,6 +78,20 @@ AppContainer 0, no restricting SIDs and no Administrators SID even deny-only.
 Privileges capable of bypassing the declared boundary must be absent. Record
 actual group/privilege observations, session and authentication identity.
 
+Create a fresh unnamed, noninheritable KILL_ON_JOB_CLOSE job for each probe;
+do not reuse a job across separate WithLogon launches. Before assignment,
+observe the suspended child's token/session, existing job membership and the
+new job's accounting. Require successful assignment and actual membership in
+that owned job before resuming. Retire it only after the original child handle
+is signaled and the job reports zero active processes. Keep uncertain child/job
+handles for bounded cleanup, make failure sticky and prohibit the next phase.
+This isolates phase lifetimes; it does not prove which inherited job condition
+caused an earlier assignment failure. See
+[AssignProcessToJobObject](https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-assignprocesstojobobject)
+and [nested job constraints](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs).
+Report a child exit code only after confirmed exit and a successful API query;
+otherwise retain an unknown value and its observation error.
+
 Launch on a fresh private window station and desktop with explicit descriptors
 and CWF_CREATE_ONLY; restore the controller's original station. Do not grant
 access to an existing WinSta0/desktop. This is an ordinary standard-user token
@@ -200,7 +214,8 @@ Normal cleanup runs on every native path. A separate bounded `--cleanup-owned`
 mode lets PowerShell finally reconcile a controller failure using the protected
 ledger, exact nonce, image/configuration/SID bindings and ownership markers.
 Persist a standard-user launch-in-progress marker before WithLogon and clear
-it only after no child was created or a held handle confirms its exit. An
+it only after no child was created or a held handle confirms its exit, and the
+owned job's zero-active-process state has been confirmed. An
 uncleared marker prevents recovery from claiming child termination or deleting
 the account/profile/fixture; it covers a controller crash between process
 creation and assignment to the owned job.
@@ -221,6 +236,10 @@ Native active budget: 120 seconds; outer primary budget: 150 seconds; separate
 cleanup budget: 30 seconds; CI job: 20 minutes. These are provisional bounded
 experiment resource limits, not performance thresholds. Hard termination
 cannot claim successful cleanup.
+The hard-deadline thread does not dereference the main thread's changing job
+handle. It emits FAIL and exits; process handle closure applies the jobs'
+kill-on-close policy. The outer watchdog and durable launch marker remain
+necessary, including for a child not yet assigned to its owned job.
 
 Reuse the B0 BuildOnly toolchain receipt, /W4 /WX, exact clean Git HEAD/tree
 before and after, SHA-pinned read-only Windows2022 workflow, curated artifacts
