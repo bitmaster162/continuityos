@@ -373,10 +373,12 @@ class PreCrtSourceContractTests(unittest.TestCase):
 
     def test_controller_and_companion_share_object_and_link_libraries(self):
         self.assertIn('/Fo"$object" /Fe"$binary"', self.runner)
-        self.assertIn('/ENTRY:h3_precrt_entry /OPT:NOREF /OUT:`"$precrt`" `"$object`"', self.runner)
+        self.assertIn('cl.exe /nologo /Fe`"$precrt`" `"$object`" /link /WX /MACHINE:X64', self.runner)
+        self.assertIn('/ENTRY:h3_precrt_entry /OPT:NOREF', self.runner)
+        self.assertNotIn('link.exe /nologo /WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry', self.runner)
         required = ("Advapi32.lib", "Bcrypt.lib", "Userenv.lib", "Ole32.lib", "delayimp.lib")
         normal = next(line for line in self.runner.splitlines() if line.startswith("cl.exe "))
-        companion = next(line for line in self.runner.splitlines() if "link.exe /nologo" in line)
+        companion = next(line for line in self.runner.splitlines() if "/ENTRY:h3_precrt_entry" in line and "cl.exe /nologo" in line)
         for library in required:
             self.assertIn(library, normal)
             self.assertIn(library, companion)

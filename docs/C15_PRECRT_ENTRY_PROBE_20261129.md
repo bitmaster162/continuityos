@@ -20,11 +20,12 @@ itself distinguish every loader phase, DLL initializer, mitigation or policy.
 
 The native source defines `h3_precrt_entry`, a no-return function that calls only
 `ExitProcess(0x0000c142)`. The controller image remains linked normally. A second
-companion image is linked from the exact same object file and library list with:
+companion image is linked from the exact same object file through the MSVC `cl.exe`
+link driver, preserving its standard-library defaults, with:
 
 `/SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF`
 
-The companion retains `/MACHINE:X64`, `/MT`, the same source object,
+The companion retains `/MACHINE:X64`, the `/MT`-compiled source object,
 `/OPT:NOREF` to retain function-level COMDATs from that included object, the
 Advapi32/Bcrypt/Userenv/Ole32/delayimp links, and the existing USERENV/OLE32 delay
 loads. The normal and companion imported-DLL name sets must match before native
