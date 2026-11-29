@@ -575,7 +575,7 @@ cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$b0sou
 if errorlevel 1 exit /b %errorlevel%
 cl.exe /nologo /W4 /WX /O2 /TC /D_WIN32_WINNT=0x0A00 /c /I"$generated" /I"$b0source" /I"$source" /Fo"$BuildRoot\logon.obj" "$source\h3_service_custody_logon.c"
 if errorlevel 1 exit /b %errorlevel%
-link.exe /NOLOGO /WX /MACHINE:X64 /OUT:"$binary" "$BuildRoot\host.obj" "$BuildRoot\service.obj" "$BuildRoot\custody_common.obj" "$BuildRoot\probe.obj" "$BuildRoot\logon.obj" "$B0BuildRoot\common.obj" "$B0BuildRoot\client_stub.obj" Rpcrt4.lib Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib Netapi32.lib User32.lib Shell32.lib Secur32.lib
+link.exe /NOLOGO /WX /MACHINE:X64 /OUT:"$binary" "$BuildRoot\host.obj" "$BuildRoot\service.obj" "$BuildRoot\custody_common.obj" "$BuildRoot\probe.obj" "$BuildRoot\logon.obj" "$B0BuildRoot\common.obj" "$B0BuildRoot\client_stub.obj" Rpcrt4.lib Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib Netapi32.lib User32.lib Shell32.lib Secur32.lib Authz.lib
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $batch -Encoding ascii
     $compiled = Invoke-BoundedProcess (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d','/c',$batch) $BuildRoot $BuildTimeoutSeconds
@@ -985,9 +985,187 @@ function Assert-ScmCharacterization([object[]]$Events, [string]$NativeEvidence, 
     return [ordered]@{before_setup=$before;before_processes=$current;descriptor_bytes_unchanged=($before.raw_sha256 -ceq $current.raw_sha256);actor=$actor;source_token=$source.record;duplicate_token=$duplicate.record;token_multisets_verified=$true;access_check=$access;thread_context=$context;thread_context_status=$contextState;actual_scm_connect=$connection;raw_child_report=$file;comparison=$comparison;causal_attribution='NOT_ESTABLISHED';privilege_used_rows=$used}
 }
 
+function Assert-AuthzIdentity([object[]]$Events, [string]$Origin, $Actor) {
+    $record=Get-OneEvent $Events 'h3s_authz_identity' @{origin=$Origin}
+    Assert-Fields $record @('event','method','phase','pid','origin','stage','error','user_sid','user_sid_sha256','user_attributes','group_count','restricted_count','privilege_count','token_type','session_id','authentication_id','token_id','modified_id','valid') 'Authz identity'
+    foreach ($field in @('pid','error','user_attributes','group_count','restricted_count','privilege_count')) { Assert-UInt32 $record[$field] "Authz identity.$field" }
+    Assert-True $record.valid 'Authz identity readback'
+    Assert-Lab ($record.method -ceq 'AUTHZ_QUERY_ONLY' -and $record.phase -ceq 'processes' -and $record.pid -eq $Actor.pid -and $record.stage -ceq 'COMPLETE' -and $record.error -eq 0) 'Authz identity readback is incomplete or targets another actor.'
+    Assert-Lab ($record.user_sid -ceq $Actor.user_sid -and $record.user_sid_sha256 -ceq $Actor.user_sid_sha256 -and $record.user_sid_sha256 -ceq (Get-SidDigest $record.user_sid)) 'Authz identity differs from the original measured standard user.'
+    if ($Origin -ceq 'source_token') {
+        foreach ($field in @('token_type','session_id')) { Assert-UInt32 $record[$field] "Authz source.$field" }
+        foreach ($field in @('authentication_id','token_id','modified_id')) { Assert-LuidText $record[$field] "Authz source.$field" }
+        Assert-Lab ($record.token_type -eq 1 -and $record.session_id -eq $Actor.session_id -and $record.authentication_id -ceq $Actor.authentication_id) 'Authz source is not the original measured primary token/logon.'
+    }
+    else {
+        Assert-Lab ($Origin -ceq 'authz_context') 'Unknown Authz identity origin.'
+        foreach ($field in @('token_type','session_id','authentication_id','token_id','modified_id')) { Assert-Lab ($null -eq $record[$field]) "Authz context must not invent reserved/token-only identity: $field" }
+    }
+    Assert-Lab ($record.group_count -le 1024 -and $record.restricted_count -le 1024 -and $record.privilege_count -le 128 -and $record.restricted_count -eq $Actor.restricted_count) 'Authz identity row budget/restricted-token binding differs.'
+    $groups=@($Events | Where-Object { $_.event -ceq 'h3s_authz_group' -and $_.origin -ceq $Origin })
+    $privileges=@($Events | Where-Object { $_.event -ceq 'h3s_authz_privilege' -and $_.origin -ceq $Origin })
+    Assert-Lab ($groups.Count -eq ($record.group_count+$record.restricted_count) -and $privileges.Count -eq $record.privilege_count) 'Authz raw identity rows are incomplete.'
+    $normalKeys=@();$restrictedKeys=@();$privilegeKeys=@();$privilegeNameKeys=@()
+    $seenGroups=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($group in $groups) {
+        Assert-Fields $group @('event','method','phase','pid','origin','set','index','sid','attributes') 'Authz group'
+        foreach ($field in @('pid','index','attributes')) { Assert-UInt32 $group[$field] "Authz group.$field" }
+        Assert-Lab ($group.method -ceq 'AUTHZ_QUERY_ONLY' -and $group.phase -ceq 'processes' -and $group.pid -eq $Actor.pid -and $group.set -cin @('normal','restricted')) 'Authz group row is unbound.'
+        $count=if ($group.set -ceq 'normal') { $record.group_count } else { $record.restricted_count }
+        Assert-Lab ($group.index -lt $count -and $seenGroups.Add("$($group.set)/$($group.index)") -and $group.sid -is [string] -and ([Security.Principal.SecurityIdentifier]::new($group.sid)).Value -ceq $group.sid) 'Authz group index/SID is malformed or duplicated.'
+        Assert-Lab ([Array]::IndexOf($Events,$group) -lt [Array]::IndexOf($Events,$record)) 'Authz group row follows its completed identity summary.'
+        if ($group.set -ceq 'normal') { $normalKeys+="$($group.sid)|$($group.attributes)" } else { $restrictedKeys+="$($group.sid)|$($group.attributes)" }
+    }
+    Assert-Lab ($normalKeys.Count -eq $record.group_count -and $restrictedKeys.Count -eq $record.restricted_count) 'Authz normal/restricted SID sets are incomplete.'
+    $seenPrivileges=[Collections.Generic.HashSet[long]]::new()
+    foreach ($privilege in $privileges) {
+        Assert-Fields $privilege @('event','method','phase','pid','origin','index','luid','name','attributes') 'Authz privilege'
+        foreach ($field in @('pid','index','attributes')) { Assert-UInt32 $privilege[$field] "Authz privilege.$field" }
+        Assert-LuidText $privilege.luid 'Authz privilege LUID'
+        Assert-Lab ($privilege.method -ceq 'AUTHZ_QUERY_ONLY' -and $privilege.phase -ceq 'processes' -and $privilege.pid -eq $Actor.pid -and $privilege.index -lt $privileges.Count -and $seenPrivileges.Add([long]$privilege.index) -and $privilege.name -is [string] -and $privilege.name -cmatch '^Se[A-Za-z]+Privilege$') 'Authz privilege identity/index is invalid.'
+        Assert-Lab ([Array]::IndexOf($Events,$privilege) -lt [Array]::IndexOf($Events,$record)) 'Authz privilege row follows its completed identity summary.'
+        $privilegeKeys+="$($privilege.luid)|$($privilege.attributes)";$privilegeNameKeys+="$($privilege.name)|$($privilege.attributes)"
+    }
+    $parentGroups=@($Events | Where-Object { $_.event -ceq 'h3s_token_group' -and $_.role -ceq 'standard' -and $_.phase -ceq 'processes' } | ForEach-Object { "$($_.sid)|$($_.attributes)" })
+    $parentPrivileges=@($Events | Where-Object { $_.event -ceq 'h3s_token_privilege' -and $_.role -ceq 'standard' -and $_.phase -ceq 'processes' } | ForEach-Object { "$($_.name)|$($_.attributes)" })
+    Assert-StringMultiset $normalKeys $parentGroups 'Authz groups versus original actor'
+    Assert-StringMultiset $privilegeNameKeys $parentPrivileges 'Authz privileges versus original actor'
+    return [ordered]@{record=$record;normal_keys=$normalKeys;restricted_keys=$restrictedKeys;privilege_keys=$privilegeKeys;privilege_name_keys=$privilegeNameKeys}
+}
+
+function Assert-AuthzDescriptor([object[]]$Events, $CurrentDescriptor, [long]$ProbePid) {
+    $record=Get-OneEvent $Events 'h3s_authz_descriptor'
+    Assert-DiagnosticFields $record 'event method phase pid sd_sha256 compatible reason ace_count unsupported_ace_count unsupported_flags_count unsupported_mask_count unsupported_sid_count validation_error diagnostic_only'
+    foreach ($field in @('pid','ace_count','unsupported_ace_count','unsupported_flags_count','unsupported_mask_count','unsupported_sid_count','validation_error')) { Assert-UInt32 $record[$field] "Authz descriptor.$field" }
+    Assert-True $record.compatible 'Authz descriptor supported semantics'
+    Assert-Lab ($record.method -ceq 'AUTHZ_QUERY_ONLY' -and $record.phase -ceq 'processes' -and $record.pid -eq $ProbePid -and $record.sd_sha256 -ceq $CurrentDescriptor.raw_sha256 -and $record.reason -ceq 'SIMPLE_DACL_SUPPORTED' -and $record.validation_error -eq 0) 'Authz descriptor support observation is incomplete or unbound.'
+    foreach ($field in @('unsupported_ace_count','unsupported_flags_count','unsupported_mask_count','unsupported_sid_count')) { Assert-Lab ($record[$field] -eq 0) 'Unsupported SCM semantics cannot be approximated by this Authz method.' }
+    $raw=[byte[]]::new([int]$CurrentDescriptor.raw_bytes)
+    foreach ($chunk in @($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor_chunk' -and $_.phase -ceq 'before_processes' })) {
+        $bytes=[Convert]::FromHexString($chunk.hex);[Array]::Copy($bytes,0,$raw,[int]$chunk.offset,$bytes.Length)
+    }
+    Assert-Lab ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant() -ceq $CurrentDescriptor.raw_sha256) 'Authz descriptor bytes differ from the verified SCM snapshot.'
+    $descriptor=[Security.AccessControl.RawSecurityDescriptor]::new($raw,0)
+    Assert-Lab (([long]$descriptor.ControlFlags -band 4) -ne 0 -and $null -ne $descriptor.DiscretionaryAcl -and $descriptor.DiscretionaryAcl.Count -eq $record.ace_count) 'Authz requires the actual non-null present DACL.'
+    $observed=@()
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        Assert-Lab ([int]$ace.AceType -in @(0,1) -and [int]$ace.AceFlags -eq 0 -and $ace -is [Security.AccessControl.CommonAce] -and -not $ace.IsCallback -and $ace.OpaqueLength -eq 0) 'Authz descriptor has unsupported ACE semantics.'
+        $mask=([long]$ace.AccessMask -band 4294967295)
+        Assert-Lab (($mask -band (4294967295 -bxor 983103)) -eq 0 -and $ace.BinaryLength -eq (8+$ace.SecurityIdentifier.BinaryLength) -and $ace.SecurityIdentifier.Value -cnotin @('S-1-5-10','S-1-3-4')) 'Authz descriptor mask, ACE size or special trustee is outside this method.'
+        $observed+=[ordered]@{type=[int]$ace.AceType;flags=[int]$ace.AceFlags;mask=$mask;sid=$ace.SecurityIdentifier.Value;bytes=$ace.BinaryLength}
+    }
+    return [ordered]@{record=$record;raw_support_verified=$true;aces=$observed;mandatory_label_scope='NOT_QUERIED'}
+}
+
+function Assert-AuthzScmCharacterization([object[]]$Events, [string]$NativeEvidence, [long]$ControllerPid,
+    [string]$Nonce, [string]$InstallRoot) {
+    $authzEvents=@('h3s_authz_identity','h3s_authz_group','h3s_authz_privilege','h3s_authz_descriptor','h3s_authz_check')
+    foreach ($row in @($Events | Where-Object { $_.event -clike 'h3s_authz_*' })) { Assert-Lab ($row.event -cin $authzEvents) 'Unknown Authz diagnostic event.' }
+    $layout=Get-OneEvent $Events 'h3s_layout'
+    Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE) -and $layout.service_name -ceq ('cos_h3b_'+$Nonce)) 'Authz characterization layout differs from this exact invocation.'
+    $account=Get-OneEvent $Events 'h3s_account'
+    Assert-Lab ($account.name -ceq ('h3b_'+$Nonce.Substring(0,16)) -and $account.user_sid_sha256 -ceq (Get-SidDigest $account.user_sid)) 'Authz source is not the fresh bound standard account.'
+    foreach ($field in @('created','comment_nonce_match','profile_absent_before','users_membership')) { Assert-True $account[$field] "Authz bound account.$field" }
+    $actor=Get-OneEvent $Events 'h3s_token' @{role='standard';phase='processes'}
+    $actor=Assert-ObservedToken $Events 'standard' 'processes' $actor.pid $account.user_sid
+    Assert-Lab (@($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor' }).Count -eq 2) 'Authz requires exactly two original SCM snapshots.'
+    foreach ($row in @($Events | Where-Object { $_.event -ceq 'h3s_scm_descriptor_chunk' })) { Assert-Lab ($row.phase -cin @('before_setup','before_processes')) 'Unexpected SCM chunk phase.' }
+    $before=Assert-ScmDescriptor $Events 'before_setup' $ControllerPid 0
+    $current=Assert-ScmDescriptor $Events 'before_processes' $ControllerPid $actor.pid $before.raw_sha256
+    $assigned=Get-OneEvent $Events 'h3s_probe_job_membership' @{phase='processes';stage='after_assign'}
+    Assert-True $assigned.valid 'Authz measured suspended probe membership'
+    Assert-Lab ($assigned.pid -eq $actor.pid -and [Array]::IndexOf($Events,$before.record) -lt [Array]::IndexOf($Events,$account) -and [Array]::IndexOf($Events,$actor) -lt [Array]::IndexOf($Events,$assigned) -and [Array]::IndexOf($Events,$assigned) -lt [Array]::IndexOf($Events,$current.record)) 'Authz descriptor timing differs from the owned before-setup/suspended-probe sequence.'
+    $descriptor=Assert-AuthzDescriptor $Events $current $actor.pid
+    Assert-Lab (@($Events | Where-Object { $_.event -ceq 'h3s_authz_identity' }).Count -eq 2) 'Authz source/context identity summaries are missing or duplicated.'
+    foreach ($row in @($Events | Where-Object { $_.event -cin @('h3s_authz_identity','h3s_authz_group','h3s_authz_privilege') })) { Assert-Lab ($row.origin -cin @('source_token','authz_context') -and $row.method -ceq 'AUTHZ_QUERY_ONLY' -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'Unbound extra Authz identity row.' }
+    $source=Assert-AuthzIdentity $Events 'source_token' $actor
+    $contextIdentity=Assert-AuthzIdentity $Events 'authz_context' $actor
+    Assert-Lab ($source.record.user_attributes -eq $contextIdentity.record.user_attributes) 'Authz context user attributes differ from the actual source token.'
+    Assert-StringMultiset $source.normal_keys $contextIdentity.normal_keys 'Authz source/context normal groups'
+    Assert-StringMultiset $source.restricted_keys $contextIdentity.restricted_keys 'Authz source/context restricted groups'
+    Assert-StringMultiset $source.privilege_keys $contextIdentity.privilege_keys 'Authz source/context privilege LUIDs and attributes'
+    Assert-StringMultiset $source.privilege_name_keys $contextIdentity.privilege_name_keys 'Authz source/context privilege names and attributes'
+    $check=Get-OneEvent $Events 'h3s_authz_check'
+    Assert-DiagnosticFields $check 'event method phase pid held_process_pid process_creation_time process_identity_error sd_sha256 descriptor_compatible source_open_access source_open_error source_query_valid source_actor_match resource_manager_flags resource_manager_error context_flags context_error context_query_valid user_match groups_match restricted_match privileges_match request_flags desired_access reply_length cache_requested audit_requested callbacks_configured check_attempted api_success api_error reply_error granted_access outcome sacl_evaluation sacl_evaluation_result context_free_success resource_manager_free_success source_close_success context_free_error resource_manager_free_error source_close_error diagnostic_only valid'
+    foreach ($field in @('pid','held_process_pid','process_identity_error','source_open_access','source_open_error','resource_manager_flags','resource_manager_error','context_flags','context_error','request_flags','desired_access','reply_length','api_error','reply_error','granted_access','context_free_error','resource_manager_free_error','source_close_error')) { Assert-UInt32 $check[$field] "Authz check.$field" }
+    foreach ($field in @('descriptor_compatible','source_query_valid','source_actor_match','context_query_valid','user_match','groups_match','restricted_match','privileges_match','check_attempted','api_success','context_free_success','resource_manager_free_success','source_close_success','valid')) { Assert-True $check[$field] "Authz check.$field" }
+    foreach ($field in @('cache_requested','audit_requested','callbacks_configured')) { Assert-False $check[$field] "Authz check.$field" }
+    Assert-LuidText $check.process_creation_time 'Authz held original probe creation time'
+    Assert-Lab ($check.method -ceq 'AUTHZ_QUERY_ONLY' -and $check.phase -ceq 'processes' -and $check.pid -eq $actor.pid -and $check.held_process_pid -eq $actor.pid -and $check.process_identity_error -eq 0 -and $check.sd_sha256 -ceq $current.raw_sha256 -and $check.source_open_access -eq 8) 'Authz read-only source/descriptor is not bound to the original held actor.'
+    Assert-Lab ($check.resource_manager_flags -eq 1 -and $check.context_flags -eq 0 -and $check.request_flags -eq 0 -and $check.desired_access -eq 1 -and $check.reply_length -eq 1) 'Authz resource-manager/context/request parameters differ from the bounded query-only method.'
+    foreach ($field in @('source_open_error','resource_manager_error','context_error','api_error','context_free_error','resource_manager_free_error','source_close_error')) { Assert-Lab ($check[$field] -eq 0) "Authz API/handle completion failed: $field" }
+    Assert-Lab ($check.sacl_evaluation -ceq 'NOT_REQUESTED' -and $null -eq $check.sacl_evaluation_result) 'Unrequested audit evaluation must not be reported as an observation.'
+    if ($check.reply_error -eq 0 -and $check.granted_access -eq 1) { Assert-Lab ($check.outcome -ceq 'ALLOWED') 'Authz allowed result is inconsistent.' }
+    elseif ($check.reply_error -eq 5 -and $check.granted_access -eq 0) { Assert-Lab ($check.outcome -ceq 'DENIED') 'Authz denied result is inconsistent.' }
+    else { throw 'Authz reply is outside the conclusive exact CONNECT1 result contract.' }
+    $legacy=Get-OneEvent $Events 'h3s_scm_access_check'
+    foreach ($field in @('pid','held_process_pid','process_creation_time','sd_sha256')) {
+        if ($null -ne $legacy[$field]) { Assert-Lab ($legacy[$field] -ceq $check[$field]) "Legacy/Authz observed binding differs: $field" }
+    }
+    $order=@($current.record,$legacy,$descriptor.record,$source.record,$contextIdentity.record,$check)
+    for ($index=1;$index -lt $order.Count;++$index) { Assert-Lab ([Array]::IndexOf($Events,$order[$index-1]) -lt [Array]::IndexOf($Events,$order[$index])) 'Authz observation order is inconsistent with source/context cleanup before probe resume.' }
+    $report=Get-OneEvent $Events 'h3s_report' @{phase='processes'}
+    Assert-True $report.copied 'Authz child raw report preserved'
+    Assert-Lab ($report.actor -ceq 'standard' -and $report.pid -eq $actor.pid -and $report.source_report -ceq 'nonadmin-processes.ndjson' -and [Array]::IndexOf($Events,$check) -lt [Array]::IndexOf($Events,$report)) 'Authz comparison lacks the measured child report/order.'
+    $path=Join-Path $NativeEvidence 'nonadmin-processes.ndjson'
+    $file=Get-FileEvidence $path 'Authz actual child report' 1048576
+    Assert-Lab ($report.bytes -eq $file.bytes -and $report.sha256 -ceq $file.sha256) 'Authz comparison child report changed after protected parent observation.'
+    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
+    foreach ($row in $child) { Assert-UInt32 $row.pid 'Authz compared child PID';Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'Authz comparison has an unbound child row.' }
+    $thread=Get-OneEvent $child 'scm_thread_token'
+    $threadState=Assert-ScmThreadToken $thread $actor.pid
+    $connection=Get-OneEvent $child 'scm_connect'
+    Assert-Fields $connection @('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed') 'Authz compared actual SCM connect'
+    foreach ($field in @('name_hash_valid','open_attempted')) { Assert-True $connection[$field] "Authz compared SCM.$field" }
+    foreach ($field in @('mask','win32_error')) { Assert-UInt32 $connection[$field] "Authz compared SCM.$field" }
+    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($child,$connection) -eq ([Array]::IndexOf($child,$thread)+1)) 'Authz comparison lacks immediate real SCM call context/target binding.'
+    if ($connection.win32_error -eq 0) { Assert-Lab ($connection.outcome -ceq 'ALLOWED' -and $connection.passed) 'Actual SCM success is inconsistent.' }
+    elseif ($connection.win32_error -eq 5) { Assert-Lab ($connection.outcome -ceq 'DENIED' -and -not $connection.passed) 'Actual SCM denial is inconsistent.' }
+    else { Assert-Lab ($connection.outcome -ceq 'ERROR' -and -not $connection.passed) 'Actual SCM infrastructure failure is inconsistent.' }
+    $comparison='NOT_COMPARABLE_EFFECTIVE_THREAD_TOKEN'
+    if ($threadState -ceq 'CONFIRMED_NO_THREAD_TOKEN') {
+        $comparison=if ($connection.outcome -ceq 'ERROR') { 'ACTUAL_CALL_ERROR' } elseif ($check.outcome -ceq $connection.outcome) { 'AUTHZ_AND_ACTUAL_'+$check.outcome+'_OBSERVED' } else { 'AUTHZ_AND_ACTUAL_RESULTS_DIFFER' }
+    }
+    return [ordered]@{method='AUTHZ_QUERY_ONLY';before_setup=$before;before_processes=$current;descriptor_bytes_unchanged=($before.raw_sha256 -ceq $current.raw_sha256);supported_descriptor=$descriptor;actor=$actor;source_token=$source.record;authz_context=$contextIdentity.record;authentication_id_provenance='SOURCE_TOKEN_STATISTICS';context_multisets_verified=$true;authz_check=$check;legacy_observed_identity_coherent=$true;thread_context=$thread;thread_context_status=$threadState;actual_scm_connect=$connection;raw_child_report=$file;comparison=$comparison;causal_attribution='NOT_ESTABLISHED';promotes_legacy_win32_result=$false}
+}
+
+function Get-LegacyScmCharacterization([object[]]$Events, [string]$NativeEvidence, [long]$ControllerPid,
+    [string]$Nonce, [string]$InstallRoot) {
+    $legacyEvents=@('h3s_scm_descriptor','h3s_scm_descriptor_chunk','h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege','h3s_scm_access_check','h3s_scm_access_privilege')
+    $result=[ordered]@{method='WIN32_ACCESS_CHECK_TOKEN_DUPLICATE';status='INCOMPLETE_OR_INVALID';schema_valid=$false;result_available=$false;validation_passed=$false;failure=$null;raw_records=@($Events | Where-Object { $_.event -cin $legacyEvents });raw_access_check=$null;observations=$null;promotes_authz_result=$false}
+    try {
+        $result.observations=Assert-ScmCharacterization $Events $NativeEvidence $ControllerPid $Nonce $InstallRoot
+        $result.status='VALIDATED_CHARACTERIZATION_ONLY';$result.schema_valid=$true;$result.result_available=$true;$result.validation_passed=$true
+        $result.raw_access_check=$result.observations.access_check
+    }
+    catch {
+        $result.failure=$_.Exception.Message
+        # A coherent failed token open remains an observed input failure, never a Win32 AccessCheck result.
+        try {
+            $access=Get-OneEvent $Events 'h3s_scm_access_check'
+            $result.raw_access_check=$access
+            Assert-DiagnosticFields $access 'event phase pid descriptor_phase sd_sha256 mask generic_read generic_write generic_execute generic_all held_process_pid process_creation_time process_identity_error source_open_error duplicate_error source_query_valid duplicate_query_valid identity_match groups_match privileges_match check_attempted api_success api_error access_status access_error granted_access privilege_count privilege_control privilege_buffer_bytes privilege_set_bytes privilege_set_valid source_close_error duplicate_close_error diagnostic_only valid'
+            $actor=Get-OneEvent $Events 'h3s_token' @{role='standard';phase='processes'}
+            foreach ($field in @('pid','held_process_pid','process_identity_error','source_open_error','mask','generic_read','generic_write','generic_execute','generic_all','privilege_buffer_bytes')) { Assert-UInt32 $access[$field] "legacy SCM.$field" }
+            Assert-LuidText $access.process_creation_time 'legacy held probe creation time'
+            Assert-Hash $access.sd_sha256 'legacy measured descriptor digest'
+            Assert-Lab ($access.phase -ceq 'processes' -and $access.pid -eq $actor.pid -and $access.held_process_pid -eq $actor.pid -and $access.process_identity_error -eq 0 -and $access.source_open_error -gt 0 -and $access.descriptor_phase -ceq 'before_processes' -and $access.mask -eq 1) 'Legacy token-open failure lacks the original held-probe binding.'
+            Assert-Lab ($access.generic_read -eq 131092 -and $access.generic_write -eq 131106 -and $access.generic_execute -eq 131081 -and $access.generic_all -eq 983103 -and $access.privilege_buffer_bytes -eq 8192) 'Legacy query parameters differ.'
+            $descriptor=Get-OneEvent $Events 'h3s_scm_descriptor' @{phase='before_processes'}
+            Assert-Lab ($access.sd_sha256 -ceq $descriptor.sd_sha256 -and $descriptor.probe_pid -eq $actor.pid) 'Legacy failed input references another descriptor/probe.'
+            foreach ($field in @('source_query_valid','duplicate_query_valid','check_attempted','valid')) { Assert-False $access[$field] "legacy SCM.$field" }
+            foreach ($field in @('duplicate_error','identity_match','groups_match','privileges_match','api_success','api_error','access_status','access_error','granted_access','privilege_count','privilege_control','privilege_set_bytes','privilege_set_valid','source_close_error','duplicate_close_error')) { Assert-Lab ($null -eq $access[$field]) "Unattempted legacy operation invented $field." }
+            Assert-Lab (@($Events | Where-Object { $_.event -cin @('h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege','h3s_scm_access_privilege') }).Count -eq 0) 'Failed source-token open cannot have token or AccessCheck output rows.'
+            $result.status='NOT_ATTEMPTED_SOURCE_TOKEN_OPEN_FAILED';$result.schema_valid=$true
+        }
+        catch { $result.failure+='; legacy failed-input validation: '+$_.Exception.Message }
+    }
+    return $result
+}
+
 function Get-ServiceCustodyCharacterization($Native, [string]$NativeEvidence, $ServiceIdentity,
     [object[]]$LogonObservations, [string]$Nonce, [string]$InstallRoot) {
-    $result=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='INCOMPLETE_OR_INVALID';validation_passed=$false;read_only=$true;diagnostic_only=$true;promotes_native_result=$false;production_c0='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';full_r7b1='HOLD';l37='PARKED';source_valid=$false;source_failure=$null;protected_stdout_sha256=$null;native_exit_code=$null;scm=[ordered]@{status='NOT_OBSERVED';validation_passed=$false;failure=$null;raw_records=@();observations=$null};logon_sessions=@()}
+    $result=[ordered]@{schema='continuityos.h3.service-custody-characterization/v2';active_method='AUTHZ_QUERY_ONLY';status='INCOMPLETE_OR_INVALID';validation_passed=$false;read_only=$true;diagnostic_only=$true;promotes_native_result=$false;production_c0='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';full_r7b1='HOLD';l37='PARKED';source_valid=$false;source_failure=$null;protected_stdout_sha256=$null;native_exit_code=$null;scm=[ordered]@{method='AUTHZ_QUERY_ONLY';status='NOT_OBSERVED';validation_passed=$false;failure=$null;raw_records=@();observations=$null};legacy_win32_access_check=$null;logon_sessions=@()}
     $events=@()
     try {
         Assert-Lab ($null -ne $Native -and $Native.termination_verified -and -not $Native.timed_out -and $Native.stderr -ceq '') 'Protected primary output/confirmed exit is unavailable for characterization.'
@@ -997,12 +1175,14 @@ function Get-ServiceCustodyCharacterization($Native, [string]$NativeEvidence, $S
         $layout=Get-OneEvent $events 'h3s_layout'
         Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE)) 'Characterization source belongs to a different invocation.'
         $result.source_valid=$true
-        $result.scm.raw_records=@($events | Where-Object { $_.event -clike 'h3s_scm_*' })
+        $result.scm.raw_records=@($events | Where-Object { $_.event -cin @('h3s_scm_descriptor','h3s_scm_descriptor_chunk','h3s_authz_identity','h3s_authz_group','h3s_authz_privilege','h3s_authz_descriptor','h3s_authz_check') })
     }
     catch { $result.source_failure=$_.Exception.Message }
     if ($result.source_valid) {
+        try { $result.legacy_win32_access_check=Get-LegacyScmCharacterization $events $NativeEvidence $Native.pid $Nonce $InstallRoot }
+        catch { $result.legacy_win32_access_check=[ordered]@{method='WIN32_ACCESS_CHECK_TOKEN_DUPLICATE';status='INCOMPLETE_OR_INVALID';schema_valid=$false;result_available=$false;validation_passed=$false;failure=$_.Exception.Message;promotes_authz_result=$false} }
         try {
-            $result.scm.observations=Assert-ScmCharacterization $events $NativeEvidence $Native.pid $Nonce $InstallRoot
+            $result.scm.observations=Assert-AuthzScmCharacterization $events $NativeEvidence $Native.pid $Nonce $InstallRoot
             $result.scm.status='VALIDATED_CHARACTERIZATION_ONLY';$result.scm.validation_passed=$true
         }
         catch { $result.scm.status='INCOMPLETE_OR_INVALID';$result.scm.failure=$_.Exception.Message }
@@ -1304,7 +1484,7 @@ function Assert-B0Evidence([string]$NativeEvidence, [hashtable]$Targets, $Pin,
 function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog,
     [string]$InstallRoot, [string]$Nonce, $ServerEvidence, $VerifierEvidence,
     $NativeEvidenceBinary, [long]$ExpectedHostPid, [string]$ControllerSid) {
-    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_job_created','h3s_probe_job_membership','h3s_probe_job_retired','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary','h3s_scm_descriptor','h3s_scm_descriptor_chunk','h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege','h3s_scm_access_check','h3s_scm_access_privilege')
+    $allowed=@('h3s_error','h3s_layout','h3s_absence','h3s_names_absent','h3s_account','h3s_image_copy','h3s_private_ui','h3s_profile','h3s_profile_metadata','h3s_profile_cleanup','h3s_pipe_security','h3s_service_config','h3s_service_binding','h3s_service_exit','h3s_child_binding','h3s_token','h3s_token_group','h3s_token_privilege','h3s_file','h3s_ancestor','h3s_process','h3s_report','h3s_log','h3s_control','h3s_probe_job_created','h3s_probe_job_membership','h3s_probe_job_retired','h3s_probe_exit','h3s_wrong_pin','h3s_b0','h3s_cleanup','h3s_summary','h3s_scm_descriptor','h3s_scm_descriptor_chunk','h3s_scm_token','h3s_scm_token_group','h3s_scm_token_privilege','h3s_scm_access_check','h3s_scm_access_privilege','h3s_authz_identity','h3s_authz_group','h3s_authz_privilege','h3s_authz_descriptor','h3s_authz_check')
     $events=@(Read-LabEvents $HostLog $allowed)
     Assert-Lab (@($events | Where-Object { $_.event -ceq 'h3s_error' }).Count -eq 0) 'Native error events require failure review.'
     $layout=Get-OneEvent $events 'h3s_layout'
@@ -1627,7 +1807,7 @@ $serviceProfileIdentity=$null
 $profileDiagnostics=@()
 $logonDiagnostics=@()
 $diagnosticPairs=@()
-$characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='NOT_RUN';validation_passed=$false;promotes_native_result=$false}
+$characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v2';active_method='AUTHZ_QUERY_ONLY';status='NOT_RUN';validation_passed=$false;promotes_native_result=$false}
 $profileDiagnosticsVerified=$false
 $profileDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
 $logonDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
@@ -1726,7 +1906,7 @@ finally {
         $characterization=Get-ServiceCustodyCharacterization $native $nativeEvidence $serviceProfileIdentity $logonDiagnostics $nonce $installRoot
     }
     catch {
-        $characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v1';status='INVALID_OR_UNAVAILABLE';validation_passed=$false;diagnostic_failure=$_.Exception.Message;promotes_native_result=$false}
+        $characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v2';active_method='AUTHZ_QUERY_ONLY';status='INVALID_OR_UNAVAILABLE';validation_passed=$false;diagnostic_failure=$_.Exception.Message;promotes_native_result=$false}
     }
     if ($primaryValidated -and $recoveryValidated) {
         try { Assert-ProfileObservations $profileDiagnostics $serviceProfileIdentity;$profileDiagnosticsVerified=$true }

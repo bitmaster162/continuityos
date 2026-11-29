@@ -9,6 +9,12 @@ candidate `dc5e0c0c5d42e30d0400fceb1ff912253df7ab06`, tree
 `e6b4539f71541b609b1b2286352d9f9f6aa76c56`. Earlier candidate source and sealed
 results retain their own identities. C06 does not revise an earlier manifest.
 
+C07 query-only Authz revision starts from verified clean candidate
+`4fdfed4c63d577d98ecbfd006a060caaa66bd4ba`, tree
+`adfbcca4ac88435940b462ae15c00a6bf214d6a0`. The new method responds to a measured
+token-access prerequisite failure in C06. It retains C06's exact source and
+failed/incomplete results under their original identities.
+
 **Specification: Draft. Implementation/execution status must be established by
 the subsequent exact source commit and Windows receipts. This document is not
 a passing test result. Production C0, full T11/T12, T40 and full R7B1 remain
@@ -310,6 +316,79 @@ full B0, after snapshots, cleanup budgets and complete cleanup remain required
 for runtime PASS. No global SCM DACL, security policy, extra group/privilege,
 fallback service identity, forced hive unload or guessed-path deletion is part
 of this revision.
+
+### C07: query-only Authz contrast after the measured C06 prerequisite failure
+
+[C06 execution](https://github.com/bitmaster162/continuityos/actions/runs/46203357783)
+compiled and ran. Its same-held-process `TOKEN_QUERY` observation succeeded,
+but `OpenProcessToken(TOKEN_QUERY | TOKEN_DUPLICATE)` returned error 5 before
+the offline `DuplicateTokenEx` or `AccessCheck` calls. Those two calls were
+unattempted, not observed denials. The real child SCM call independently
+returned error 5 with no calling-thread token. Both SCM descriptor snapshots
+were identical, with ordinary allow ACEs granting CONNECT to enabled source
+groups; static ACE matching is not a measured access-engine result.
+
+C06 also observed exact `STATUS_NO_SUCH_LOGON_SESSION` for the original bound
+service AuthenticationId after both primary and recovery exits. Subsequent
+exact-SID profile queries in both sequences still reported Loaded=true, and
+profile deletion failed with error 32. These were sequential observations, not
+an atomic snapshot. They contradict the hypothesis that this original LSA
+session remained alive at the query times; another session, the profile holder
+and asynchronous profile-service behavior remain unobserved.
+
+C07 adds a distinct `AUTHZ_QUERY_ONLY` observation against the same held
+suspended process and the actual second SCM descriptor. Open its token with
+exactly `TOKEN_QUERY`, observe source SID, AuthenticationId, SessionId and raw
+groups/privileges, and retain actual held PID/creation binding. The
+[Authz context-from-token API](https://learn.microsoft.com/en-us/windows/win32/api/authz/nf-authz-authzinitializecontextfromtoken)
+documents this access requirement. No extra privilege, token-duplication right,
+new logon, impersonation or child input file is introduced.
+
+Create the Authz resource manager with only `AUTHZ_RM_FLAG_NO_AUDIT`, NULL
+callbacks and no name. This applies only to the in-memory diagnostic resource
+manager; no system audit policy is changed and no SeAuditPrivilege is enabled.
+Create the client context from the exact source token with flags 0. Read back
+the documented UserSid, GroupsSids, RestrictedSids and Privileges classes with
+bounded buffer/count validation and explicit set comparisons. AuthenticationId
+provenance remains the source TokenStatistics. The Authz AuthenticationId,
+Source, All and ServerContext classes are reserved and must not be queried;
+the resource-manager Identifier is not a logon identity. See
+[resource manager parameters](https://learn.microsoft.com/en-us/windows/win32/api/authz/nf-authz-authzinitializeresourcemanager)
+and [context information classes](https://learn.microsoft.com/en-us/windows/win32/api/authz/ne-authz-authz_context_information_class).
+
+The supported diagnostic descriptor contains actual OWNER/GROUP/DACL and
+ordinary allow/deny ACEs with concrete access masks. Unsupported callback,
+object-dependent, conditional or generic-mask semantics leave this method
+incomplete rather than being silently approximated. Preserve the original
+descriptor bytes and SHA-256; do not edit the OS object or substitute a new
+DACL. The source actor remains the measured unrestricted non-AppContainer
+standard user.
+
+Call `AuthzAccessCheck` with flags 0, desired CONNECT mask 1, no audit event,
+principal-self substitution, object-type list, optional descriptors or cached
+results. Allocate one-element reply arrays. A non-NULL cached-result output
+would change the request to MAXIMUM_ALLOWED and is not allowed here. Record
+API success/error independently from reply Error and GrantedAccessMask;
+unattempted or failed API outputs remain null. For this exact request,
+error 0 with granted mask 1 is an observed ALLOWED result, error 5 with granted
+mask 0 is DENIED, and any other combination remains UNKNOWN. See
+[AuthzAccessCheck](https://learn.microsoft.com/en-us/windows/win32/api/authz/nf-authz-authzaccesscheck)
+and [reply semantics](https://learn.microsoft.com/en-us/windows/win32/api/authz/ns-authz-authz_access_reply).
+
+The supplied descriptor does not contain an observed SACL or mandatory label.
+With NO_AUDIT, SACL evaluation is NOT_REQUESTED/null; initialized storage zero
+is not an observation. Free the context, resource manager and query token,
+record each attempted release result, and finish before ResumeThread.
+
+Characterization schema v2 names Authz as the active method and preserves the
+legacy Win32 observer and its raw prerequisite failure separately. A successful
+Authz measurement does not retroactively complete C06's unattempted
+AccessCheck. The actual child SCM call, immediate thread observation and all
+runtime gates remain in force. Full runtime admission still requires the
+ordinary-actor no-thread-token condition, all 85 fixed checks, full B0, final
+snapshots and complete cleanup. Authz ALLOWED with real SCM DENIED would record
+a bounded disagreement between the offline engine and the real call; it would
+not identify the actual server/RPC/mandatory-policy cause or repair the profile.
 
 Normal cleanup runs on every native path. A separate bounded `--cleanup-owned`
 mode lets PowerShell finally reconcile a controller failure using the protected

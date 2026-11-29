@@ -1,6 +1,7 @@
 /* Disposable Windows2022 controller. No production or owner-machine authority. */
 #include "h3_service_custody.h"
 #include <aclapi.h>
+#include <authz.h>
 #include <sddl.h>
 #include <lm.h>
 #include <userenv.h>
@@ -47,6 +48,15 @@ typedef struct ScmTokenObservation {
     int valid;
 } ScmTokenObservation;
 
+typedef struct AuthzIdentityObservation {
+    TOKEN_USER *user;
+    TOKEN_GROUPS *groups, *restricted;
+    TOKEN_PRIVILEGES *privileges;
+    TOKEN_STATISTICS statistics;
+    DWORD user_bytes, group_bytes, restricted_bytes, privilege_bytes, session;
+    int valid;
+} AuthzIdentityObservation;
+
 typedef struct Host {
     H3sLedger ledger;
     wchar_t ledger_path[H3S_PATH_CHARS], bin[H3S_PATH_CHARS], data[H3S_PATH_CHARS];
@@ -64,6 +74,9 @@ typedef struct Host {
     BYTE service_security[32], service_config[32], scm_before[32];
     ULONGLONG start, cleanup_deadline;
     DWORD reports, controls, ancestors, probes_passed, job_sequence;
+    DWORD authz_actor_pid, authz_actor_session;
+    LUID authz_actor_authentication_id;
+    int authz_actor_observed;
     int root_created, control_created, ledger_written, ui_restored, child_cleanup_failed, probe_child_exited, scm_before_valid;
 } Host;
 
@@ -170,6 +183,11 @@ static int observe_token(HANDLE process, const char *role, const char *phase, in
             && restricted->GroupCount == 0 && !IsTokenRestricted(token) && only_change && privileges->PrivilegeCount == 1;
     }
     if (valid && observed_session != NULL) *observed_session = session;
+    if (valid && policy == 1) {
+        host.authz_actor_pid = GetProcessId(process); host.authz_actor_session = session;
+        host.authz_actor_authentication_id = statistics.AuthenticationId;
+        host.authz_actor_observed = host.authz_actor_pid != 0;
+    }
     h3s_emit("{\"event\":\"h3s_token\",\"role\":\"%s\",\"phase\":\"%s\",\"pid\":%lu,"
         "\"user_sid\":\"%S\",\"user_sid_sha256\":\"%s\",\"primary\":%s,\"appcontainer\":%lu,"
         "\"integrity_rid\":%lu,\"elevated\":%lu,\"elevation_type\":%u,\"restricted_count\":%lu,"
@@ -557,12 +575,355 @@ static void observe_scm_before_setup(void)
     SetLastError(saved_error);
 }
 
+/* Authz consumes a QUERY-only source token. It is a separate diagnostic engine;
+ * the original Win32 AccessCheck attempt and its evidence above are unchanged. */
+static int authz_sid_in_buffer(const void *buffer, DWORD bytes, PSID sid)
+{
+    ULONG_PTR begin = (ULONG_PTR)buffer, address = (ULONG_PTR)sid;
+    DWORD offset, sid_bytes;
+    BYTE count;
+    if (buffer == NULL || sid == NULL || address < begin || address - begin > bytes) return 0;
+    offset = (DWORD)(address - begin);
+    if (bytes - offset < 8u) return 0;
+    count = ((const BYTE *)sid)[1];
+    if (count > SID_MAX_SUB_AUTHORITIES) return 0;
+    sid_bytes = 8u + 4u * count;
+    return sid_bytes <= bytes - offset && IsValidSid(sid) && GetLengthSid(sid) == sid_bytes;
+}
+
+static int authz_groups_valid(const TOKEN_GROUPS *groups, DWORD bytes)
+{
+    DWORD index;
+    if (groups == NULL || bytes < sizeof(DWORD) || groups->GroupCount > 1024u) return 0;
+    if (groups->GroupCount == 0) return 1;
+    if (bytes < (DWORD)FIELD_OFFSET(TOKEN_GROUPS, Groups) + groups->GroupCount * sizeof(SID_AND_ATTRIBUTES)) return 0;
+    for (index = 0; index < groups->GroupCount; ++index)
+        if (!authz_sid_in_buffer(groups, bytes, groups->Groups[index].Sid)) return 0;
+    return 1;
+}
+
+static int authz_privileges_valid(const TOKEN_PRIVILEGES *privileges, DWORD bytes)
+{
+    return privileges != NULL && bytes >= sizeof(DWORD) && privileges->PrivilegeCount <= 128u
+        && bytes >= (DWORD)FIELD_OFFSET(TOKEN_PRIVILEGES, Privileges) + privileges->PrivilegeCount * sizeof(LUID_AND_ATTRIBUTES);
+}
+
+static void *authz_identity_data(HANDLE token, AUTHZ_CLIENT_CONTEXT_HANDLE context,
+    TOKEN_INFORMATION_CLASS token_kind, AUTHZ_CONTEXT_INFORMATION_CLASS context_kind, DWORD *length, DWORD *error)
+{
+    DWORD needed = 0, actual = 0, immediate;
+    void *data;
+    BOOL queried;
+    if (context != NULL) queried = AuthzGetInformationFromContext(context, context_kind, 0, &needed, NULL);
+    else queried = GetTokenInformation(token, token_kind, NULL, 0, &needed);
+    immediate = queried ? ERROR_SUCCESS : GetLastError();
+    if (queried || immediate != ERROR_INSUFFICIENT_BUFFER) { *error = immediate != 0 ? immediate : ERROR_INVALID_DATA; return NULL; }
+    if (needed == 0 || needed > H3S_REPORT_LIMIT) { *error = ERROR_INVALID_DATA; return NULL; }
+    data = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, needed);
+    if (data == NULL) { *error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (context != NULL) queried = AuthzGetInformationFromContext(context, context_kind, needed, &actual, data);
+    else queried = GetTokenInformation(token, token_kind, data, needed, &actual);
+    immediate = queried ? ERROR_SUCCESS : GetLastError();
+    if (!queried || actual == 0 || actual > needed) {
+        *error = queried ? ERROR_INVALID_DATA : immediate;
+        HeapFree(GetProcessHeap(), 0, data); return NULL;
+    }
+    *length = actual; *error = ERROR_SUCCESS;
+    return data;
+}
+
+static int emit_authz_groups(DWORD pid, const char *origin, const char *set, const TOKEN_GROUPS *groups, DWORD *error)
+{
+    DWORD index;
+    for (index = 0; index < groups->GroupCount; ++index) {
+        LPWSTR text = NULL;
+        if (!ConvertSidToStringSidW(groups->Groups[index].Sid, &text)) { *error = GetLastError(); return 0; }
+        h3s_emit("{\"event\":\"h3s_authz_group\",\"method\":\"AUTHZ_QUERY_ONLY\",\"phase\":\"processes\",\"pid\":%lu,"
+            "\"origin\":\"%s\",\"set\":\"%s\",\"index\":%lu,\"sid\":\"%S\",\"attributes\":%lu}\n",
+            pid, origin, set, index, text, groups->Groups[index].Attributes);
+        LocalFree(text);
+    }
+    return 1;
+}
+
+static void observe_authz_identity(HANDLE token, AUTHZ_CLIENT_CONTEXT_HANDLE context, DWORD pid,
+    const char *origin, AuthzIdentityObservation *observation)
+{
+    DWORD error = ERROR_SUCCESS, length = 0, index;
+    LPWSTR user_text = NULL;
+    BYTE digest[32];
+    char user_json[256] = "null", digest_json[68] = "null", hex[65], attributes_json[32], groups_json[32];
+    char restricted_json[32], privileges_json[32], kind_json[32], session_json[32], auth_json[32], token_json[32], modified_json[32];
+    const char *stage = "USER";
+    ZeroMemory(observation, sizeof(*observation));
+    observation->user = authz_identity_data(token, context, TokenUser, AuthzContextInfoUserSid, &observation->user_bytes, &error);
+    if (observation->user == NULL) goto done;
+    stage = "GROUPS";
+    observation->groups = authz_identity_data(token, context, TokenGroups, AuthzContextInfoGroupsSids, &observation->group_bytes, &error);
+    if (observation->groups == NULL) goto done;
+    stage = "RESTRICTED";
+    observation->restricted = authz_identity_data(token, context, TokenRestrictedSids, AuthzContextInfoRestrictedSids,
+        &observation->restricted_bytes, &error);
+    if (observation->restricted == NULL) goto done;
+    stage = "PRIVILEGES";
+    observation->privileges = authz_identity_data(token, context, TokenPrivileges, AuthzContextInfoPrivileges,
+        &observation->privilege_bytes, &error);
+    if (observation->privileges == NULL) goto done;
+    if (context == NULL) {
+        stage = "STATISTICS";
+        if (!GetTokenInformation(token, TokenStatistics, &observation->statistics, sizeof(observation->statistics), &length)) {
+            error = GetLastError(); goto done;
+        }
+        if (length != sizeof(observation->statistics)) { stage = "STATISTICS_LENGTH"; error = ERROR_INVALID_DATA; goto done; }
+        stage = "SESSION";
+        if (!GetTokenInformation(token, TokenSessionId, &observation->session, sizeof(observation->session), &length)) {
+            error = GetLastError(); goto done;
+        }
+        if (length != sizeof(observation->session)) { stage = "SESSION_LENGTH"; error = ERROR_INVALID_DATA; goto done; }
+    }
+    stage = "LAYOUT";
+    if (observation->user_bytes < sizeof(TOKEN_USER)
+            || !authz_sid_in_buffer(observation->user, observation->user_bytes, observation->user->User.Sid)
+            || !authz_groups_valid(observation->groups, observation->group_bytes)
+            || !authz_groups_valid(observation->restricted, observation->restricted_bytes)
+            || !authz_privileges_valid(observation->privileges, observation->privilege_bytes)
+            || (context == NULL && (observation->statistics.GroupCount != observation->groups->GroupCount
+                || observation->statistics.PrivilegeCount != observation->privileges->PrivilegeCount))) {
+        error = ERROR_INVALID_DATA; goto done;
+    }
+    stage = "USER_TEXT";
+    if (!ConvertSidToStringSidW(observation->user->User.Sid, &user_text)) { error = GetLastError(); goto done; }
+    stage = "USER_HASH";
+    if (!h3s_json_wide(user_text, user_json, sizeof(user_json))
+            || !lab_sha256(observation->user->User.Sid, GetLengthSid(observation->user->User.Sid), digest)) {
+        error = ERROR_INVALID_DATA; goto done;
+    }
+    lab_hex(digest, sizeof(digest), hex);
+    (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", hex);
+    stage = "GROUP_ROWS";
+    if (!emit_authz_groups(pid, origin, "normal", observation->groups, &error)) goto done;
+    stage = "RESTRICTED_ROWS";
+    if (!emit_authz_groups(pid, origin, "restricted", observation->restricted, &error)) goto done;
+    stage = "PRIVILEGE_ROWS";
+    for (index = 0; index < observation->privileges->PrivilegeCount; ++index) {
+        LUID_AND_ATTRIBUTES *privilege = &observation->privileges->Privileges[index];
+        wchar_t name[128];
+        DWORD count = ARRAYSIZE(name);
+        if (!LookupPrivilegeNameW(NULL, &privilege->Luid, name, &count)) { error = GetLastError(); goto done; }
+        h3s_emit("{\"event\":\"h3s_authz_privilege\",\"method\":\"AUTHZ_QUERY_ONLY\",\"phase\":\"processes\",\"pid\":%lu,"
+            "\"origin\":\"%s\",\"index\":%lu,\"luid\":\"%08lx:%08lx\",\"name\":\"%S\",\"attributes\":%lu}\n",
+            pid, origin, index, (DWORD)privilege->Luid.HighPart, privilege->Luid.LowPart, name, privilege->Attributes);
+    }
+    stage = "COMPLETE"; observation->valid = 1;
+done:
+    diagnostic_dword(attributes_json, observation->valid ? observation->user->User.Attributes : 0, observation->valid);
+    diagnostic_dword(groups_json, observation->valid ? observation->groups->GroupCount : 0, observation->valid);
+    diagnostic_dword(restricted_json, observation->valid ? observation->restricted->GroupCount : 0, observation->valid);
+    diagnostic_dword(privileges_json, observation->valid ? observation->privileges->PrivilegeCount : 0, observation->valid);
+    diagnostic_dword(kind_json, (DWORD)observation->statistics.TokenType, observation->valid && context == NULL);
+    diagnostic_dword(session_json, observation->session, observation->valid && context == NULL);
+    scm_luid_json(auth_json, observation->statistics.AuthenticationId, observation->valid && context == NULL);
+    scm_luid_json(token_json, observation->statistics.TokenId, observation->valid && context == NULL);
+    scm_luid_json(modified_json, observation->statistics.ModifiedId, observation->valid && context == NULL);
+    h3s_emit("{\"event\":\"h3s_authz_identity\",\"method\":\"AUTHZ_QUERY_ONLY\",\"phase\":\"processes\",\"pid\":%lu,"
+        "\"origin\":\"%s\",\"stage\":\"%s\",\"error\":%lu,\"user_sid\":%s,\"user_sid_sha256\":%s,\"user_attributes\":%s,"
+        "\"group_count\":%s,\"restricted_count\":%s,\"privilege_count\":%s,\"token_type\":%s,\"session_id\":%s,"
+        "\"authentication_id\":%s,\"token_id\":%s,\"modified_id\":%s,\"valid\":%s}\n", pid, origin, stage, error,
+        observation->valid ? user_json : "null", observation->valid ? digest_json : "null", attributes_json,
+        groups_json, restricted_json, privileges_json, kind_json, session_json, auth_json, token_json, modified_json, h3s_bool(observation->valid));
+    if (user_text != NULL) LocalFree(user_text);
+}
+
+static void release_authz_identity(AuthzIdentityObservation *observation)
+{
+    if (observation->user != NULL) HeapFree(GetProcessHeap(), 0, observation->user);
+    if (observation->groups != NULL) HeapFree(GetProcessHeap(), 0, observation->groups);
+    if (observation->restricted != NULL) HeapFree(GetProcessHeap(), 0, observation->restricted);
+    if (observation->privileges != NULL) HeapFree(GetProcessHeap(), 0, observation->privileges);
+}
+
+static int authz_descriptor_supported(DWORD pid, const ScmDescriptorObservation *observation)
+{
+    PACL dacl = NULL;
+    BOOL present = FALSE, defaulted = FALSE;
+    DWORD error = ERROR_SUCCESS, index, unsupported_ace = 0, unsupported_flags = 0, unsupported_mask = 0, unsupported_sid = 0;
+    int count_observed = 0, scanned = 0, compatible = 0;
+    char digest_json[68] = "null", hex[65], count_json[32], ace_json[32], flags_json[32], mask_json[32], sid_json[32];
+    const char *reason = "DESCRIPTOR_UNAVAILABLE";
+    if (observation->observed) {
+        lab_hex(observation->digest, sizeof(observation->digest), hex);
+        (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", hex);
+    }
+    if (!observation->valid) { error = ERROR_INVALID_SECURITY_DESCR; goto done; }
+    if (!GetSecurityDescriptorDacl(observation->data, &present, &dacl, &defaulted)) {
+        error = GetLastError(); reason = "DACL_QUERY_FAILED"; goto done;
+    }
+    if (!present || dacl == NULL) { error = ERROR_NOT_SUPPORTED; reason = "DACL_UNAVAILABLE"; goto done; }
+    if (!IsValidAcl(dacl)) { error = ERROR_INVALID_ACL; reason = "INVALID_ACL"; goto done; }
+    count_observed = 1;
+    for (index = 0; index < dacl->AceCount; ++index) {
+        ACE_HEADER *header = NULL;
+        ACCESS_ALLOWED_ACE *ace;
+        PSID sid;
+        LPWSTR sid_text = NULL;
+        if (!GetAce(dacl, index, (void **)&header)) { error = GetLastError(); reason = "ACE_QUERY_FAILED"; goto done; }
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE && header->AceType != ACCESS_DENIED_ACE_TYPE) {
+            ++unsupported_ace; continue;
+        }
+        if (header->AceSize < 16u) { error = ERROR_INVALID_ACL; reason = "INVALID_ACE"; goto done; }
+        ace = (ACCESS_ALLOWED_ACE *)header; sid = (BYTE *)ace + 8u;
+        if (!authz_sid_in_buffer(ace, header->AceSize, sid) || header->AceSize != 8u + GetLengthSid(sid)) {
+            error = ERROR_INVALID_ACL; reason = "INVALID_ACE"; goto done;
+        }
+        if (header->AceFlags != 0) ++unsupported_flags;
+        if ((ace->Mask & ~(DWORD)SC_MANAGER_ALL_ACCESS) != 0) ++unsupported_mask;
+        if (!ConvertSidToStringSidW(sid, &sid_text)) { error = GetLastError(); reason = "ACE_SID_TEXT_FAILED"; goto done; }
+        if (wcscmp(sid_text, L"S-1-5-10") == 0 || wcscmp(sid_text, L"S-1-3-4") == 0) ++unsupported_sid;
+        LocalFree(sid_text);
+    }
+    scanned = 1;
+    compatible = unsupported_ace == 0 && unsupported_flags == 0 && unsupported_mask == 0 && unsupported_sid == 0;
+    reason = compatible ? "SIMPLE_DACL_SUPPORTED" : "UNSUPPORTED_ACE_SEMANTICS";
+    error = compatible ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED;
+done:
+    diagnostic_dword(count_json, count_observed ? (DWORD)dacl->AceCount : 0, count_observed);
+    diagnostic_dword(ace_json, unsupported_ace, scanned);
+    diagnostic_dword(flags_json, unsupported_flags, scanned);
+    diagnostic_dword(mask_json, unsupported_mask, scanned);
+    diagnostic_dword(sid_json, unsupported_sid, scanned);
+    h3s_emit("{\"event\":\"h3s_authz_descriptor\",\"method\":\"AUTHZ_QUERY_ONLY\",\"phase\":\"processes\",\"pid\":%lu,"
+        "\"sd_sha256\":%s,\"compatible\":%s,\"reason\":\"%s\",\"ace_count\":%s,\"unsupported_ace_count\":%s,"
+        "\"unsupported_flags_count\":%s,\"unsupported_mask_count\":%s,\"unsupported_sid_count\":%s,"
+        "\"validation_error\":%lu,\"diagnostic_only\":true}\n", pid, digest_json, h3s_bool(compatible), reason,
+        count_json, ace_json, flags_json, mask_json, sid_json, error);
+    return compatible;
+}
+
+static void observe_authz_access(HANDLE process, DWORD pid, const ScmDescriptorObservation *descriptor_observation)
+{
+    HANDLE token = NULL;
+    AUTHZ_RESOURCE_MANAGER_HANDLE manager = NULL;
+    AUTHZ_CLIENT_CONTEXT_HANDLE context = NULL;
+    AuthzIdentityObservation source_observation, context_observation;
+    AUTHZ_ACCESS_REQUEST request;
+    AUTHZ_ACCESS_REPLY reply;
+    LUID identifier = {0, 0};
+    FILETIME creation, exit_time, kernel_time, user_time;
+    DWORD saved_error = GetLastError(), held_pid, identity_error = ERROR_SUCCESS, open_error;
+    DWORD manager_error = ERROR_SUCCESS, context_error = ERROR_SUCCESS, api_error = ERROR_SUCCESS;
+    DWORD granted = 0, reply_error = 0, sacl_storage = 0;
+    DWORD context_free_error = 0, manager_free_error = 0, token_close_error = 0;
+    BOOL api_success = FALSE, context_free_success = FALSE, manager_free_success = FALSE, token_close_success = FALSE;
+    int process_observed = 0, descriptor_compatible, manager_attempted = 0, context_attempted = 0, source_actor_match = 0;
+    int compared = 0, user_match = 0, groups_match = 0, restricted_match = 0, privileges_match = 0, check_attempted = 0;
+    int context_free_attempted = 0, manager_free_attempted = 0, token_close_attempted = 0, complete;
+    char held_pid_json[32], creation_json[32] = "null", digest_json[68] = "null", hex[65];
+    char manager_error_json[32], context_error_json[32], api_error_json[32], reply_error_json[32], granted_json[32];
+    char context_free_json[32], manager_free_json[32], token_close_json[32];
+    const char *outcome = "UNKNOWN";
+    ZeroMemory(&source_observation, sizeof(source_observation));
+    ZeroMemory(&context_observation, sizeof(context_observation));
+    ZeroMemory(&request, sizeof(request)); ZeroMemory(&reply, sizeof(reply));
+    request.DesiredAccess = SC_MANAGER_CONNECT;
+    reply.ResultListLength = 1; reply.GrantedAccessMask = &granted; reply.SaclEvaluationResults = &sacl_storage; reply.Error = &reply_error;
+    held_pid = GetProcessId(process);
+    if (held_pid == 0) identity_error = GetLastError();
+    else if (!GetProcessTimes(process, &creation, &exit_time, &kernel_time, &user_time)) identity_error = GetLastError();
+    else {
+        process_observed = 1;
+        (void)StringCchPrintfA(creation_json, ARRAYSIZE(creation_json), "\"%08lx:%08lx\"", creation.dwHighDateTime, creation.dwLowDateTime);
+    }
+    diagnostic_dword(held_pid_json, held_pid, held_pid != 0);
+    if (descriptor_observation->observed) {
+        lab_hex(descriptor_observation->digest, sizeof(descriptor_observation->digest), hex);
+        (void)StringCchPrintfA(digest_json, ARRAYSIZE(digest_json), "\"%s\"", hex);
+    }
+    descriptor_compatible = authz_descriptor_supported(pid, descriptor_observation);
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) { open_error = GetLastError(); goto done; }
+    open_error = ERROR_SUCCESS;
+    observe_authz_identity(token, NULL, pid, "source_token", &source_observation);
+    if (source_observation.valid) source_actor_match = host.authz_actor_observed && host.authz_actor_pid == pid
+        && source_observation.statistics.TokenType == TokenPrimary
+        && EqualSid(source_observation.user->User.Sid, host.ledger.user_sid)
+        && source_observation.session == host.authz_actor_session
+        && same_luid(source_observation.statistics.AuthenticationId, host.authz_actor_authentication_id);
+    if (!process_observed || held_pid != pid || !source_actor_match) goto done;
+    manager_attempted = 1;
+    if (!AuthzInitializeResourceManager(AUTHZ_RM_FLAG_NO_AUDIT, NULL, NULL, NULL, NULL, &manager)) {
+        manager_error = GetLastError(); goto done;
+    }
+    context_attempted = 1;
+    if (!AuthzInitializeContextFromToken(0, token, manager, NULL, identifier, NULL, &context)) {
+        context_error = GetLastError(); goto done;
+    }
+    observe_authz_identity(NULL, context, pid, "authz_context", &context_observation);
+    if (source_observation.valid && context_observation.valid) {
+        compared = 1;
+        user_match = EqualSid(source_observation.user->User.Sid, context_observation.user->User.Sid)
+            && source_observation.user->User.Attributes == context_observation.user->User.Attributes;
+        groups_match = scm_groups_equal(source_observation.groups, context_observation.groups);
+        restricted_match = scm_groups_equal(source_observation.restricted, context_observation.restricted);
+        privileges_match = scm_privileges_equal(source_observation.privileges, context_observation.privileges);
+    }
+    if (!descriptor_compatible || !compared || !user_match || !groups_match || !restricted_match || !privileges_match) goto done;
+    check_attempted = 1;
+    api_success = AuthzAccessCheck(0, context, &request, NULL, descriptor_observation->data, NULL, 0, &reply, NULL);
+    api_error = api_success ? ERROR_SUCCESS : GetLastError();
+    if (api_success && reply_error == ERROR_SUCCESS && granted == SC_MANAGER_CONNECT) outcome = "ALLOWED";
+    else if (api_success && reply_error == ERROR_ACCESS_DENIED && granted == 0) outcome = "DENIED";
+done:
+    if (context != NULL) {
+        context_free_attempted = 1; context_free_success = AuthzFreeContext(context);
+        context_free_error = context_free_success ? ERROR_SUCCESS : GetLastError();
+    }
+    if (manager != NULL) {
+        manager_free_attempted = 1; manager_free_success = AuthzFreeResourceManager(manager);
+        manager_free_error = manager_free_success ? ERROR_SUCCESS : GetLastError();
+    }
+    if (token != NULL) {
+        token_close_attempted = 1; token_close_success = CloseHandle(token);
+        token_close_error = token_close_success ? ERROR_SUCCESS : GetLastError();
+    }
+    complete = process_observed && held_pid == pid && descriptor_compatible && source_actor_match && compared
+        && user_match && groups_match && restricted_match && privileges_match && check_attempted && api_success
+        && strcmp(outcome, "UNKNOWN") != 0 && context_free_success && manager_free_success && token_close_success;
+    diagnostic_dword(manager_error_json, manager_error, manager_attempted);
+    diagnostic_dword(context_error_json, context_error, context_attempted);
+    diagnostic_dword(api_error_json, api_error, check_attempted);
+    diagnostic_dword(reply_error_json, reply_error, check_attempted && api_success);
+    diagnostic_dword(granted_json, granted, check_attempted && api_success);
+    diagnostic_dword(context_free_json, context_free_error, context_free_attempted);
+    diagnostic_dword(manager_free_json, manager_free_error, manager_free_attempted);
+    diagnostic_dword(token_close_json, token_close_error, token_close_attempted);
+    h3s_emit("{\"event\":\"h3s_authz_check\",\"method\":\"AUTHZ_QUERY_ONLY\",\"phase\":\"processes\",\"pid\":%lu,"
+        "\"held_process_pid\":%s,\"process_creation_time\":%s,\"process_identity_error\":%lu,\"sd_sha256\":%s,"
+        "\"descriptor_compatible\":%s,\"source_open_access\":%lu,\"source_open_error\":%lu,\"source_query_valid\":%s,\"source_actor_match\":%s,"
+        "\"resource_manager_flags\":%lu,\"resource_manager_error\":%s,\"context_flags\":0,\"context_error\":%s,\"context_query_valid\":%s,"
+        "\"user_match\":%s,\"groups_match\":%s,\"restricted_match\":%s,\"privileges_match\":%s,\"request_flags\":0,\"desired_access\":%lu,"
+        "\"reply_length\":1,\"cache_requested\":false,\"audit_requested\":false,\"callbacks_configured\":false,\"check_attempted\":%s,"
+        "\"api_success\":%s,\"api_error\":%s,\"reply_error\":%s,\"granted_access\":%s,\"outcome\":\"%s\","
+        "\"sacl_evaluation\":\"NOT_REQUESTED\",\"sacl_evaluation_result\":null,\"context_free_success\":%s,\"context_free_error\":%s,"
+        "\"resource_manager_free_success\":%s,\"resource_manager_free_error\":%s,\"source_close_success\":%s,\"source_close_error\":%s,"
+        "\"diagnostic_only\":true,\"valid\":%s}\n", pid, held_pid_json, creation_json, identity_error, digest_json,
+        h3s_bool(descriptor_compatible), (DWORD)TOKEN_QUERY, open_error, h3s_bool(source_observation.valid),
+        source_observation.valid ? h3s_bool(source_actor_match) : "null", (DWORD)AUTHZ_RM_FLAG_NO_AUDIT, manager_error_json,
+        context_error_json, h3s_bool(context_observation.valid), compared ? h3s_bool(user_match) : "null",
+        compared ? h3s_bool(groups_match) : "null", compared ? h3s_bool(restricted_match) : "null", compared ? h3s_bool(privileges_match) : "null",
+        (DWORD)SC_MANAGER_CONNECT, h3s_bool(check_attempted), check_attempted ? h3s_bool(api_success) : "null", api_error_json,
+        reply_error_json, granted_json, outcome, context_free_attempted ? h3s_bool(context_free_success) : "null", context_free_json,
+        manager_free_attempted ? h3s_bool(manager_free_success) : "null", manager_free_json,
+        token_close_attempted ? h3s_bool(token_close_success) : "null", token_close_json, h3s_bool(complete));
+    release_authz_identity(&source_observation); release_authz_identity(&context_observation);
+    SetLastError(saved_error);
+}
+
 static void observe_scm_before_processes(HANDLE process, DWORD pid)
 {
     ScmDescriptorObservation observation;
     DWORD saved_error = GetLastError();
     observe_scm_descriptor("before_processes", pid, &observation);
     observe_scm_access(process, pid, &observation);
+    observe_authz_access(process, pid, &observation);
     if (observation.data != NULL) HeapFree(GetProcessHeap(), 0, observation.data);
     SetLastError(saved_error);
 }
@@ -1177,7 +1538,7 @@ static int probe_phase(const char *phase)
         SetLastError(ERROR_INVALID_STATE); return 0;
     }
     ZeroMemory(process, sizeof(*process)); ZeroMemory(&exit, sizeof(exit)); ZeroMemory(&startup, sizeof(startup));
-    host.probe_phase = phase; host.probe_child_exited = 0;
+    host.probe_phase = phase; host.probe_child_exited = 0; host.authz_actor_observed = 0;
     startup.cb = sizeof(startup); startup.lpDesktop = host.desktop_name;
     if (!remaining(1) || FAILED(StringCchPrintfW(phase_w, ARRAYSIZE(phase_w), L"%S", phase))
             || FAILED(StringCchPrintfW(report_name, ARRAYSIZE(report_name), L"nonadmin-%S.ndjson", phase))
