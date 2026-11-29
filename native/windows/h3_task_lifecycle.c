@@ -21,6 +21,8 @@
 #define ACTIVE_MS 45000ULL
 #define HARD_MS 55000u
 #define KILL_EXIT 49440u
+#define ENTRY_MARKER_EXIT 49473u
+#define ENTRY_WAIT_MS 6000u
 #define DATA_BYTES 32u
 #define FRAME_BYTES 336u
 
@@ -81,7 +83,9 @@ typedef struct Host {
     BYTE nonce[16], image_digest[32];
     char source[41], case_name[16];
     int root_created;
+    int entry_probe;
     unsigned int initial_probes, peer_probes;
+    unsigned int entry_observations, marker_count;
 } Host;
 
 static Host host;
@@ -838,6 +842,55 @@ static void failure_snapshot(const Task *task)
     fflush(stderr);
 }
 
+static int observe_entry(const Task *task)
+{
+    DWORD effective_wait = remaining(ENTRY_WAIT_MS), wait_result, wait_error;
+    DWORD exit_code = 0, exit_error, times_error;
+    FILETIME creation, exit_time, kernel, user;
+    BOOL exit_ok, times_ok;
+    ULONGLONG started = GetTickCount64(), elapsed;
+    char image_hash[65];
+    int bound, matches, valid, marker;
+    /* These are the original handles retained from suspended launch. Neither
+     * an early A exit nor a failed query may skip the separate B observation. */
+    wait_result = WaitForSingleObject(task->pi.hProcess, effective_wait);
+    wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    exit_ok = GetExitCodeProcess(task->pi.hProcess, &exit_code);
+    exit_error = exit_ok ? ERROR_SUCCESS : GetLastError();
+    ZeroMemory(&creation, sizeof(creation));
+    times_ok = GetProcessTimes(task->pi.hProcess, &creation, &exit_time, &kernel, &user);
+    times_error = times_ok ? ERROR_SUCCESS : GetLastError();
+    elapsed = GetTickCount64() - started;
+    bound = task->process_created && task->pi.hProcess != NULL && task->pi.dwProcessId != 0
+        && (task->creation.dwHighDateTime != 0 || task->creation.dwLowDateTime != 0);
+    matches = times_ok && bound && CompareFileTime(&creation, &task->creation) == 0;
+    valid = effective_wait > 0 && bound && matches && exit_ok && times_ok
+        && (wait_result == WAIT_OBJECT_0 || wait_result == WAIT_TIMEOUT);
+    /* A timeout followed by a late marker exit is still a negative observation:
+     * the original wait, identity, and successful queries must all agree. */
+    marker = valid && wait_result == WAIT_OBJECT_0 && exit_code == ENTRY_MARKER_EXIT;
+    hex(host.image_digest, 32, image_hash);
+    event("entry_observation");
+    printf(",\"task\":\"%s\",\"pid\":%lu,\"image_sha256\":\"%s\","
+        "\"wait_budget_ms\":%lu,\"effective_wait_ms\":%lu,\"wait_result\":%lu,"
+        "\"wait_error_valid\":%s,\"wait_error\":%lu,\"exit_query_ok\":%s,"
+        "\"exit_code\":%lu,\"exit_code_hex\":\"%08lx\",\"exit_query_error\":%lu,"
+        "\"creation_bound\":%s,\"bound_creation_filetime\":\"%08lx%08lx\","
+        "\"times_query_ok\":%s,\"observed_creation_filetime\":\"%08lx%08lx\","
+        "\"creation_matches\":%s,\"times_query_error\":%lu,\"pre_termination\":true,"
+        "\"marker_observed\":%s,\"observation_elapsed_ms\":%llu",
+        task_name(task->index), task->pi.dwProcessId, image_hash,
+        (DWORD)ENTRY_WAIT_MS, effective_wait, wait_result, jb(wait_result == WAIT_FAILED), wait_error,
+        jb(exit_ok), exit_code, exit_code, exit_error, jb(bound),
+        task->creation.dwHighDateTime, task->creation.dwLowDateTime,
+        jb(times_ok), creation.dwHighDateTime, creation.dwLowDateTime,
+        jb(matches), times_error, jb(marker), elapsed);
+    end_event();
+    ++host.entry_observations;
+    if (marker) ++host.marker_count;
+    return valid;
+}
+
 static int observe_process(Task *task, const char *phase, int establish)
 {
     Token token;
@@ -925,8 +978,9 @@ static int launch(Task *task)
     DWORD code = ERROR_INVALID_DATA;
     ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&security, sizeof(security));
     startup.StartupInfo.cb = sizeof(startup);
-    if (FAILED(StringCchPrintfW(command, ARRAYSIZE(command), L"\"%s\" --worker %s \"%s\" %s",
-            host.copied_image, task_wname(task->index), host.root, host.nonce_text))
+    if (FAILED(StringCchPrintfW(command, ARRAYSIZE(command), L"\"%s\" %s %s \"%s\" %s",
+            host.copied_image, host.entry_probe ? L"--entry-marker" : L"--worker",
+            task_wname(task->index), host.root, host.nonce_text))
             || !make_environment(environment, ARRAYSIZE(environment), task)) goto done;
     (void)InitializeProcThreadAttributeList(NULL, 2, 0, &attribute_size);
     if (attribute_size == 0 || attribute_size > 65536 || GetLastError() != ERROR_INSUFFICIENT_BUFFER) goto done;
@@ -1400,11 +1454,13 @@ static int run_lab(int argc, wchar_t **argv)
     int ok = 0, root_absent = 0, all_clean = 0, root_removed = 0, watchdog_closed = 0;
     const char *failure = "ARGUMENTS_OR_ENVIRONMENT";
     ZeroMemory(&host, sizeof(host));
+    host.entry_probe = argc > 1 && wcscmp(argv[1], L"--entry-lab") == 0;
     host.start = GetTickCount64();
     host.tasks[0].index = 0; host.tasks[1].index = 1;
     if (argc != 6 || !absolute(argv[2], host.root) || !absolute(argv[3], host.evidence)
             || !parse_hex(argv[5], 20, source_bytes)
-            || !(wcscmp(argv[4], L"normal") == 0 || wcscmp(argv[4], L"cancelled") == 0 || wcscmp(argv[4], L"killed") == 0)) goto done;
+            || !(host.entry_probe ? wcscmp(argv[4], L"entry") == 0
+                : wcscmp(argv[4], L"normal") == 0 || wcscmp(argv[4], L"cancelled") == 0 || wcscmp(argv[4], L"killed") == 0)) goto done;
     if (GetEnvironmentVariableW(L"GITHUB_ACTIONS", flag, ARRAYSIZE(flag)) != 4 || wcscmp(flag, L"true") != 0
             || GetEnvironmentVariableW(L"RUNNER_ENVIRONMENT", flag, ARRAYSIZE(flag)) != 13 || wcscmp(flag, L"github-hosted") != 0) goto done;
     count = GetEnvironmentVariableW(L"RUNNER_TEMP", temporary, PATH_CHARS);
@@ -1425,16 +1481,19 @@ static int run_lab(int argc, wchar_t **argv)
     hex(source_bytes, 20, host.source);
     hex(host.nonce, 16, nonce_text);
     for (i = 0; i < 32; ++i) host.nonce_text[i] = (wchar_t)nonce_text[i];
-    if (wcscmp(argv[4], L"normal") == 0) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "normal");
+    if (host.entry_probe) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "entry");
+    else if (wcscmp(argv[4], L"normal") == 0) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "normal");
     else if (wcscmp(argv[4], L"cancelled") == 0) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "cancelled");
     else (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "killed");
     hex(host.image_digest, 32, image_hash);
     event("start");
-    printf(",\"schema\":\"continuityos.h3.task-lifecycle-native/v1\",\"case\":\"%s\",\"nonce\":\"%s\","
+    printf(",\"schema\":\"%s\",\"case\":\"%s\",\"nonce\":\"%s\","
         "\"source_sha\":\"%s\",\"image_sha256\":\"%s\",\"host_pid\":%lu,\"host_user_sha256\":\"%s\","
         "\"host_integrity_rid\":%lu,\"host_elevated\":%s,\"scope\":\"TASK_ONLY\",\"runtime_admission\":\"HOLD\",\"production_can_execute\":false",
+        host.entry_probe ? "continuityos.h3.entry-probe-native/v1" : "continuityos.h3.task-lifecycle-native/v1",
         host.case_name, nonce_text, host.source, image_hash, GetCurrentProcessId(), host.token.user_hash,
         host.token.integrity, jb(host.token.elevated));
+    if (host.entry_probe) printf(",\"marker_exit_code\":%lu,\"wait_budget_ms\":%lu", (DWORD)ENTRY_MARKER_EXIT, (DWORD)ENTRY_WAIT_MS);
     end_event();
     host.finished = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (host.finished == NULL) goto done;
@@ -1455,6 +1514,15 @@ static int run_lab(int argc, wchar_t **argv)
     if (!launch(&host.tasks[0]) || !launch(&host.tasks[1])
             || host.tasks[0].pi.dwProcessId == host.tasks[1].pi.dwProcessId
             || host.tasks[0].pi.dwProcessId == GetCurrentProcessId() || host.tasks[1].pi.dwProcessId == GetCurrentProcessId()) goto done;
+    if (host.entry_probe) {
+        int observations_ok = 1;
+        failure = "ENTRY_OBSERVATION";
+        for (i = 0; i < 2; ++i) {
+            if (!observe_entry(&host.tasks[i])) observations_ok = 0;
+        }
+        ok = observations_ok && host.entry_observations == 2;
+        goto done;
+    }
     failure = "WORKER_READY";
     if (!wait_report(&host.tasks[0], L"ready.bin", 0, 0, 0, &ready, report_digest, 1)
             || !wait_report(&host.tasks[1], L"ready.bin", 0, 0, 0, &ready, report_digest, 1)
@@ -1479,9 +1547,19 @@ static int run_lab(int argc, wchar_t **argv)
     ok = 1;
 done:
     if (!ok) error_event(failure, ERROR_INVALID_DATA);
-    /* An emergency stop never repairs the failed primary scenario. */
-    if (!ok) for (i = 0; i < 2; ++i) failure_snapshot(&host.tasks[i]);
-    if (!ok) for (i = 0; i < 2; ++i) emergency_stop(&host.tasks[i]);
+    if (host.entry_probe) {
+        /* No process termination or cleanup is issued by the normal path until
+         * both independent observations have been retained. Incomplete setup
+         * is distinguished by the recorded count and failed finish status. */
+        event("entry_cleanup_boundary");
+        printf(",\"observations_recorded\":%u,\"host_termination_may_follow\":true", host.entry_observations);
+        end_event();
+        for (i = 0; i < 2; ++i) emergency_stop(&host.tasks[i]);
+    } else {
+        /* An emergency stop never repairs the failed primary scenario. */
+        if (!ok) for (i = 0; i < 2; ++i) failure_snapshot(&host.tasks[i]);
+        if (!ok) for (i = 0; i < 2; ++i) emergency_stop(&host.tasks[i]);
+    }
     all_clean = host.tasks[0].cleanup_ok && host.tasks[1].cleanup_ok;
     if (host.root_created && host.tasks[0].pi.hProcess == NULL && host.tasks[1].pi.hProcess == NULL
             && ordinary(host.root, 0)) {
@@ -1491,13 +1569,17 @@ done:
     }
     watchdog_closed = close_watchdog();
     ok = ok && all_clean && root_removed && root_absent && watchdog_closed
-        && host.initial_probes == 8 && host.peer_probes == 2 && GetTickCount64() - host.start < HARD_MS;
+        && (host.entry_probe ? host.entry_observations == 2 && host.initial_probes == 0 && host.peer_probes == 0
+            : host.initial_probes == 8 && host.peer_probes == 2)
+        && GetTickCount64() - host.start < HARD_MS;
     event("finish");
     printf(",\"case\":\"%s\",\"status\":\"%s\",\"initial_probes\":%u,\"peer_probes\":%u,\"cleanup_complete\":%s,"
         "\"root_absent\":%s,\"root_query_error\":%lu,\"elapsed_ms\":%llu,\"scope\":\"TASK_ONLY\","
         "\"runtime_admission\":\"HOLD\",\"production_can_execute\":false",
-        host.case_name, ok ? "C12_TASK_LIFECYCLE_PASS" : "C12_TASK_LIFECYCLE_FAIL", host.initial_probes, host.peer_probes,
+        host.case_name, host.entry_probe ? (ok ? "C14_ENTRY_PROBE_COMPLETE" : "C14_ENTRY_PROBE_INCOMPLETE")
+            : (ok ? "C12_TASK_LIFECYCLE_PASS" : "C12_TASK_LIFECYCLE_FAIL"), host.initial_probes, host.peer_probes,
         jb(all_clean && root_removed && root_absent && watchdog_closed), jb(root_absent), root_error, GetTickCount64() - host.start);
+    if (host.entry_probe) printf(",\"entry_observations\":%u,\"marker_count\":%u", host.entry_observations, host.marker_count);
     end_event();
     if (!watchdog_closed) {
         /* Failure remains nonzero; process teardown ends any unjoined helper. */
@@ -1516,7 +1598,9 @@ done:
 
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc == 5 && wcscmp(argv[1], L"--entry-marker") == 0) return (int)ENTRY_MARKER_EXIT;
     if (argc > 1 && wcscmp(argv[1], L"--worker") == 0) return worker(argc, argv);
+    if (argc > 1 && wcscmp(argv[1], L"--entry-lab") == 0) return run_lab(argc, argv);
     if (argc > 1 && wcscmp(argv[1], L"--lab") == 0) return run_lab(argc, argv);
     return 30;
 }

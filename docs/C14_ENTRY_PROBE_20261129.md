@@ -77,3 +77,19 @@ observations of both actors with verified cleanup; marker count may be zero.
 
 These references define API semantics. They do not identify the cause of the
 observed C13 exits. The limits and marker above are explicit experiment choices.
+
+## Implementation clarifications before execution
+
+The document was renamed from `H3_ENTRY_PROBE_C14_20261129.md` to this path
+without changing the frozen work-order payload, to avoid broad `docs/H3*`
+triggers launching unrelated native experiments. Ordinary product/review CI is
+separate from the single C14 pair and may run for this source change.
+
+The native C12 path remains in source. C13's actor preparation intentionally
+recognizes only its previously reviewed native-byte profiles. Lifecycle mode
+therefore checks that allowlist before compilation or native execution and
+rejects this unqualified C14 image. EntryProbe explicitly skips Application
+event collection; no C13 requalification or additional three-pair run is claimed.
+
+Mode selection is case-insensitive consistently with PowerShell ValidateSet;
+`entryprobe` and `EntryProbe` select the same one-pair experiment.
