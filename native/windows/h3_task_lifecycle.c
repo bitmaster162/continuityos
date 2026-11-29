@@ -278,7 +278,7 @@ static void *token_info(HANDLE token, TOKEN_INFORMATION_CLASS kind)
     return result;
 }
 
-static int read_token_handle(HANDLE token, Token *out)
+static int read_token_handle(HANDLE token, Token *out, DWORD *failure_stage)
 {
     TOKEN_USER *user = NULL;
     TOKEN_MANDATORY_LABEL *label = NULL;
@@ -291,20 +291,35 @@ static int read_token_handle(HANDLE token, Token *out)
     DWORD size = 0, i;
     BYTE digest[32];
     int ok = 0;
+#define READ_STAGE(value) do { if (failure_stage != NULL) *failure_stage = (value); } while (0)
     ZeroMemory(out, sizeof(*out));
+    READ_STAGE(2);
     user = token_info(token, TokenUser);
+    if (user == NULL) goto done;
+    READ_STAGE(3);
     label = token_info(token, TokenIntegrityLevel);
+    if (label == NULL) goto done;
+    READ_STAGE(4);
     package = token_info(token, TokenAppContainerSid);
+    if (package == NULL) goto done;
+    READ_STAGE(5);
     caps = token_info(token, TokenCapabilities);
+    if (caps == NULL) goto done;
+    READ_STAGE(6);
     privileges = token_info(token, TokenPrivileges);
-    if (user == NULL || label == NULL || package == NULL || caps == NULL || privileges == NULL
-            || !IsValidSid(user->User.Sid) || GetLengthSid(user->User.Sid) > sizeof(out->user)
+    if (privileges == NULL) goto done;
+    READ_STAGE(7);
+    if (!IsValidSid(user->User.Sid) || GetLengthSid(user->User.Sid) > sizeof(out->user)
             || !CopySid((DWORD)sizeof(out->user), out->user, user->User.Sid)
-            || !IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) == 0
-            || !GetTokenInformation(token, TokenType, &type, sizeof(type), &size)
-            || !GetTokenInformation(token, TokenIsAppContainer, &out->appcontainer, sizeof(DWORD), &size)
-            || !GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)
-            || !LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &debug)) goto done;
+            || !IsValidSid(label->Label.Sid) || *GetSidSubAuthorityCount(label->Label.Sid) == 0) goto done;
+    READ_STAGE(8);
+    if (!GetTokenInformation(token, TokenType, &type, sizeof(type), &size)) goto done;
+    READ_STAGE(9);
+    if (!GetTokenInformation(token, TokenIsAppContainer, &out->appcontainer, sizeof(DWORD), &size)) goto done;
+    READ_STAGE(10);
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size)) goto done;
+    READ_STAGE(11);
+    if (!LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &debug)) goto done;
     out->primary = type == TokenPrimary;
     out->integrity = *GetSidSubAuthority(label->Label.Sid, (DWORD)*GetSidSubAuthorityCount(label->Label.Sid) - 1);
     out->capabilities = caps->GroupCount;
@@ -314,30 +329,43 @@ static int read_token_handle(HANDLE token, Token *out)
         if (value.LowPart == debug.LowPart && value.HighPart == debug.HighPart
                 && (privileges->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED)) out->debug_enabled = 1;
     }
+    READ_STAGE(12);
     if (!hash_bytes(out->user, GetLengthSid(out->user), digest)) goto done;
     hex(digest, 32, out->user_hash);
+    READ_STAGE(13);
     if (package->TokenAppContainer != NULL) {
         if (!IsValidSid(package->TokenAppContainer) || GetLengthSid(package->TokenAppContainer) > sizeof(out->package)
                 || !CopySid((DWORD)sizeof(out->package), out->package, package->TokenAppContainer)) goto done;
     } else if (out->appcontainer) goto done;
     ok = 1;
+    READ_STAGE(0);
 done:
     if (privileges != NULL) HeapFree(GetProcessHeap(), 0, privileges);
     if (caps != NULL) HeapFree(GetProcessHeap(), 0, caps);
     if (package != NULL) HeapFree(GetProcessHeap(), 0, package);
     if (label != NULL) HeapFree(GetProcessHeap(), 0, label);
     if (user != NULL) HeapFree(GetProcessHeap(), 0, user);
+#undef READ_STAGE
+    return ok;
+}
+
+static int read_token_diagnostic(HANDLE process, Token *out, DWORD *failure_stage)
+{
+    HANDLE token = NULL;
+    int ok;
+    if (failure_stage != NULL) *failure_stage = 1;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return 0;
+    ok = read_token_handle(token, out, failure_stage);
+    if (!CloseHandle(token)) {
+        if (ok && failure_stage != NULL) *failure_stage = 14;
+        ok = 0;
+    }
     return ok;
 }
 
 static int read_token(HANDLE process, Token *out)
 {
-    HANDLE token = NULL;
-    int ok;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return 0;
-    ok = read_token_handle(token, out);
-    if (!CloseHandle(token)) ok = 0;
-    return ok;
+    return read_token_diagnostic(process, out, NULL);
 }
 
 static int prepare_launch_token(HANDLE *out)
@@ -358,7 +386,7 @@ static int prepare_launch_token(HANDLE *out)
     if (!CreateRestrictedToken(original, LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
             0, NULL, 0, NULL, 0, NULL, &filtered)) { code = GetLastError(); goto done; }
     failure = "LAUNCH_TOKEN_READBACK";
-    if (!read_token_handle(filtered, &observed)) goto done;
+    if (!read_token_handle(filtered, &observed, NULL)) goto done;
     /* Only lower the new token; the caller's token is never modified. */
     if (observed.integrity > SECURITY_MANDATORY_MEDIUM_RID) {
         failure = "LAUNCH_TOKEN_LABEL";
@@ -370,7 +398,7 @@ static int prepare_launch_token(HANDLE *out)
         if (!SetTokenInformation(filtered, TokenIntegrityLevel, &label,
                 (DWORD)sizeof(label) + medium_size)) { code = GetLastError(); goto done; }
         failure = "LAUNCH_TOKEN_READBACK";
-        if (!read_token_handle(filtered, &observed)) goto done;
+        if (!read_token_handle(filtered, &observed, NULL)) goto done;
     }
     failure = "LAUNCH_TOKEN_CONTRACT";
     if (!observed.primary || observed.appcontainer || observed.capabilities != 0
@@ -519,19 +547,35 @@ static int save_report(Task *task, const wchar_t *leaf, const Frame *frame, BYTE
     return 1;
 }
 
+static int report_failure(const Task *task, DWORD phase, const char *reason)
+{
+    fprintf(stderr, "{\"schema\":\"continuityos.h3.task-lifecycle-failure/v1\","
+        "\"kind\":\"report_wait\",\"task\":\"%s\",\"pid\":%lu,\"phase\":%lu,\"reason\":\"%s\"}\n",
+        task_name(task->index), task->pi.dwProcessId, phase, reason);
+    fflush(stderr);
+    return 0;
+}
+
 static int wait_report(Task *task, const wchar_t *leaf, DWORD phase, DWORD count, DWORD command,
         Frame *out, BYTE digest[32], int wait)
 {
     wchar_t path[PATH_CHARS];
     ULONGLONG start = GetTickCount64();
-    if (!join(path, task->reports, leaf)) return 0;
+    if (!join(path, task->reports, leaf)) return report_failure(task, phase, "PATH_BUILD");
     for (;;) {
         int result = read_frame(path, out);
-        if (result < 0) return 0;
-        if (result == 1) return frame_valid(out, "C12R", task->index, task->pi.dwProcessId,
-                phase, count, command, host.nonce) && save_report(task, leaf, out, digest);
-        if (!wait || remaining(1) == 0 || GetTickCount64() - start >= 6000
-                || WaitForSingleObject(task->pi.hProcess, 0) != WAIT_TIMEOUT) return 0;
+        if (result < 0) return report_failure(task, phase, "READ_OR_METADATA_FAILURE");
+        if (result == 1) {
+            if (!frame_valid(out, "C12R", task->index, task->pi.dwProcessId, phase, count, command, host.nonce))
+                return report_failure(task, phase, "FRAME_BINDING_FAILURE");
+            if (!save_report(task, leaf, out, digest)) return report_failure(task, phase, "SAVE_OR_HASH_FAILURE");
+            return 1;
+        }
+        if (!wait) return report_failure(task, phase, "ABSENT_WITHOUT_WAIT");
+        if (remaining(1) == 0) return report_failure(task, phase, "ACTIVE_BUDGET");
+        if (GetTickCount64() - start >= 6000) return report_failure(task, phase, "REPORT_DEADLINE");
+        if (WaitForSingleObject(task->pi.hProcess, 0) != WAIT_TIMEOUT)
+            return report_failure(task, phase, "PROCESS_WAIT_NOT_TIMEOUT");
         Sleep(10);
     }
 }
@@ -762,6 +806,36 @@ static int make_jobs(void)
 static int alive(const Task *task)
 {
     return task->process_created && WaitForSingleObject(task->pi.hProcess, 0) == WAIT_TIMEOUT;
+}
+
+static void failure_snapshot(const Task *task)
+{
+    DWORD wait_result, wait_error, exit_code = 0, exit_error, times_error;
+    FILETIME creation, exit_time, kernel, user;
+    BOOL exit_ok, times_ok;
+    int bound;
+    if (!task->process_created || task->pi.hProcess == NULL) return;
+    wait_result = WaitForSingleObject(task->pi.hProcess, 0);
+    wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    exit_ok = GetExitCodeProcess(task->pi.hProcess, &exit_code);
+    exit_error = exit_ok ? ERROR_SUCCESS : GetLastError();
+    ZeroMemory(&creation, sizeof(creation));
+    times_ok = GetProcessTimes(task->pi.hProcess, &creation, &exit_time, &kernel, &user);
+    times_error = times_ok ? ERROR_SUCCESS : GetLastError();
+    bound = task->creation.dwHighDateTime != 0 || task->creation.dwLowDateTime != 0;
+    fprintf(stderr, "{\"schema\":\"continuityos.h3.task-lifecycle-failure/v1\","
+        "\"kind\":\"owned_process_before_emergency\",\"task\":\"%s\",\"pid\":%lu,"
+        "\"wait_result\":%lu,\"wait_error_valid\":%s,\"wait_error\":%lu,"
+        "\"exit_query_ok\":%s,\"exit_code\":%lu,\"exit_code_hex\":\"%08lx\",\"exit_query_error\":%lu,"
+        "\"creation_bound\":%s,\"bound_creation_filetime\":\"%08lx%08lx\","
+        "\"times_query_ok\":%s,\"observed_creation_filetime\":\"%08lx%08lx\","
+        "\"creation_matches\":%s,\"times_query_error\":%lu}\n",
+        task_name(task->index), task->pi.dwProcessId, wait_result, jb(wait_result == WAIT_FAILED), wait_error,
+        jb(exit_ok), exit_code, exit_code, exit_error, jb(bound),
+        task->creation.dwHighDateTime, task->creation.dwLowDateTime,
+        jb(times_ok), creation.dwHighDateTime, creation.dwLowDateTime,
+        jb(times_ok && bound && CompareFileTime(&creation, &task->creation) == 0), times_error);
+    fflush(stderr);
 }
 
 static int observe_process(Task *task, const char *phase, int establish)
@@ -1241,13 +1315,15 @@ static int worker(int argc, wchar_t **argv)
     Token token;
     Frame frame;
     unsigned int index, target, row;
-    DWORD command = 0;
+    DWORD command = 0, token_stage = 0;
     ULONGLONG start = GetTickCount64();
     int result, again = 0;
     if (argc != 5 || wcslen(argv[2]) != 1 || (argv[2][0] != L'A' && argv[2][0] != L'B')
-            || !absolute(argv[3], root) || !parse_hex(argv[4], 16, nonce)
-            || !read_token(GetCurrentProcess(), &token) || !token.primary || !token.appcontainer
-            || token.integrity != SECURITY_MANDATORY_LOW_RID || token.capabilities != 0 || token.elevated || token.debug_enabled) return 90;
+            || !absolute(argv[3], root) || !parse_hex(argv[4], 16, nonce)) return 90;
+    if (!read_token_diagnostic(GetCurrentProcess(), &token, &token_stage))
+        return token_stage >= 1 && token_stage <= 14 ? (int)(160u + token_stage) : 189;
+    if (!token.primary || !token.appcontainer || token.integrity != SECURITY_MANDATORY_LOW_RID
+            || token.capabilities != 0 || token.elevated || token.debug_enabled) return 190;
     index = argv[2][0] == L'A' ? 0u : 1u;
     if (FAILED(StringCchPrintfW(leaf, ARRAYSIZE(leaf), L"control-%s", task_wname(index))) || !join(control, root, leaf)
             || FAILED(StringCchPrintfW(leaf, ARRAYSIZE(leaf), L"reports-%s", task_wname(index))) || !join(reports, root, leaf)) return 90;
@@ -1404,6 +1480,7 @@ static int run_lab(int argc, wchar_t **argv)
 done:
     if (!ok) error_event(failure, ERROR_INVALID_DATA);
     /* An emergency stop never repairs the failed primary scenario. */
+    if (!ok) for (i = 0; i < 2; ++i) failure_snapshot(&host.tasks[i]);
     if (!ok) for (i = 0; i < 2; ++i) emergency_stop(&host.tasks[i]);
     all_clean = host.tasks[0].cleanup_ok && host.tasks[1].cleanup_ok;
     if (host.root_created && host.tasks[0].pi.hProcess == NULL && host.tasks[1].pi.hProcess == NULL

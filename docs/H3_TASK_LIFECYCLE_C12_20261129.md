@@ -6,6 +6,8 @@ Baseline: C11 commit `ddec28d279df95e063734bd0fa47e74b7c953d99`, tree `d312c2d2d
 
 The first published candidate, `b3a9b9c4548a5cc3defcc6e00dee71387b353197`, compiled in [run 46235780014](https://github.com/bitmaster162/continuityos/actions/runs/46235780014) and passed its three capture fixtures. All three task cases failed before A was resumed: the observed AppContainer token had Low integrity and zero capabilities but `elevated=true`. B was not created and no file probes ran. The failed artifacts remain evidence. The correction below changes launch-token construction while retaining the non-elevation requirement; its successful native behavior requires a new exact-source run.
 
+The restricted-token candidate `be6fbc165e2681b9f3023882746b43fd45d313e7` compiled in [run 46236744304](https://github.com/bitmaster162/continuityos/actions/runs/46236744304). All six observed workers passed the suspended-child checks, including non-elevation, and both resume paths completed in each case. All cases then failed `WORKER_READY`, with zero probes and no retained ready frames. Both tasks' emergency cleanup and the wrapper's fixture-absence check passed, while the primary scenarios remained failed. The source did not preserve the original child exit values or distinguish report read/binding/save/exit branches, so the readiness cause is unknown. The next correction adds failure-only diagnostics without changing the acceptance gates.
+
 ## 1. Decision and acceptance boundary
 
 Run exactly three fresh task pairs: `normal`, `cancelled`, `killed`. Each pair contains one controlled worker A and one controlled worker B, distinct AppContainer profiles/package SIDs, separate jobs and separate task storage. A receives the scenario's terminal request. After A's measured cleanup, B must retain its original identity and perform a new own read/write challenge. B then closes normally and is cleaned separately.
@@ -92,5 +94,32 @@ Build and evidence use a fresh protected ordinary directory below `RUNNER_TEMP`,
 The copied C10 C# capture drains stdout/stderr concurrently under one shared 1 MiB retained-byte budget and verifies termination. Positive byte/exit, overflow and timeout fixtures run before native execution. Each native invocation has a 60-second wrapper deadline; the native active/hard budgets are 45/55 seconds. Capture may spend bounded additional time confirming termination and draining pipes. Compile is limited to 120 seconds and each validator to 15. These are provisional lab bounds, not product SLAs. Timeout, truncation, stream/decode failure or unconfirmed termination cannot pass; unconfirmed controller termination blocks later cases, which still receive `NOT_RUN` receipts.
 
 The workflow pins checkout/setup-python/upload actions to full commit SHAs, checks out the exact PR head, disables credential persistence and grants only `contents: read`. Explicit allowlists retain raw stdout/stderr, capture metadata, all three case results, validator JSON, binary frames and measured hashes. Curation, manifest creation and upload run even after failure. Missing evidence remains listed; it is never manufactured. `C12_TASK_LAB_PASS` requires all three cases, complete validated traces, matching raw frames, stable source and successful capture fixtures; any case failure fails the job.
+
+### Failure diagnostics
+
+Failure-only records use the existing bounded host stderr capture, schema `continuityos.h3.task-lifecycle-failure/v1`; successful stdout remains the same 37-event contract. Report-wait records distinguish path construction, read/metadata, frame binding, save/hash, absence without waiting, active budget, report deadline and non-timeout process wait. Aggregate labels do not identify an individual failing API beyond their declared scope.
+
+Before the host's emergency termination, it queries only each original retained process handle. Records include the observed wait result and valid wait error, checked raw DWORD exit value, creation-time query and its match to the initial binding. A live process may report `STILL_ACTIVE`; that is not a terminal observation. Diagnostic snapshots precede the main cleanup's kill calls and cannot turn a failed case into success.
+
+The controlled worker distinguishes token-read failures using fixed **stage-only exit values**, not encoded Win32 errors:
+
+| Exit | Failed stage |
+| --- | --- |
+| 161 | OpenProcessToken |
+| 162 | TokenUser retrieval |
+| 163 | TokenIntegrityLevel retrieval |
+| 164 | TokenAppContainerSid retrieval |
+| 165 | TokenCapabilities retrieval |
+| 166 | TokenPrivileges retrieval |
+| 167 | User/integrity SID validation or user SID copy |
+| 168 | TokenType retrieval |
+| 169 | TokenIsAppContainer retrieval |
+| 170 | TokenElevation retrieval |
+| 171 | LookupPrivilegeValueW for SeDebugPrivilege |
+| 172 | User SID hash |
+| 173 | AppContainer SID validation/copy |
+| 174 | Token handle close |
+
+Exit 90 covers arguments or constructed worker paths; 91 covers report publication; 92 covers command/deadline handling; 189 is an unrecognized token-read stage; 190 is a measured token-contract mismatch. Normal/cancelled exits remain 0/1223, and forced termination remains 49440. Other raw values, including loader failures, are retained without being relabeled as one of these controlled stages. An exit alone supplies no full Win32 error for a token stage.
 
 **Next frontier:** the implementation author supplies a frozen candidate; an independent verifier reviews its exact source, negative fixtures and actual hosted receipts. Preconditions are a verified baseline and the declared disposable scope. Acceptance is the bounded suite above, with retained failures. Stop for source drift, shared identities, privilege fallback, unknown termination, incorrect denial, residue, failed byte binding or any attempted promotion into production authority. Installation lifecycle and persistent-profile decisions require their own later contract and evidence.
