@@ -34,7 +34,7 @@ function Get-TextSha256([string]$Text, [switch]$Utf16LE) {
 function Invoke-BoundedProcess {
     param([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory,
           [int]$TimeoutSeconds, [int]$MaxOutputBytes = 1048576,
-          [hashtable]$Lifecycle = $null)
+          [hashtable]$Lifecycle = $null, [hashtable]$TimeBounds = $null)
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $Executable
     $info.WorkingDirectory = $WorkingDirectory
@@ -48,8 +48,10 @@ function Invoke-BoundedProcess {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $started = $false
     try {
+        if ($null -ne $TimeBounds) { $TimeBounds.start_call_before_utc=[DateTimeOffset]::UtcNow.ToString('o') }
         if (-not $process.Start()) { throw 'Process failed to start.' }
         $started = $true
+        if ($null -ne $TimeBounds) { $TimeBounds.pid=$process.Id }
         if ($null -ne $Lifecycle) { $Lifecycle.started=$true; $Lifecycle.pid=$process.Id }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
@@ -58,6 +60,7 @@ function Invoke-BoundedProcess {
             $process.Kill($true)
             if (-not $process.WaitForExit(5000)) { throw 'Process termination unverified.' }
         }
+        if ($null -ne $TimeBounds) { $TimeBounds.termination_observed_at_utc=[DateTimeOffset]::UtcNow.ToString('o') }
         if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 5000)) {
             throw 'Process output did not close within the evidence deadline.'
         }
@@ -89,6 +92,9 @@ function Invoke-BoundedProcess {
                     [void]$process.WaitForExit(5000)
                 }
                 $terminated=$process.HasExited
+                if ($terminated -and $null -ne $TimeBounds -and $null -eq $TimeBounds.termination_observed_at_utc) {
+                    $TimeBounds.termination_observed_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+                }
             }
         }
         finally {
@@ -233,6 +239,7 @@ function Assert-ChildReport([object[]]$Events, [string]$Phase, [object[]]$Ancest
                             [long]$ExpectedPid, [hashtable]$Targets,
                             [hashtable]$ReadFiles, $ServiceFacts) {
     $summary = Get-OneEvent $Events 'probe_summary'
+    if ($Phase -cne 'processes') { Assert-Lab (@($Events | Where-Object { $_.event -cin @('scm_rpc_eei_record','scm_rpc_eei_summary') }).Count -eq 0) 'RPC observations are not permitted in a non-process probe phase.' }
     foreach ($event in $Events) {
         Assert-Integer $event.pid 'probe event PID'
         Assert-Lab ($event.actor -ceq 'standard' -and $event.phase -ceq $Phase -and $event.pid -eq $ExpectedPid) 'Child row actor/phase/PID differs from the parent-observed process.'
@@ -801,6 +808,349 @@ function Invoke-ServiceDiagnosticPair([string]$Phase, $ServiceIdentity, [bool]$N
     return [ordered]@{phase=$Phase;logon=$logon;profile=$profile;execution_budget_seconds=8;termination_confirmation_grace_seconds=5;elapsed_milliseconds=$watch.ElapsedMilliseconds;execution_budget_exceeded=($watch.ElapsedMilliseconds -gt 8000);promotes_native_result=$false}
 }
 
+function Read-ProfileEventXml([string]$Raw, [string]$Channel, [string]$ProviderGuid,
+    [string]$Sid, [string]$Account, [string]$StartUtc, [string]$EndUtc) {
+    # Only structured payload leaf values establish association. System/Security,
+    # System/Execution, comments, attributes, paths and rendered messages do not.
+    if ([Text.Encoding]::UTF8.GetByteCount($Raw) -gt 32768) { throw 'XML_SIZE_LIMIT' }
+    $settings=[Xml.XmlReaderSettings]::new();$settings.DtdProcessing=[Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver=$null;$settings.MaxCharactersInDocument=32768
+    $xmlInput=[IO.StringReader]::new($Raw);$reader=$null
+    try {
+        $reader=[Xml.XmlReader]::Create($xmlInput,$settings)
+        $xml=[Xml.XmlDocument]::new();$xml.XmlResolver=$null;$xml.Load($reader)
+    }
+    finally { if ($null -ne $reader) { $reader.Dispose() };$xmlInput.Dispose() }
+    $ns=[Xml.XmlNamespaceManager]::new($xml.NameTable);$ns.AddNamespace('e','http://schemas.microsoft.com/win/2004/08/events/event')
+    if ($xml.DocumentElement.LocalName -cne 'Event' -or $xml.DocumentElement.NamespaceURI -cne $ns.LookupNamespace('e')) { throw 'XML_ROOT' }
+    $system=@($xml.SelectNodes('/e:Event/e:System',$ns));if ($system.Count -ne 1) { throw 'XML_SYSTEM' }
+    $provider=@($xml.SelectNodes('/e:Event/e:System/e:Provider',$ns));$channelNode=@($xml.SelectNodes('/e:Event/e:System/e:Channel',$ns))
+    $time=@($xml.SelectNodes('/e:Event/e:System/e:TimeCreated',$ns));$id=@($xml.SelectNodes('/e:Event/e:System/e:EventRecordID',$ns))
+    $eventId=@($xml.SelectNodes('/e:Event/e:System/e:EventID',$ns))
+    if ($provider.Count -ne 1 -or $channelNode.Count -ne 1 -or $time.Count -ne 1 -or $id.Count -ne 1 -or $eventId.Count -ne 1) { throw 'XML_FIELDS' }
+    if ($provider[0].GetAttribute('Name') -cne 'Microsoft-Windows-User Profiles Service' -or $channelNode[0].InnerText -cne $Channel -or ([guid]$provider[0].GetAttribute('Guid')).ToString('D') -cne $ProviderGuid) { throw 'XML_SOURCE' }
+    $utc=$time[0].GetAttribute('SystemTime')
+    if ($utc -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7}|\.\d{7}0{1,2})?Z$') { throw 'XML_TIME' }
+    $comparisonUtc=$utc -creplace '(\.\d{7})0{1,2}Z$','$1Z'
+    $stamp=[DateTimeOffset]::Parse($comparisonUtc,[Globalization.CultureInfo]::InvariantCulture)
+    if ($stamp -lt [DateTimeOffset]::Parse($StartUtc) -or $stamp -gt [DateTimeOffset]::Parse($EndUtc)) { throw 'XML_WINDOW' }
+    if ($id[0].InnerText -cnotmatch '^(0|[1-9][0-9]*)$' -or $eventId[0].InnerText -cnotmatch '^(0|[1-9][0-9]*)$') { throw 'XML_IDS' }
+    $recordId=[long]::Parse($id[0].InnerText);$number=[int]::Parse($eventId[0].InnerText)
+    if ($recordId -lt 0 -or $number -lt 0 -or $number -gt 65535) { throw 'XML_ID_RANGE' }
+    $bindings=@();$eventFields=@($xml.SelectNodes('/e:Event/e:EventData/e:Data[not(*)]',$ns))
+    $userFields=@($xml.SelectNodes('/e:Event/e:UserData//*[not(*)]',$ns))
+    foreach ($kind in @('EventData','UserData')) {
+        $fields=@(if ($kind -ceq 'EventData') { $eventFields } else { $userFields })
+        for ($i=0;$i -lt $fields.Count;$i++) {
+            $value=$fields[$i].InnerText
+            $match=if ($value -ceq $Sid) { 'EXACT_SID' } elseif ($value -ceq $Account) { 'EXACT_SERVICE_ACCOUNT' } else { $null }
+            if ($null -ne $match) { $bindings+=,[ordered]@{container=$kind;leaf_index=$i;kind=$match} }
+        }
+    }
+    $correlation=@($xml.SelectNodes('/e:Event/e:System/e:Correlation',$ns));$activity=$null
+    if ($correlation.Count -gt 1) { throw 'XML_CORRELATION' }
+    if ($correlation.Count -eq 1 -and $correlation[0].HasAttribute('ActivityID')) { $activity=([guid]$correlation[0].GetAttribute('ActivityID')).ToString('D') }
+    return [ordered]@{record_id=$recordId;event_id=$number;time_created_utc=$utc;activity_id=$activity;event_data_fields=$eventFields.Count;user_data_fields=$userFields.Count;bindings=$bindings}
+}
+
+function Get-ProfileEventChannelStatus($Channel) {
+    if ($Channel.configuration_status -ceq 'MISSING') { return 'MISSING' }
+    if ($Channel.error_type -ceq 'System.TimeoutException') { return 'QUERY_TIMEOUT' }
+    if ($Channel.configuration_status -ceq 'ERROR' -or $null -ne $Channel.error_type) { return 'QUERY_ERROR' }
+    if ($Channel.configuration_status -ceq 'NOT_ATTEMPTED') { return 'NOT_ATTEMPTED' }
+    if (-not $Channel.enabled) { return 'DISABLED' }
+    if (-not $Channel.eof_observed -or $Channel.sentinel_observed -or $Channel.oversized_xml -or $Channel.invalid_xml -or $Channel.duplicates -or $Channel.output_dropped -or $Channel.release_failures) { return 'INCOMPLETE' }
+    if ($Channel.processed -eq 0) { return 'NO_EVENTS' }
+    if ($Channel.matched -eq 0) { return 'NO_OWNED_MATCHES' }
+    return 'OWNED_RECORDS'
+}
+
+function Invoke-ProfileEventQuery([string]$Sid, [string]$Account, [string]$StartUtc, [string]$EndUtc) {
+    # Executed only in the bounded disposable pwsh subprocess. No log settings,
+    # provider settings, messages, subscriptions or ETW sessions are changed.
+    $provider='Microsoft-Windows-User Profiles Service';$channels=@('Application','Microsoft-Windows-User Profile Service/Operational')
+    $watch=[Diagnostics.Stopwatch]::StartNew()
+    $result=[ordered]@{schema='continuityos.h3.profile-events-query/v1';observer_pid=$PID;sid=$Sid;account=$Account;window_start_utc=$StartUtc;window_end_utc=$EndUtc;provider=$provider;provider_guid=$null;provider_metadata_status='NOT_ATTEMPTED';provider_error_type=$null;provider_error_hresult=$null;provider_release_failed=$false;record_cap=256;xml_byte_cap=32768;output_byte_cap=524288;read_only=$true;diagnostic_only=$true;promotes_native_result=$false;causal_attribution='NOT_ESTABLISHED';profile_cleanup_proven=$false;status='INCOMPLETE';started_at_utc=[DateTimeOffset]::UtcNow.ToString('o');finished_at_utc=$null;elapsed_milliseconds=0;channels=@()}
+    foreach ($name in $channels) {
+        $result.channels+=,[ordered]@{channel=$name;configuration_status='NOT_ATTEMPTED';enabled=$null;query_attempted=$false;eof_observed=$false;sentinel_observed=$false;read_count=0;processed=0;duplicates=0;oversized_xml=0;invalid_xml=0;unbound=0;matched=0;retained=0;output_dropped=0;event_data_fields=0;user_data_fields=0;release_failures=0;error_type=$null;error_hresult=$null;status='NOT_ATTEMPTED';records=@()}
+    }
+    $metadata=$null
+    try {
+        [void][Reflection.Assembly]::Load('System.Diagnostics.EventLog')
+        $metadata=[Diagnostics.Eventing.Reader.ProviderMetadata]::new($provider)
+        $result.provider_guid=$metadata.Id.ToString('D');$result.provider_metadata_status='AVAILABLE'
+    }
+    catch { $result.provider_metadata_status='ERROR';$result.provider_error_type=$_.Exception.GetBaseException().GetType().FullName;$result.provider_error_hresult=$_.Exception.GetBaseException().HResult }
+    finally { if ($null -ne $metadata) { try { $metadata.Dispose() } catch { $result.provider_release_failed=$true } } }
+    if ($result.provider_metadata_status -ceq 'AVAILABLE') {
+        $from=([DateTimeOffset]::Parse($StartUtc)).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
+        $to=([DateTimeOffset]::Parse($EndUtc)).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
+        $xpath="*[System[Provider[@Name='$provider'] and TimeCreated[@SystemTime >= '$from' and @SystemTime <= '$to']]]"
+        foreach ($channel in $result.channels) {
+            $configuration=$null;$reader=$null;$seen=[Collections.Generic.HashSet[long]]::new()
+            try {
+                try {
+                    $configuration=[Diagnostics.Eventing.Reader.EventLogConfiguration]::new($channel.channel)
+                    $channel.enabled=$configuration.IsEnabled;$channel.configuration_status='AVAILABLE'
+                    if ($configuration.LogName -cne $channel.channel) { throw 'CHANNEL_MISMATCH' }
+                }
+                catch [Diagnostics.Eventing.Reader.EventLogNotFoundException] { $channel.configuration_status='MISSING';continue }
+                catch { $channel.configuration_status='ERROR';throw }
+                if (-not $channel.enabled) { continue }
+                $channel.query_attempted=$true
+                $query=[Diagnostics.Eventing.Reader.EventLogQuery]::new($channel.channel,[Diagnostics.Eventing.Reader.PathType]::LogName,$xpath)
+                $query.ReverseDirection=$false;$query.TolerateQueryErrors=$false
+                $reader=[Diagnostics.Eventing.Reader.EventLogReader]::new($query);$reader.BatchSize=1
+                for ($n=0;$n -lt 257;$n++) {
+                    $record=$null
+                    try {
+                        $record=$reader.ReadEvent([TimeSpan]::FromMilliseconds(500))
+                        if ($null -eq $record) { $channel.eof_observed=$true;break }
+                        $channel.read_count++
+                        if ($n -eq 256) { $channel.sentinel_observed=$true;break }
+                        $channel.processed++
+                        try { $raw=$record.ToXml();$actualId=$record.RecordId }
+                        catch { $channel.invalid_xml++;continue }
+                        if ([Text.Encoding]::UTF8.GetByteCount($raw) -gt 32768) { $channel.oversized_xml++;continue }
+                        try { $item=Read-ProfileEventXml $raw $channel.channel $result.provider_guid $Sid $Account $StartUtc $EndUtc }
+                        catch { $channel.invalid_xml++;continue }
+                        if ($null -eq $actualId -or $actualId -ne $item.record_id) { $channel.invalid_xml++;continue }
+                        if (-not $seen.Add($item.record_id)) { $channel.duplicates++;continue }
+                        $channel.event_data_fields+=$item.event_data_fields;$channel.user_data_fields+=$item.user_data_fields
+                        if ($item.bindings.Count -eq 0) { $channel.unbound++;continue }
+                        $channel.matched++
+                        $item['xml_bytes']=[Text.Encoding]::UTF8.GetByteCount($raw)
+                        $item['xml_sha256']=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($raw))).ToLowerInvariant()
+                        $item['raw_xml']=$raw;$channel.records+=,$item;$channel.retained++
+                        # Account for JSON escaping and metadata, not just raw XML bytes.
+                        if ([Text.Encoding]::UTF8.GetByteCount(($result | ConvertTo-Json -Compress -Depth 16)) -gt 522240) {
+                            $channel.records=@($channel.records | Select-Object -SkipLast 1);$channel.retained--;$channel.output_dropped++
+                        }
+                    }
+                    finally { if ($null -ne $record) { try { $record.Dispose() } catch { $channel.release_failures++ } } }
+                }
+            }
+            catch { $channel.error_type=$_.Exception.GetBaseException().GetType().FullName;$channel.error_hresult=$_.Exception.GetBaseException().HResult }
+            finally {
+                if ($null -ne $reader) { try { $reader.Dispose() } catch { $channel.release_failures++ } }
+                if ($null -ne $configuration) { try { $configuration.Dispose() } catch { $channel.release_failures++ } }
+                $channel.status=Get-ProfileEventChannelStatus $channel
+            }
+        }
+    }
+    $watch.Stop();$result.elapsed_milliseconds=$watch.ElapsedMilliseconds;$result.finished_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+    if ($result.provider_metadata_status -ceq 'AVAILABLE' -and -not $result.provider_release_failed -and @($result.channels | Where-Object { $_.status -cnotin @('NO_EVENTS','NO_OWNED_MATCHES','OWNED_RECORDS') }).Count -eq 0) { $result.status='COMPLETE' }
+    $json=$result | ConvertTo-Json -Compress -Depth 16
+    if ([Text.Encoding]::UTF8.GetByteCount($json)+2 -gt 524288) { throw 'OUTPUT_SIZE_LIMIT' }
+    [Console]::Out.WriteLine($json)
+}
+
+function Assert-ProfileEventQuery($Query, $ServiceIdentity, [string]$StartUtc, [string]$EndUtc, [long]$ObserverPid) {
+    Assert-Fields $Query ('schema observer_pid sid account window_start_utc window_end_utc provider provider_guid provider_metadata_status provider_error_type provider_error_hresult provider_release_failed record_cap xml_byte_cap output_byte_cap read_only diagnostic_only promotes_native_result causal_attribution profile_cleanup_proven status started_at_utc finished_at_utc elapsed_milliseconds channels' -split ' ') 'ProfSvc query'
+    foreach ($name in @('observer_pid','record_cap','xml_byte_cap','output_byte_cap')) { Assert-Integer $Query[$name] "ProfSvc.$name" }
+    Assert-Lab ($Query.schema -ceq 'continuityos.h3.profile-events-query/v1' -and $Query.observer_pid -eq $ObserverPid -and $Query.sid -ceq $ServiceIdentity.sid -and $Query.account -ceq ('NT SERVICE\'+$ServiceIdentity.service_name) -and $Query.window_start_utc -ceq $StartUtc -and $Query.window_end_utc -ceq $EndUtc) 'ProfSvc query identity/window differs from the protected invocation.'
+    Assert-Lab ($Query.provider -ceq 'Microsoft-Windows-User Profiles Service' -and $Query.record_cap -eq 256 -and $Query.xml_byte_cap -eq 32768 -and $Query.output_byte_cap -eq 524288 -and $Query.causal_attribution -ceq 'NOT_ESTABLISHED') 'ProfSvc scope/caps changed.'
+    foreach ($name in @('read_only','diagnostic_only')) { Assert-True $Query[$name] "ProfSvc.$name" }
+    foreach ($name in @('promotes_native_result','profile_cleanup_proven')) { Assert-False $Query[$name] "ProfSvc.$name" }
+    Assert-Lab ($Query.provider_release_failed -is [bool] -and $Query.provider_metadata_status -cin @('AVAILABLE','ERROR')) 'ProfSvc provider metadata result is incomplete.'
+    if ($Query.provider_metadata_status -ceq 'AVAILABLE') { Assert-Lab ($Query.provider_guid -is [string] -and ([guid]$Query.provider_guid).ToString('D') -ceq $Query.provider_guid -and $null -eq $Query.provider_error_type -and $null -eq $Query.provider_error_hresult) 'ProfSvc provider metadata is invalid.' }
+    else { Assert-Lab ($null -eq $Query.provider_guid -and $Query.provider_error_type -is [string] -and $Query.provider_error_type.Length -gt 0) 'ProfSvc provider failure is missing.';Assert-Integer $Query.provider_error_hresult 'ProfSvc provider HRESULT' }
+    foreach ($name in @('started_at_utc','finished_at_utc')) { Assert-Lab ($Query[$name] -is [string] -and $Query[$name] -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}\+00:00$') 'ProfSvc observation time is not canonical UTC.' }
+    Assert-Integer $Query.elapsed_milliseconds 'ProfSvc elapsed time'
+    Assert-Lab ($Query.elapsed_milliseconds -ge 0 -and [DateTimeOffset]::Parse($Query.started_at_utc) -ge [DateTimeOffset]::Parse($EndUtc) -and [DateTimeOffset]::Parse($Query.finished_at_utc) -ge [DateTimeOffset]::Parse($Query.started_at_utc)) 'ProfSvc observation chronology is invalid.'
+    $names=@('Application','Microsoft-Windows-User Profile Service/Operational')
+    Assert-Lab ($Query.channels -is [array] -and $Query.channels.Count -eq 2) 'ProfSvc channels are missing or duplicated.'
+    for ($i=0;$i -lt 2;$i++) {
+        $channel=$Query.channels[$i]
+        Assert-Fields $channel ('channel configuration_status enabled query_attempted eof_observed sentinel_observed read_count processed duplicates oversized_xml invalid_xml unbound matched retained output_dropped event_data_fields user_data_fields release_failures error_type error_hresult status records' -split ' ') 'ProfSvc channel'
+        Assert-Lab ($channel.channel -ceq $names[$i] -and $channel.configuration_status -cin @('NOT_ATTEMPTED','AVAILABLE','MISSING','ERROR')) 'ProfSvc channel/configuration changed.'
+        foreach ($name in @('query_attempted','eof_observed','sentinel_observed')) { Assert-Lab ($channel[$name] -is [bool]) "ProfSvc boolean required: $name" }
+        Assert-NullableBoolean $channel.enabled 'ProfSvc channel enabled'
+        foreach ($name in @('read_count','processed','duplicates','oversized_xml','invalid_xml','unbound','matched','retained','output_dropped','event_data_fields','user_data_fields','release_failures')) { Assert-Integer $channel[$name] "ProfSvc.$name";Assert-Lab ($channel[$name] -ge 0) 'ProfSvc counts cannot be negative.' }
+        Assert-Lab ($channel.read_count -le 257 -and $channel.processed -le 256 -and $channel.read_count -eq ($channel.processed+[int]$channel.sentinel_observed) -and $channel.processed -eq ($channel.duplicates+$channel.oversized_xml+$channel.invalid_xml+$channel.unbound+$channel.matched) -and $channel.matched -eq ($channel.retained+$channel.output_dropped)) 'ProfSvc record accounting differs.'
+        Assert-Lab (-not ($channel.eof_observed -and $channel.sentinel_observed) -and (-not $channel.sentinel_observed -or $channel.processed -eq 256)) 'ProfSvc sentinel/eof accounting differs.'
+        if ($channel.configuration_status -ceq 'AVAILABLE') { Assert-Lab ($channel.enabled -is [bool]) 'ProfSvc channel availability is incomplete.' }
+        if ($channel.configuration_status -ceq 'AVAILABLE' -and $channel.enabled) { Assert-True $channel.query_attempted 'available ProfSvc query attempt' }
+        if ($channel.configuration_status -ceq 'MISSING') { Assert-Lab ($null -eq $channel.enabled -and $null -eq $channel.error_type -and -not $channel.query_attempted) 'Missing ProfSvc channel fabricated availability/query.' }
+        if ($channel.configuration_status -ceq 'ERROR') { Assert-Lab ($null -ne $channel.error_type -and -not $channel.query_attempted) 'ProfSvc configuration error lacks failure or fabricated query.' }
+        if ($channel.query_attempted) { Assert-Lab ($channel.configuration_status -ceq 'AVAILABLE' -and $channel.enabled -and $Query.provider_metadata_status -ceq 'AVAILABLE') 'ProfSvc query lacks available source.' }
+        else { Assert-Lab ($channel.read_count -eq 0 -and -not $channel.eof_observed -and -not $channel.sentinel_observed) 'Unattempted ProfSvc query fabricated results.' }
+        if ($channel.configuration_status -ceq 'NOT_ATTEMPTED') { Assert-Lab ($Query.provider_metadata_status -ceq 'ERROR' -and $null -eq $channel.enabled) 'Unattempted ProfSvc channel lacks reason.' }
+        if ($null -eq $channel.error_type) { Assert-Lab ($null -eq $channel.error_hresult) 'ProfSvc error code has no failure.' }
+        else { Assert-Lab ($channel.error_type -is [string] -and $channel.error_type.Length -gt 0);Assert-Integer $channel.error_hresult 'ProfSvc query HRESULT' }
+        Assert-Lab ($channel.records -is [array] -and $channel.records.Count -eq $channel.retained) 'ProfSvc retained-record count differs.'
+        $seen=[Collections.Generic.HashSet[long]]::new();$eventFields=0;$userFields=0
+        foreach ($item in $channel.records) {
+            Assert-Fields $item ('record_id event_id time_created_utc activity_id event_data_fields user_data_fields bindings xml_bytes xml_sha256 raw_xml' -split ' ') 'ProfSvc event'
+            foreach ($name in @('record_id','event_id','event_data_fields','user_data_fields','xml_bytes')) { Assert-Integer $item[$name] "ProfSvc event.$name" }
+            Assert-Lab ($item.raw_xml -is [string] -and $item.xml_bytes -eq [Text.Encoding]::UTF8.GetByteCount($item.raw_xml) -and $item.xml_bytes -le 32768 -and $item.xml_sha256 -ceq (Get-TextSha256 $item.raw_xml)) 'ProfSvc raw XML integrity/size differs.'
+            $derived=Read-ProfileEventXml $item.raw_xml $channel.channel $Query.provider_guid $Query.sid $Query.account $StartUtc $EndUtc
+            foreach ($name in @('record_id','event_id','time_created_utc','activity_id','event_data_fields','user_data_fields')) { Assert-Lab ($item[$name] -ceq $derived[$name]) "ProfSvc raw field differs: $name" }
+            Assert-Lab ($seen.Add($derived.record_id) -and $derived.bindings.Count -gt 0 -and $item.bindings -is [array] -and $item.bindings.Count -eq $derived.bindings.Count) 'ProfSvc duplicate/unbound event retained.'
+            for ($b=0;$b -lt $derived.bindings.Count;$b++) { Assert-Fields $item.bindings[$b] @('container','leaf_index','kind') 'ProfSvc binding';Assert-Integer $item.bindings[$b].leaf_index 'ProfSvc binding index';foreach ($name in @('container','leaf_index','kind')) { Assert-Lab ($item.bindings[$b][$name] -ceq $derived.bindings[$b][$name]) 'ProfSvc payload binding differs.' } }
+            $eventFields+=$derived.event_data_fields;$userFields+=$derived.user_data_fields
+        }
+        Assert-Lab ($channel.event_data_fields -ge $eventFields -and $channel.user_data_fields -ge $userFields -and $channel.status -ceq (Get-ProfileEventChannelStatus $channel)) 'ProfSvc status/field accounting differs.'
+    }
+    $complete=$Query.provider_metadata_status -ceq 'AVAILABLE' -and -not $Query.provider_release_failed -and @($Query.channels | Where-Object { $_.status -cnotin @('NO_EVENTS','NO_OWNED_MATCHES','OWNED_RECORDS') }).Count -eq 0
+    Assert-Lab ($Query.status -ceq $(if ($complete) { 'COMPLETE' } else { 'INCOMPLETE' })) 'ProfSvc query completeness differs.'
+}
+
+function Invoke-ServiceProfileEventObservation($ServiceIdentity, $PrimaryBounds, $RecoveryBounds,
+    [bool]$NativeExitsConfirmed, $ProtectedCopy, [Security.Principal.SecurityIdentifier]$ControllerSid, [hashtable]$Lifecycle) {
+    $record=[ordered]@{schema='continuityos.h3.profile-events-observation/v1';phase='after_recovery';read_only=$true;diagnostic_only=$true;promotes_native_result=$false;status='NOT_ATTEMPTED';identity=$ServiceIdentity;primary_time_bounds=$PrimaryBounds;recovery_time_bounds=$RecoveryBounds;window_scope='PRIMARY_START_CALL_BEFORE_TO_RECOVERY_TERMINATION_OBSERVED';process_timeout_seconds=5;worker_source_sha256=$null;encoded_command_characters=$null;process=$null;query=$null;schema_valid=$false;failure=$null;lifecycle=$Lifecycle}
+    try {
+        Assert-Lab ($NativeExitsConfirmed -and $null -ne $ServiceIdentity -and $ServiceIdentity.sid -cmatch '^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$' -and $ServiceIdentity.service_name -cmatch '^cos_h3b_[0-9a-f]{32}$') 'ProfSvc observation requires bound owned identity and terminated primary/recovery.'
+        $start=$PrimaryBounds.start_call_before_utc;$end=$RecoveryBounds.termination_observed_at_utc
+        foreach ($value in @($start,$end)) { Assert-Lab ($value -is [string] -and $value -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}\+00:00$') 'ProfSvc observation requires measured UTC boundaries.' }
+        Assert-Lab ($PrimaryBounds.pid -gt 0 -and $RecoveryBounds.pid -gt 0 -and [DateTimeOffset]::Parse($start) -le [DateTimeOffset]::Parse($end)) 'ProfSvc observed process/time bindings are invalid.'
+        [void](Assert-ProtectedRecoveryCopy $ProtectedCopy $ControllerSid)
+        $script="`$ErrorActionPreference='Stop';`$ProgressPreference='SilentlyContinue';Set-StrictMode -Version Latest;"
+        foreach ($name in @('Read-ProfileEventXml','Get-ProfileEventChannelStatus','Invoke-ProfileEventQuery')) {
+            $body=(((Get-Command $name -CommandType Function).Definition -split '\r?\n' | ForEach-Object { $_.TrimStart() }) -join "`n")
+            $script+="function $name {"+$body+"}`n"
+        }
+        $script+="Invoke-ProfileEventQuery '$($ServiceIdentity.sid)' 'NT SERVICE\$($ServiceIdentity.service_name)' '$start' '$end'"
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+        $record.worker_source_sha256=Get-TextSha256 $script;$record.encoded_command_characters=$encoded.Length
+        Assert-Lab ($encoded.Length -le 30000) 'ProfSvc encoded command exceeds the Windows command-line budget.'
+        $record.status='STARTING'
+        $record.process=Invoke-BoundedProcess -Executable (Join-Path $PSHOME 'pwsh.exe') -Arguments @('-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',$encoded) -WorkingDirectory $ProtectedCopy.directory.path -TimeoutSeconds 5 -MaxOutputBytes 524288 -Lifecycle $Lifecycle
+        if ($record.process.timed_out) { $record.status='PROCESS_TIMEOUT';return $record }
+        Assert-Lab ($record.process.exit_code -eq 0 -and $Lifecycle.termination_verified -and $record.process.stderr -ceq '') 'ProfSvc subprocess failed or did not close cleanly.'
+        $options=[Text.Json.JsonDocumentOptions]::new();$options.MaxDepth=16
+        $document=[Text.Json.JsonDocument]::Parse($record.process.stdout,$options)
+        try {
+            $pending=[Collections.Generic.Stack[Text.Json.JsonElement]]::new();$pending.Push($document.RootElement)
+            while ($pending.Count) {
+                $node=$pending.Pop()
+                if ($node.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+                    $keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                    foreach ($property in $node.EnumerateObject()) { Assert-Lab ($keys.Add($property.Name)) 'Duplicate ProfSvc JSON field.';$pending.Push($property.Value) }
+                }
+                elseif ($node.ValueKind -eq [Text.Json.JsonValueKind]::Array) { foreach ($value in $node.EnumerateArray()) { $pending.Push($value) } }
+            }
+        }
+        finally { $document.Dispose() }
+        $record.query=$record.process.stdout | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        Assert-ProfileEventQuery $record.query $ServiceIdentity $start $end $record.process.pid
+        $record.schema_valid=$true;$record.status=if ($record.query.status -ceq 'COMPLETE') { 'OBSERVED' } else { 'INCOMPLETE' }
+    }
+    catch { if ($record.status -cne 'NOT_ATTEMPTED') { $record.status='INVALID_OR_FAILED' };$record.failure=$_.Exception.Message }
+    return $record
+}
+
+function Assert-ScmRpcSnapshot([object[]]$Events, [string]$Snapshot, [long]$PidExpected, [long]$ThreadId, $ScmError) {
+    $summary=Get-OneEvent $Events 'scm_rpc_eei_summary' @{snapshot=$Snapshot}
+    Assert-DiagnosticFields $summary 'event actor phase pid snapshot thread_id scm_mask scm_open_error start_status count_status total_records record_cap records_captured next_calls next_status end_status truncated missing_record_flags complete diagnostic_only valid'
+    foreach ($name in @('pid','thread_id','scm_mask','start_status','record_cap','records_captured','next_calls')) { Assert-UInt32 $summary[$name] "RPC.$name" }
+    foreach ($name in @('scm_open_error','count_status','next_status','end_status','missing_record_flags')) { Assert-UInt32 $summary[$name] "RPC.$name" -Nullable }
+    foreach ($name in @('truncated','complete','valid')) { Assert-Lab ($summary[$name] -is [bool]) "RPC boolean required: $name" }
+    Assert-Lab ($summary.actor -ceq 'standard' -and $summary.phase -ceq 'processes' -and $summary.pid -eq $PidExpected -and $summary.thread_id -eq $ThreadId -and $ThreadId -gt 0 -and $summary.scm_mask -eq 1 -and $summary.record_cap -eq 8 -and $summary.records_captured -le 8 -and $summary.next_calls -le 9 -and $summary.scm_open_error -ceq $ScmError) 'RPC snapshot is not bound to the actual SCM thread/call.'
+    $records=@($Events | Where-Object { $_.event -ceq 'scm_rpc_eei_record' -and $_.snapshot -ceq $Snapshot })
+    Assert-Lab ($records.Count -eq $summary.records_captured) 'RPC summary/record count differs.'
+    $missing=0;$unknown=0;$allValid=$true
+    for ($i=0;$i -lt $records.Count;$i++) {
+        $row=$records[$i]
+        Assert-DiagnosticFields $row 'event actor phase pid snapshot thread_id index version generator_pid component status detection_location flags filetime_high filetime_low parameter_count p0_type p0_value p1_type p1_value p2_type p2_value p3_type p3_value diagnostic_only valid'
+        foreach ($name in @('pid','thread_id','index','version','generator_pid','component','status','detection_location','flags','filetime_high','filetime_low')) { Assert-UInt32 $row[$name] "RPC record.$name" }
+        Assert-Integer $row.parameter_count 'RPC parameter count'
+        Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $PidExpected -and $row.thread_id -eq $ThreadId -and $row.index -eq $i -and $row.parameter_count -ge -2147483648 -and $row.parameter_count -le 2147483647 -and $row.valid -is [bool] -and [Array]::IndexOf($Events,$row) -lt [Array]::IndexOf($Events,$summary)) 'RPC record source/order/index differs.'
+        $metadataValid=$row.version -eq 1 -and $row.parameter_count -ge 0 -and $row.parameter_count -le 4
+        $valid=$metadataValid
+        for ($p=0;$p -lt 4;$p++) {
+            $kind=$row['p'+$p+'_type'];$value=$row['p'+$p+'_value']
+            if (-not $metadataValid -or $p -ge $row.parameter_count) { Assert-Lab ($null -eq $kind -and $null -eq $value) 'RPC unobserved parameter fabricated data.';continue }
+            Assert-Integer $kind 'RPC parameter type'
+            Assert-Lab ($kind -ge -2147483648 -and $kind -le 2147483647) 'RPC parameter type is outside native range.'
+            if ($kind -in @(3,4)) { Assert-Integer $value 'RPC numeric parameter';$min=if ($kind -eq 3) { -2147483648 } else { -32768 };$max=if ($kind -eq 3) { 2147483647 } else { 32767 };Assert-Lab ($value -ge $min -and $value -le $max) 'RPC numeric parameter outside native range.' }
+            else { Assert-Lab ($null -eq $value) 'RPC string/pointer/binary value must not be retained.' }
+            $valid=$valid -and $kind -in @(1,2,3,4,5,6,7)
+        }
+        Assert-Lab ($row.valid -eq $valid) 'RPC record validity differs from raw metadata.'
+        if (-not $valid) { Assert-Lab ($i -eq $records.Count-1) 'RPC enumeration continued after invalid record.';$allValid=$false }
+        $missing=$missing -bor ($row.flags -band 3);$unknown=$unknown -bor ($row.flags -band (-bnot 7))
+    }
+    $valid=$false;$complete=$false
+    if ($summary.start_status -ne 0) {
+        foreach ($name in @('count_status','next_status','end_status')) { Assert-Lab ($null -eq $summary[$name]) 'RPC unstarted enumeration fabricated an API result.' }
+        Assert-Lab ($summary.records_captured -eq 0 -and $summary.next_calls -eq 0 -and -not $summary.truncated) 'RPC unstarted enumeration fabricated records.'
+        if ($summary.start_status -eq 1761) { Assert-Lab ($summary.total_records -ceq 0 -and $summary.missing_record_flags -ceq 0) 'RPC empty-chain receipt differs.';$valid=$true;$complete=$true }
+        else { Assert-Lab ($null -eq $summary.total_records -and $null -eq $summary.missing_record_flags) 'RPC failed start invented a count.' }
+    }
+    else {
+        Assert-Lab ($null -ne $summary.count_status -and $null -ne $summary.end_status) 'Started RPC enumeration lacks count/release outcome.'
+        if ($summary.count_status -ne 0) {
+            Assert-Lab ($null -eq $summary.total_records -and $null -eq $summary.missing_record_flags -and $summary.records_captured -eq 0 -and $summary.next_calls -eq 0 -and $null -eq $summary.next_status -and -not $summary.truncated) 'RPC failed count fabricated iteration.'
+        }
+        else {
+            Assert-Integer $summary.total_records 'RPC reported count'
+            Assert-Lab ($summary.total_records -ge -2147483648 -and $summary.total_records -le 2147483647 -and $summary.missing_record_flags -eq $missing) 'RPC count/missing flags differ.'
+            if ($summary.total_records -lt 0) { Assert-Lab ($summary.records_captured -eq 0 -and $summary.next_calls -eq 0 -and $null -eq $summary.next_status -and -not $summary.truncated) 'RPC invalid count fabricated iteration.' }
+            else {
+                $target=[Math]::Min(8,$summary.total_records)
+                Assert-Lab ($summary.records_captured -le $target -and $null -ne $summary.next_status) 'RPC iteration count/status differs.'
+                if (-not $allValid) { Assert-Lab ($summary.next_calls -eq $summary.records_captured -and $summary.next_status -eq 0 -and $summary.truncated -eq ($summary.total_records -gt 8)) 'RPC invalid-record stop differs.' }
+                elseif ($summary.records_captured -lt $target) { Assert-Lab ($summary.next_calls -eq $summary.records_captured+1 -and $summary.next_status -ne 0 -and $summary.truncated -eq ($summary.total_records -gt 8)) 'RPC partial iteration accounting differs.' }
+                elseif ($summary.total_records -gt 8) { Assert-Lab ($summary.next_calls -eq 8 -and $summary.next_status -eq 0 -and $summary.truncated) 'RPC bounded truncation differs.';$valid=$summary.end_status -eq 0 }
+                else {
+                    Assert-Lab ($summary.next_calls -eq $summary.records_captured+1 -and $summary.truncated -eq ($summary.next_status -eq 0)) 'RPC sentinel accounting differs.'
+                    $valid=$summary.next_status -eq 1761 -and $summary.end_status -eq 0
+                }
+                $complete=$valid -and -not $summary.truncated -and $missing -eq 0 -and $unknown -eq 0
+            }
+        }
+    }
+    Assert-Lab ($summary.valid -eq $valid -and $summary.complete -eq $complete) 'RPC validity/completeness differs from the raw API outcomes.'
+    return [ordered]@{summary=$summary;records=$records;unknown_record_flags=$unknown;schema_valid=$true;complete=$complete}
+}
+
+function Get-ScmRpcObservation($Native, [string]$NativeEvidence, [string]$Nonce, [string]$InstallRoot) {
+    $result=[ordered]@{schema='continuityos.h3.scm-rpc-observation/v1';status='NOT_OBSERVED';read_only=$true;diagnostic_only=$true;promotes_native_result=$false;schema_valid=$false;complete=$false;protected_stdout_sha256=$null;child_report=$null;actor=$null;thread_context=$null;actual_scm_connect=$null;before=$null;after_failure=$null;association='NOT_ESTABLISHED';causal_attribution='NOT_ESTABLISHED';failure=$null}
+    try {
+        Assert-Lab ($null -ne $Native -and $Native.termination_verified -and -not $Native.timed_out -and $Native.stderr -ceq '') 'RPC evidence requires protected primary output and confirmed exit.'
+        $events=@(Read-ProtectedEventText $Native.stdout);$result.protected_stdout_sha256=Get-TextSha256 $Native.stdout
+        $layout=Get-OneEvent $events 'h3s_layout'
+        Assert-Lab ($layout.nonce -ceq $Nonce -and $layout.service_name -ceq ('cos_h3b_'+$Nonce) -and $layout.root_sha256_utf16le -ceq (Get-TextSha256 $InstallRoot -Utf16LE)) 'RPC source belongs to a different invocation.'
+        $account=Get-OneEvent $events 'h3s_account';$token=Get-OneEvent $events 'h3s_token' @{role='standard';phase='processes'}
+        Assert-Lab ($account.name -ceq ('h3b_'+$Nonce.Substring(0,16)) -and $account.user_sid_sha256 -ceq (Get-SidDigest $account.user_sid)) 'RPC actor is not the fresh owned account.'
+        foreach ($name in @('created','comment_nonce_match','profile_absent_before','users_membership')) { Assert-True $account[$name] "RPC actor.$name" }
+        $result.actor=Assert-ObservedToken $events 'standard' 'processes' $token.pid $account.user_sid
+        $report=Get-OneEvent $events 'h3s_report' @{phase='processes'};Assert-True $report.copied 'RPC child report copied'
+        Assert-Lab ($report.actor -ceq 'standard' -and $report.pid -eq $token.pid -and $report.source_report -ceq 'nonadmin-processes.ndjson' -and [Array]::IndexOf($events,$token) -lt [Array]::IndexOf($events,$report)) 'RPC child report is not bound to the parent actor.'
+        $path=Join-Path $NativeEvidence 'nonadmin-processes.ndjson';$result.child_report=Get-FileEvidence $path 'RPC actual child report' 1048576
+        Assert-Lab ($report.bytes -eq $result.child_report.bytes -and $report.sha256 -ceq $result.child_report.sha256) 'RPC child report differs from the protected parent hash.'
+        $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','scm_rpc_eei_record','scm_rpc_eei_summary','file_read','control_write','control_right','service_query','probe_summary'))
+        foreach ($row in $child) { Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $token.pid) 'RPC child row has an unbound actor.' }
+        $thread=Get-OneEvent $child 'scm_thread_token';$result.thread_context=Assert-ScmThreadToken $thread $token.pid
+        $connection=Get-OneEvent $child 'scm_connect';$result.actual_scm_connect=$connection
+        Assert-Fields $connection @('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed') 'RPC actual SCM call'
+        foreach ($name in @('name_hash_valid','open_attempted')) { Assert-True $connection[$name] "RPC SCM.$name" }
+        Assert-UInt32 $connection.win32_error 'RPC SCM actual error'
+        Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool]) 'RPC SCM call target differs.'
+        $success=$connection.win32_error -eq 0
+        $outcome=if ($success) { 'ALLOWED' } elseif ($connection.win32_error -eq 5) { 'DENIED' } else { 'ERROR' }
+        Assert-Lab ($connection.outcome -ceq $outcome -and $connection.passed -eq $success) 'RPC compared real SCM outcome differs.'
+        $snapshots=@('before');if (-not $success) { $snapshots+='after_failure' }
+        $summaries=@($child | Where-Object { $_.event -ceq 'scm_rpc_eei_summary' })
+        Assert-Lab ($summaries.Count -eq $snapshots.Count) 'RPC snapshots missing/duplicated.'
+        $sequence=@($thread)
+        foreach ($snapshot in $snapshots) {
+            $scmError=if ($snapshot -ceq 'before') { $null } else { $connection.win32_error }
+            $observation=Assert-ScmRpcSnapshot $child $snapshot $token.pid $thread.thread_id $scmError
+            $result[$snapshot]=$observation;$sequence+=@($observation.records);$sequence+=,$observation.summary
+        }
+        foreach ($row in @($child | Where-Object { $_.event -cin @('scm_rpc_eei_record','scm_rpc_eei_summary') })) { Assert-Lab ($row.snapshot -cin $snapshots) 'RPC unexpected snapshot.' }
+        $sequence+=,$connection
+        for ($i=1;$i -lt $sequence.Count;$i++) { Assert-Lab ([Array]::IndexOf($child,$sequence[$i]) -eq [Array]::IndexOf($child,$sequence[$i-1])+1) 'RPC same-thread receipt sequence differs.' }
+        $result.schema_valid=$true;$result.complete=$result.before.complete -and ($success -or $result.after_failure.complete)
+        $result.status=if ($result.complete) { 'VALIDATED_OBSERVATION_ONLY' } else { 'INCOMPLETE_OBSERVATION_ONLY' }
+        if (-not $success -and $result.before.complete -and $result.before.summary.total_records -eq 0 -and $result.after_failure.complete -and $result.after_failure.summary.total_records -gt 0) { $result.association='NEW_SAME_THREAD_RECORDS_BETWEEN_SNAPSHOTS_CAUSE_NOT_PROVEN' }
+    }
+    catch { $result.status='INVALID_OR_UNAVAILABLE';$result.failure=$_.Exception.Message }
+    return $result
+}
+
 function Assert-LuidText($Value, [string]$Name) {
     Assert-Lab ($Value -is [string] -and $Value -cmatch '^[0-9a-f]{8}:[0-9a-f]{8}$') "Canonical LUID/FILETIME required: $Name"
 }
@@ -965,8 +1315,9 @@ function Assert-ScmCharacterization([object[]]$Events, [string]$NativeEvidence, 
     $path=Join-Path $NativeEvidence 'nonadmin-processes.ndjson'
     $file=Get-FileEvidence $path 'SCM raw child report' 1048576
     Assert-Lab ($report.bytes -eq $file.bytes -and $report.sha256 -ceq $file.sha256) 'SCM child raw report changed after the protected parent measured it.'
-    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
+    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','scm_rpc_eei_record','scm_rpc_eei_summary','file_read','control_write','control_right','service_query','probe_summary'))
     foreach ($row in $child) { Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'SCM raw child event has an unbound actor/phase/PID.' }
+    $comparisonChild=@($child | Where-Object { $_.event -cnotin @('scm_rpc_eei_record','scm_rpc_eei_summary') })
     $context=Get-OneEvent $child 'scm_thread_token'
     $contextState=Assert-ScmThreadToken $context $actor.pid
     $connection=Get-OneEvent $child 'scm_connect'
@@ -974,7 +1325,7 @@ function Assert-ScmCharacterization([object[]]$Events, [string]$NativeEvidence, 
     Assert-True $connection.name_hash_valid 'SCM actual service name hash'
     Assert-True $connection.open_attempted 'SCM actual connect attempted'
     foreach ($field in @('mask','win32_error')) { Assert-UInt32 $connection[$field] "SCM connect.$field" }
-    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($child,$connection) -eq ([Array]::IndexOf($child,$context)+1)) 'SCM actual call lacks immediate thread-token/target binding.'
+    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($comparisonChild,$connection) -eq ([Array]::IndexOf($comparisonChild,$context)+1)) 'SCM actual call lacks immediate thread-token/target binding.'
     if ($connection.win32_error -eq 0) { Assert-Lab ($connection.outcome -ceq 'ALLOWED' -and $connection.passed) 'Successful actual SCM call has an inconsistent result.' }
     elseif ($connection.win32_error -eq 5) { Assert-Lab ($connection.outcome -ceq 'DENIED' -and -not $connection.passed) 'Actual SCM access denial is inconsistent.' }
     else { Assert-Lab ($connection.outcome -ceq 'ERROR' -and -not $connection.passed) 'Actual SCM infrastructure failure is inconsistent.' }
@@ -1110,15 +1461,16 @@ function Assert-AuthzScmCharacterization([object[]]$Events, [string]$NativeEvide
     $path=Join-Path $NativeEvidence 'nonadmin-processes.ndjson'
     $file=Get-FileEvidence $path 'Authz actual child report' 1048576
     Assert-Lab ($report.bytes -eq $file.bytes -and $report.sha256 -ceq $file.sha256) 'Authz comparison child report changed after protected parent observation.'
-    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
+    $child=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','scm_rpc_eei_record','scm_rpc_eei_summary','file_read','control_write','control_right','service_query','probe_summary'))
     foreach ($row in $child) { Assert-UInt32 $row.pid 'Authz compared child PID';Assert-Lab ($row.actor -ceq 'standard' -and $row.phase -ceq 'processes' -and $row.pid -eq $actor.pid) 'Authz comparison has an unbound child row.' }
+    $comparisonChild=@($child | Where-Object { $_.event -cnotin @('scm_rpc_eei_record','scm_rpc_eei_summary') })
     $thread=Get-OneEvent $child 'scm_thread_token'
     $threadState=Assert-ScmThreadToken $thread $actor.pid
     $connection=Get-OneEvent $child 'scm_connect'
     Assert-Fields $connection @('event','actor','phase','pid','object','service_name_sha256','name_hash_valid','open_attempted','mask','outcome','win32_error','passed') 'Authz compared actual SCM connect'
     foreach ($field in @('name_hash_valid','open_attempted')) { Assert-True $connection[$field] "Authz compared SCM.$field" }
     foreach ($field in @('mask','win32_error')) { Assert-UInt32 $connection[$field] "Authz compared SCM.$field" }
-    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($child,$connection) -eq ([Array]::IndexOf($child,$thread)+1)) 'Authz comparison lacks immediate real SCM call context/target binding.'
+    Assert-Lab ($connection.object -ceq 'scm' -and $connection.mask -eq 1 -and $connection.service_name_sha256 -ceq (Get-TextSha256 ('cos_h3b_'+$Nonce) -Utf16LE) -and $connection.passed -is [bool] -and [Array]::IndexOf($comparisonChild,$connection) -eq ([Array]::IndexOf($comparisonChild,$thread)+1)) 'Authz comparison lacks immediate real SCM call context/target binding.'
     if ($connection.win32_error -eq 0) { Assert-Lab ($connection.outcome -ceq 'ALLOWED' -and $connection.passed) 'Actual SCM success is inconsistent.' }
     elseif ($connection.win32_error -eq 5) { Assert-Lab ($connection.outcome -ceq 'DENIED' -and -not $connection.passed) 'Actual SCM denial is inconsistent.' }
     else { Assert-Lab ($connection.outcome -ceq 'ERROR' -and -not $connection.passed) 'Actual SCM infrastructure failure is inconsistent.' }
@@ -1632,7 +1984,7 @@ function Assert-ServiceCustodyEvidence([string]$NativeEvidence, [string]$HostLog
         foreach ($field in @('pid','bytes')) { Assert-Integer $copied[$field] "copied report.$field" }
         foreach ($field in @('copied','valid')) { Assert-True $copied[$field] "copied report.$field" }
         Assert-Lab ($copied.actor -ceq 'standard' -and $copied.pid -eq $token.pid -and $copied.source_report -ceq $name -and $copied.bytes -eq $reportBytes.bytes -and $copied.sha256 -ceq $reportBytes.sha256) 'Copied report bytes/actor identity differ.'
-        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','file_read','control_write','control_right','service_query','probe_summary'))
+        $childEvents=@(Read-LabEvents $path @('file_right','ancestor_right','process_right','service_right','scm_right','scm_connect','scm_thread_token','scm_rpc_eei_record','scm_rpc_eei_summary','file_read','control_write','control_right','service_query','probe_summary'))
         $childSummaries+=Assert-ChildReport $childEvents $phase $ancestors $token.pid $targets $files $serviceFacts
         $exit=Get-OneEvent $events 'h3s_probe_exit' @{phase=$phase}
         $exitFields=@('event','actor','phase','pid','exit_code','exit_code_observed','exit_code_query_error','valid')
@@ -1792,6 +2144,7 @@ $receipt=[ordered]@{
     install_root=$installRoot;recovery_root=$recoveryRoot;
     primary_timeout_seconds=$harnessTimeoutSeconds;recovery_timeout_seconds=$recoveryTimeoutSeconds;build_timeout_seconds=$BuildTimeoutSeconds;
     diagnostic_pair_execution_budget_seconds=8;logon_diagnostic_process_timeout_seconds=2;profile_diagnostic_process_timeout_seconds=6;profile_diagnostic_operation_timeout_seconds=3;process_termination_confirmation_grace_seconds=5;process_output_drain_budget_seconds=5
+    profile_event_process_timeout_seconds=5;profile_event_records_per_channel=256;profile_event_sentinel_records=1;profile_event_xml_byte_cap=32768;profile_event_output_byte_cap=524288
 }
 $exitCode=1
 $primaryValidated=$false
@@ -1811,12 +2164,17 @@ $characterization=[ordered]@{schema='continuityos.h3.service-custody-characteriz
 $profileDiagnosticsVerified=$false
 $profileDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
 $logonDiagnosticLifecycles=@{after_primary=@{started=$false;pid=0;termination_verified=$false};after_recovery=@{started=$false;pid=0;termination_verified=$false}}
+$profileEventLifecycle=@{started=$false;pid=0;termination_verified=$false}
+$profileEventObservation=$null
+$rpcObservation=$null
 $copy=$null
 $controllerSid=$null
 $identity=$null
 $provisioning=@{created=$false;path=$recoveryRoot;directory_file_id='';executable_created=$false;executable_path='';executable_file_id=''}
 $primaryLifecycle=@{started=$false;pid=0;termination_verified=$false}
 $recoveryLifecycle=@{started=$false;pid=0;termination_verified=$false}
+$primaryTimeBounds=@{start_call_before_utc=$null;termination_observed_at_utc=$null;pid=0}
+$recoveryTimeBounds=@{start_call_before_utc=$null;termination_observed_at_utc=$null;pid=0}
 try {
     $receipt['git_head']=Read-Git @('rev-parse','HEAD')
     $receipt['git_tree']=Read-Git @('rev-parse','HEAD^{tree}')
@@ -1851,7 +2209,7 @@ try {
     Write-Receipt (Join-Path $evidenceRoot 'protected-recovery-copy.json') $copy
     [void](Assert-ProtectedRecoveryCopy $copy $controllerSid)
     $nativeAttempted=$true
-    $native=Invoke-BoundedProcess -Executable $copy.executable.path -Arguments @('--lab',$installRoot,$nativeEvidence,$server,$verifier) -WorkingDirectory $recoveryRoot -TimeoutSeconds $harnessTimeoutSeconds -Lifecycle $primaryLifecycle
+    $native=Invoke-BoundedProcess -Executable $copy.executable.path -Arguments @('--lab',$installRoot,$nativeEvidence,$server,$verifier) -WorkingDirectory $recoveryRoot -TimeoutSeconds $harnessTimeoutSeconds -Lifecycle $primaryLifecycle -TimeBounds $primaryTimeBounds
     Write-Receipt (Join-Path $evidenceRoot 'harness-command.json') $native
     $hostLog=Join-Path $evidenceRoot 'service-custody-host.stdout.ndjson'
     [IO.File]::WriteAllText($hostLog,$native.stdout,[Text.UTF8Encoding]::new($false))
@@ -1884,7 +2242,7 @@ finally {
             Assert-Lab $primaryLifecycle.termination_verified 'Primary termination is unknown; concurrent recovery is prohibited.'
             [void](Assert-ProtectedRecoveryCopy $copy $controllerSid)
             $recoveryAttempted=$true
-            $recovery=Invoke-BoundedProcess -Executable $copy.executable.path -Arguments @('--cleanup-owned',(Join-Path $installRoot 'ownership.bin'),$nonce) -WorkingDirectory $recoveryRoot -TimeoutSeconds $recoveryTimeoutSeconds -Lifecycle $recoveryLifecycle
+            $recovery=Invoke-BoundedProcess -Executable $copy.executable.path -Arguments @('--cleanup-owned',(Join-Path $installRoot 'ownership.bin'),$nonce) -WorkingDirectory $recoveryRoot -TimeoutSeconds $recoveryTimeoutSeconds -Lifecycle $recoveryLifecycle -TimeBounds $recoveryTimeBounds
             Write-Receipt (Join-Path $evidenceRoot 'recovery-command.json') $recovery
             $recoveryLog=Join-Path $evidenceRoot 'recovery.stdout.ndjson'
             [IO.File]::WriteAllText($recoveryLog,$recovery.stdout,[Text.UTF8Encoding]::new($false))
@@ -1902,18 +2260,23 @@ finally {
             catch { $receipt['after_recovery_diagnostic_pair_failure']=$_.Exception.Message }
         }
     }
+    # This independent read-only observation occurs after owned recovery and the
+    # unchanged LSA/CIM pair. Its result never promotes any acceptance gate.
+    $eventExitsConfirmed=$nativeAttempted -and $recoveryAttempted -and $primaryLifecycle.termination_verified -and $recoveryLifecycle.termination_verified -and $primaryTimeBounds.pid -eq $primaryLifecycle.pid -and $recoveryTimeBounds.pid -eq $recoveryLifecycle.pid
+    $profileEventObservation=Invoke-ServiceProfileEventObservation $serviceProfileIdentity $primaryTimeBounds $recoveryTimeBounds $eventExitsConfirmed $copy $controllerSid $profileEventLifecycle
     try {
         $characterization=Get-ServiceCustodyCharacterization $native $nativeEvidence $serviceProfileIdentity $logonDiagnostics $nonce $installRoot
     }
     catch {
         $characterization=[ordered]@{schema='continuityos.h3.service-custody-characterization/v2';active_method='AUTHZ_QUERY_ONLY';status='INVALID_OR_UNAVAILABLE';validation_passed=$false;diagnostic_failure=$_.Exception.Message;promotes_native_result=$false}
     }
+    $rpcObservation=Get-ScmRpcObservation $native $nativeEvidence $nonce $installRoot
     if ($primaryValidated -and $recoveryValidated) {
         try { Assert-ProfileObservations $profileDiagnostics $serviceProfileIdentity;$profileDiagnosticsVerified=$true }
         catch { $receipt['profile_diagnostic_validation_failure']=$_.Exception.Message }
     }
     try {
-        $diagnosticsTerminated=@(@($profileDiagnosticLifecycles.Values)+@($logonDiagnosticLifecycles.Values) | Where-Object { $_.started -and -not $_.termination_verified }).Count -eq 0
+        $diagnosticsTerminated=@(@($profileDiagnosticLifecycles.Values)+@($logonDiagnosticLifecycles.Values)+@($profileEventLifecycle) | Where-Object { $_.started -and -not $_.termination_verified }).Count -eq 0
         Assert-Lab ((-not $nativeAttempted -or $primaryLifecycle.termination_verified) -and (-not $recoveryAttempted -or $recoveryLifecycle.termination_verified) -and $diagnosticsTerminated) 'Helper removal is blocked until native and diagnostic invocations are confirmed terminated.'
         if ($null -ne $copy) {
             $helperCleanup=Remove-ProtectedRecoveryCopy $copy $controllerSid
@@ -1939,6 +2302,8 @@ finally {
     catch { $receipt['baseline_after_failure']=$_.Exception.Message }
     try {
         Write-Receipt (Join-Path $evidenceRoot 'characterization.json') $characterization
+        Write-Receipt (Join-Path $evidenceRoot 'profile-events.json') $profileEventObservation
+        Write-Receipt (Join-Path $evidenceRoot 'scm-rpc.json') $rpcObservation
         foreach ($name in @('run.json','source-files.json','toolchain.json','compile-command.json','native-artifacts.json','generated-h3_probe.h','generated-h3_probe_c.c','generated-h3_probe_s.c')) { Copy-CuratedFile (Join-Path $b0Root 'evidence') $name (Join-Path $evidenceRoot 'b0-build') }
         foreach ($name in @('nonadmin-artifacts.ndjson','nonadmin-pin.ndjson','nonadmin-processes.ndjson','service.ndjson','broker.stdout.log','broker.stderr.log','verifier.stdout.log','verifier.stderr.log','wrongpin.stdout.log','wrongpin.stderr.log')) { Copy-CuratedFile $nativeEvidence $name (Join-Path $evidenceRoot 'native') }
         $curationComplete=$true
@@ -1949,6 +2314,11 @@ finally {
     $receipt['protected_helper_cleanup_verified']=$helperRemoved
     $receipt['primary_lifecycle']=$primaryLifecycle
     $receipt['recovery_lifecycle']=$recoveryLifecycle
+    $receipt['primary_time_bounds']=$primaryTimeBounds
+    $receipt['recovery_time_bounds']=$recoveryTimeBounds
+    $receipt['profile_event_diagnostic']=$profileEventObservation
+    $receipt['profile_event_lifecycle']=$profileEventLifecycle
+    $receipt['scm_rpc_diagnostic']=$rpcObservation
     $receipt['profile_diagnostics']=$profileDiagnostics
     $receipt['profile_diagnostics_verified']=$profileDiagnosticsVerified
     $receipt['profile_diagnostic_lifecycles']=$profileDiagnosticLifecycles

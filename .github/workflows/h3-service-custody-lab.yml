@@ -67,6 +67,7 @@ jobs:
           New-Item -ItemType Directory -Path $upload | Out-Null
           $files = @(
             'run.json', 'characterization.json', 'source-files.json', 'toolchain.json', 'compile-command.json',
+            'profile-events.json', 'scm-rpc.json',
             'native-artifacts.json', 'b0-build-command.json', 'b0-input-binaries.json',
             'protected-recovery-copy.json', 'protected-recovery-cleanup.json',
             'harness-command.json', 'recovery-command.json',

@@ -15,6 +15,12 @@ C07 query-only Authz revision starts from verified clean candidate
 token-access prerequisite failure in C06. It retains C06's exact source and
 failed/incomplete results under their original identities.
 
+C08 bounded observation revision starts from verified clean candidate
+`6190dd646a222d8ee3584fc836f15cc03098fcfa`, tree
+`af96ee03b0ab97771be178c2479451d668e906e4`. It observes the RPC call boundary
+and existing profile-service events after C07 established an offline/actual
+SCM disagreement. The sealed C06/C07 payload remains byte-identical.
+
 **Specification: Draft. Implementation/execution status must be established by
 the subsequent exact source commit and Windows receipts. This document is not
 a passing test result. Production C0, full T11/T12, T40 and full R7B1 remain
@@ -389,6 +395,86 @@ ordinary-actor no-thread-token condition, all 85 fixed checks, full B0, final
 snapshots and complete cleanup. Authz ALLOWED with real SCM DENIED would record
 a bounded disagreement between the offline engine and the real call; it would
 not identify the actual server/RPC/mandatory-policy cause or repair the profile.
+
+### C08: immediate RPC and profile-service observations
+
+[C07 execution](https://github.com/bitmaster162/continuityos/actions/runs/46205179902)
+completed the query-only Authz contrast: source and context identities matched,
+and Authz granted CONNECT mask 1 against the measured SCM descriptor. The
+unchanged ordinary child call still returned error 5 with no calling-thread
+token. These are sequential observations; the actual server security context
+and the cause of the difference remain unobserved. The controller's separate
+TOKEN_DUPLICATE open failure concerns access to the token object and does not
+by itself explain the child's SCM result.
+
+C07 again observed the original bound service logon session absent and a later
+exact-SID CIM result with Loaded=true and refCount=null, while DeleteProfileW
+returned error 32. The inspected owned lifecycle closes service/child process,
+thread, pipe and SCM handles before profile deletion. No owned LoadUserProfile
+call or PROFILEINFO.hProfile exists in this harness. Adding an arbitrary
+UnloadUserProfile call is not an established remedy: its documented argument
+is the handle returned by LoadUserProfile. See
+[UnloadUserProfile](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-unloaduserprofile).
+
+C08 therefore adds observations at the two unobserved boundaries. It is not a
+claim of remediation and does not replace the C07 Authz or actual-access
+observations.
+
+For SCM, inspect the current thread's existing RPC extended-error chain before
+the single unchanged OpenSCManagerW call. End that enumeration before the call.
+After a failed real call, save GetLastError immediately, then start the post
+enumeration before logging or another Win32 operation can overwrite the
+extended error information. Use a fixed cap of eight post records, preserve
+actual start/count/next/end statuses and missing-record flags, and distinguish
+empty, failed, truncated and complete observations. Read numeric fields and
+parameter types without exporting computer names, strings, pointers or binary
+contents. Copy scalar observations before ending the borrowed-data lifetime.
+See [enumeration ordering](https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/nf-rpcasync-rpcerrorstartenumeration)
+and [record parameters and ownership](https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/nf-rpcasync-rpcerrorgetnextrecord).
+
+Do not clear the thread's RPC error information or enable its propagation.
+Microsoft reserves explicit caller clearing for cases not used by this probe;
+see [RpcErrorClearInformation](https://learn.microsoft.com/en-us/windows/win32/api/rpcasync/nf-rpcasync-rpcerrorclearinformation).
+A nonempty or unobserved pre-chain prevents attributing a later chain solely to
+this call. A confirmed empty pre-chain followed by a new post-chain only locates
+that information within the API-call boundary; it does not establish the
+underlying SCM, RPC or policy cause. An empty post-chain does not exclude RPC.
+Preserve DetectionLocation as a raw number; historical Windows XP code tables
+do not establish its meaning on the measured Windows2022 image.
+Extended error data is best-effort and version-dependent, so no access decision,
+cleanup action or primary success condition depends on its contents. See
+[RPC extended-error reliability](https://learn.microsoft.com/en-us/windows/win32/rpc/reliability-of-extended-error-information).
+
+For profiles, read only the existing Application and User Profile Service
+Operational logs from immediately before the primary process-start call through
+the observed recovery termination. These outer timestamps bound the run; they
+do not claim the exact kernel process-creation or exit time.
+Microsoft identifies these as the first diagnostics for profile load/unload
+problems; see [profile event troubleshooting](https://learn.microsoft.com/en-us/troubleshoot/windows-server/user-profiles-and-logon/troubleshoot-user-profiles-events).
+Do not enable Diagnostic/ETW logging, alter a channel, or change a service or
+policy. Limit each channel to 256 provider events plus a truncation sentinel,
+each matched XML to 32768 UTF-8 bytes and total output to 524288 bytes. Use a
+separate five-second event-observer execution budget with the existing separate
+five-second termination and output-drain limits. Existing primary, recovery,
+cleanup and LSA/CIM budgets are unchanged.
+
+Bind retained raw XML through exact structured event-data equality to the
+measured owned service SID or unique service account. Preserve channel, provider,
+record ID, UTC and activity metadata, and count unbound rows separately. A
+System/Execution process ID identifies the event emitter; it is not evidence of
+a profile holder. Do not infer identity from substring matching or export
+unrelated event bodies. Missing or disabled channels, empty results, unbound
+rows, query/parse failures, caps and timeout remain distinct. Completeness is
+limited to the selected provider, channels, time window and binding rule.
+Events written after the read cutoff remain unobserved. An empty owned selection
+does not prove that no unload attempt occurred.
+
+Validate these observations separately even when the primary run fails. New
+observers must terminate and preserve evidence ownership; their success cannot
+convert a failed primary/recovery result into PASS. Full ordinary-actor
+admission, all 85 fixed denials, positive controls, complete B0, final stability
+snapshots and full owned cleanup remain required. Neither a profile event nor
+an RPC record changes C0, full R7B1, T11/T12 or T40 production acceptance.
 
 Normal cleanup runs on every native path. A separate bounded `--cleanup-owned`
 mode lets PowerShell finally reconcile a controller failure using the protected

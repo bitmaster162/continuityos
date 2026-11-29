@@ -2,6 +2,8 @@
  * an unexpectedly granted mutation/injection/service-control operation. */
 #include "h3_service_custody.h"
 #include <errno.h>
+#include <rpc.h>
+#include <rpcasync.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -360,6 +362,178 @@ static void diagnostic_luid(char out[32], LUID value, int observed)
     else (void)StringCchCopyA(out, 32, "null");
 }
 
+#define H3S_RPC_EEI_RECORD_CAP 8u
+#if MaxNumberOfEEInfoParams != 4
+#error The fixed RPC EEI receipt schema requires four parameter slots.
+#endif
+/* Bind the runner's fixed numeric schema to the SDK used by the native build. */
+typedef char H3sRpcEeiSchemaConstants[(RPC_EEINFO_VERSION == 1 && RPC_S_ENTRY_NOT_FOUND == 1761
+    && eeptAnsiString == 1 && eeptUnicodeString == 2 && eeptLongVal == 3 && eeptShortVal == 4
+    && eeptPointerVal == 5 && eeptNone == 6 && eeptBinary == 7
+    && EEInfoPreviousRecordsMissing == 1 && EEInfoNextRecordsMissing == 2 && EEInfoUseFileTime == 4) ? 1 : -1];
+
+typedef struct ScmRpcEeiRecord {
+    DWORD version, generator_pid, component, status, detection_location, flags;
+    FILETIME filetime;
+    int parameter_count, parameter_type[MaxNumberOfEEInfoParams];
+    LONG parameter_value[MaxNumberOfEEInfoParams];
+    unsigned int parameter_present, value_present;
+    int valid;
+} ScmRpcEeiRecord;
+
+typedef struct ScmRpcEeiObservation {
+    RPC_STATUS start_status, count_status, next_status, end_status;
+    int count_attempted, next_attempted, end_attempted, total_records;
+    DWORD records_captured, next_calls, missing_record_flags, unknown_record_flags;
+    int truncated, complete, valid;
+    ScmRpcEeiRecord records[H3S_RPC_EEI_RECORD_CAP];
+} ScmRpcEeiObservation;
+
+/* Copy only fixed numeric fields while RPC owns the enumeration. In particular,
+ * never dereference, copy, hash, or serialize a string, pointer, or binary value. */
+static void copy_scm_rpc_eei_record(ScmRpcEeiRecord *record, const RPC_EXTENDED_ERROR_INFO *source)
+{
+    int index;
+    ZeroMemory(record, sizeof(*record));
+    record->version = source->Version; record->generator_pid = source->ProcessID;
+    record->component = source->GeneratingComponent; record->status = source->Status;
+    record->detection_location = source->DetectionLocation; record->flags = source->Flags;
+    record->filetime = source->u.FileTime; record->parameter_count = source->NumberOfParameters;
+    record->valid = source->Version == RPC_EEINFO_VERSION
+        && source->NumberOfParameters >= 0 && source->NumberOfParameters <= MaxNumberOfEEInfoParams;
+    if (!record->valid) return;
+    for (index = 0; index < source->NumberOfParameters; ++index) {
+        const RPC_EE_INFO_PARAM *parameter = &source->Parameters[index];
+        record->parameter_present |= 1u << index;
+        record->parameter_type[index] = (int)parameter->ParameterType;
+        switch (parameter->ParameterType) {
+        case eeptLongVal:
+            record->parameter_value[index] = parameter->u.LVal;
+            record->value_present |= 1u << index;
+            break;
+        case eeptShortVal:
+            record->parameter_value[index] = parameter->u.SVal;
+            record->value_present |= 1u << index;
+            break;
+        case eeptAnsiString: case eeptUnicodeString: case eeptPointerVal:
+        case eeptNone: case eeptBinary:
+            break;
+        default:
+            record->valid = 0;
+            break;
+        }
+    }
+}
+
+/* This routine's first API is StartEnumeration. The post-failure caller invokes
+ * it immediately after saving the actual OpenSCManager error, before logging.
+ * No ClearInformation/AddRecord, propagation-policy change, or retry is used.
+ * RPC owns borrowed data until EndEnumeration; only scalar copies survive it. */
+static void observe_scm_rpc_eei(ScmRpcEeiObservation *observation)
+{
+    RPC_ERROR_ENUM_HANDLE enumeration;
+    RPC_EXTENDED_ERROR_INFO information;
+    DWORD target, index;
+    int records_valid = 1;
+    ZeroMemory(observation, sizeof(*observation));
+    ZeroMemory(&enumeration, sizeof(enumeration));
+    observation->start_status = RpcErrorStartEnumeration(&enumeration);
+    if (observation->start_status == RPC_S_ENTRY_NOT_FOUND) {
+        observation->complete = 1; observation->valid = 1; return;
+    }
+    if (observation->start_status != RPC_S_OK) return;
+    observation->count_attempted = 1;
+    observation->count_status = RpcErrorGetNumberOfRecords(&enumeration, &observation->total_records);
+    if (observation->count_status != RPC_S_OK || observation->total_records < 0) goto done;
+    observation->truncated = (DWORD)observation->total_records > H3S_RPC_EEI_RECORD_CAP;
+    target = observation->truncated ? H3S_RPC_EEI_RECORD_CAP : (DWORD)observation->total_records;
+    for (index = 0; index < target; ++index) {
+        ScmRpcEeiRecord *record;
+        ZeroMemory(&information, sizeof(information));
+        information.Version = RPC_EEINFO_VERSION;
+        information.NumberOfParameters = MaxNumberOfEEInfoParams;
+        information.Flags = EEInfoUseFileTime;
+        observation->next_attempted = 1; ++observation->next_calls;
+        observation->next_status = RpcErrorGetNextRecord(&enumeration, FALSE, &information);
+        if (observation->next_status != RPC_S_OK) goto done;
+        record = &observation->records[observation->records_captured++];
+        copy_scm_rpc_eei_record(record, &information);
+        observation->missing_record_flags |= record->flags & (EEInfoPreviousRecordsMissing | EEInfoNextRecordsMissing);
+        observation->unknown_record_flags |= record->flags
+            & ~(DWORD)(EEInfoPreviousRecordsMissing | EEInfoNextRecordsMissing | EEInfoUseFileTime);
+        if (!record->valid) { records_valid = 0; goto done; }
+    }
+    if (!observation->truncated) {
+        /* The final successful record returns OK; the following call must be
+         * ENTRY_NOT_FOUND (1761), not ERROR_NO_MORE_ITEMS (259). This sentinel
+         * yields at most cap + 1 calls and never stores a ninth record. */
+        ZeroMemory(&information, sizeof(information));
+        information.Version = RPC_EEINFO_VERSION;
+        information.NumberOfParameters = MaxNumberOfEEInfoParams;
+        information.Flags = EEInfoUseFileTime;
+        observation->next_attempted = 1; ++observation->next_calls;
+        observation->next_status = RpcErrorGetNextRecord(&enumeration, FALSE, &information);
+        if (observation->next_status != RPC_S_ENTRY_NOT_FOUND) {
+            if (observation->next_status == RPC_S_OK) observation->truncated = 1;
+            goto done;
+        }
+    }
+    observation->valid = records_valid && observation->records_captured == target
+        && (observation->truncated ? observation->next_status == RPC_S_OK
+            : observation->next_status == RPC_S_ENTRY_NOT_FOUND);
+done:
+    observation->end_attempted = 1;
+    observation->end_status = RpcErrorEndEnumeration(&enumeration);
+    observation->valid = observation->valid && observation->end_status == RPC_S_OK;
+    observation->complete = observation->valid && !observation->truncated
+        && observation->missing_record_flags == 0 && observation->unknown_record_flags == 0;
+}
+
+static void emit_scm_rpc_eei(Probe *probe, const char *snapshot, DWORD thread_id,
+        DWORD scm_error, int scm_error_observed, const ScmRpcEeiObservation *observation)
+{
+    char scm_json[32], count_json[32], total_json[32], next_json[32], end_json[32], missing_json[32];
+    DWORD index;
+    int total_observed = observation->start_status == RPC_S_ENTRY_NOT_FOUND
+        || (observation->count_attempted && observation->count_status == RPC_S_OK);
+    diagnostic_number(scm_json, scm_error, scm_error_observed);
+    diagnostic_number(count_json, (DWORD)observation->count_status, observation->count_attempted);
+    if (total_observed) (void)StringCchPrintfA(total_json, ARRAYSIZE(total_json), "%d", observation->total_records);
+    else (void)StringCchCopyA(total_json, ARRAYSIZE(total_json), "null");
+    diagnostic_number(next_json, (DWORD)observation->next_status, observation->next_attempted);
+    diagnostic_number(end_json, (DWORD)observation->end_status, observation->end_attempted);
+    diagnostic_number(missing_json, observation->missing_record_flags, total_observed);
+    for (index = 0; index < observation->records_captured; ++index) {
+        const ScmRpcEeiRecord *record = &observation->records[index];
+        char types[MaxNumberOfEEInfoParams][32], values[MaxNumberOfEEInfoParams][32];
+        unsigned int parameter;
+        for (parameter = 0; parameter < MaxNumberOfEEInfoParams; ++parameter) {
+            if (record->parameter_present & (1u << parameter))
+                (void)StringCchPrintfA(types[parameter], ARRAYSIZE(types[parameter]), "%d", record->parameter_type[parameter]);
+            else (void)StringCchCopyA(types[parameter], ARRAYSIZE(types[parameter]), "null");
+            if (record->value_present & (1u << parameter))
+                (void)StringCchPrintfA(values[parameter], ARRAYSIZE(values[parameter]), "%ld", record->parameter_value[parameter]);
+            else (void)StringCchCopyA(values[parameter], ARRAYSIZE(values[parameter]), "null");
+        }
+        (void)emit(probe, "scm_rpc_eei_record", "\"snapshot\":\"%s\",\"thread_id\":%lu,\"index\":%lu,"
+            "\"version\":%lu,\"generator_pid\":%lu,\"component\":%lu,\"status\":%lu,\"detection_location\":%lu,\"flags\":%lu,"
+            "\"filetime_high\":%lu,\"filetime_low\":%lu,\"parameter_count\":%d,"
+            "\"p0_type\":%s,\"p0_value\":%s,\"p1_type\":%s,\"p1_value\":%s,"
+            "\"p2_type\":%s,\"p2_value\":%s,\"p3_type\":%s,\"p3_value\":%s,\"diagnostic_only\":true,\"valid\":%s",
+            snapshot, thread_id, index, record->version, record->generator_pid, record->component,
+            record->status, record->detection_location, record->flags, record->filetime.dwHighDateTime,
+            record->filetime.dwLowDateTime, record->parameter_count, types[0], values[0], types[1], values[1],
+            types[2], values[2], types[3], values[3], probe_bool(record->valid));
+    }
+    (void)emit(probe, "scm_rpc_eei_summary", "\"snapshot\":\"%s\",\"thread_id\":%lu,\"scm_mask\":%lu,\"scm_open_error\":%s,"
+        "\"start_status\":%lu,\"count_status\":%s,\"total_records\":%s,\"record_cap\":%u,\"records_captured\":%lu,"
+        "\"next_calls\":%lu,\"next_status\":%s,\"end_status\":%s,\"truncated\":%s,\"missing_record_flags\":%s,"
+        "\"complete\":%s,\"diagnostic_only\":true,\"valid\":%s", snapshot, thread_id, (DWORD)SC_MANAGER_CONNECT,
+        scm_json, (DWORD)observation->start_status, count_json, total_json, H3S_RPC_EEI_RECORD_CAP,
+        observation->records_captured, observation->next_calls, next_json, end_json, probe_bool(observation->truncated),
+        missing_json, probe_bool(observation->complete), probe_bool(observation->valid));
+}
+
 /* Observation only: never impersonate, revert, or replace the real SCM call. */
 static void observe_scm_thread_token(Probe *probe)
 {
@@ -423,8 +597,9 @@ done:
 static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
 {
     SC_HANDLE manager, requested;
+    ScmRpcEeiObservation eei_before, eei_after;
     char name_hash[65];
-    DWORD error;
+    DWORD error, thread_id;
     int allowed, passed;
     size_t index;
     if (!wide_hash(name, name_hash)) {
@@ -436,9 +611,18 @@ static void service_checks(Probe *probe, const wchar_t *name, DWORD service_pid)
         return;
     }
     observe_scm_thread_token(probe);
+    thread_id = GetCurrentThreadId();
+    observe_scm_rpc_eei(&eei_before);
     SetLastError(ERROR_SUCCESS);
     manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     allowed = manager != NULL; error = allowed ? ERROR_SUCCESS : GetLastError();
+    if (!allowed) observe_scm_rpc_eei(&eei_after);
+    /* Both snapshots are already captured before any receipt I/O. A nonempty
+     * or unobserved pre-chain prevents fresh attribution; an empty post-chain
+     * does not exclude RPC. Neither observation establishes SCM causation. */
+    emit_scm_rpc_eei(probe, "before", thread_id, ERROR_SUCCESS, 0, &eei_before);
+    if (!allowed) emit_scm_rpc_eei(probe, "after_failure", thread_id, error, 1, &eei_after);
+    SetLastError(error);
     (void)emit(probe, "scm_connect", "\"object\":\"scm\",\"service_name_sha256\":\"%s\","
         "\"name_hash_valid\":true,\"open_attempted\":true,\"mask\":%lu,"
         "\"outcome\":\"%s\",\"win32_error\":%lu,\"passed\":%s",
