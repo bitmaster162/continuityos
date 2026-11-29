@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSourceSha,
     [string]$OutputRoot='',
-    [ValidateSet('Lifecycle','EntryProbe')][string]$Mode='Lifecycle'
+    [ValidateSet('Lifecycle','EntryProbe','PreCrtProbe')][string]$Mode='Lifecycle'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -13,7 +13,9 @@ $NativeTimeoutSeconds=60
 $NativeByteBudget=1048576
 $ReportByteBudget=336
 $EntryProbe=$Mode -eq 'EntryProbe'
-if($EntryProbe){$cases=@('entry')}else{$cases=@('normal','cancelled','killed')}
+$PreCrtProbe=$Mode -eq 'PreCrtProbe'
+$ProbeMode=$EntryProbe -or $PreCrtProbe
+if($PreCrtProbe){$cases=@('precrt')}elseif($EntryProbe){$cases=@('entry')}else{$cases=@('normal','cancelled','killed')}
 $reportNames=@('A-ready.bin','B-ready.bin','A-initial.bin','B-initial.bin','B-peer_after.bin','A-ack.bin','B-ack.bin')
 $sourcePaths=@(
     'native/windows/h3_task_lifecycle.c',
@@ -29,6 +31,9 @@ $sourcePaths=@(
 )
 if($EntryProbe){
     $sourcePaths+=@('continuityos/h3/entry_probe.py','tests/test_h3_entry_probe.py','docs/C14_ENTRY_PROBE_20261129.md')
+}
+if($PreCrtProbe){
+    $sourcePaths+=@('continuityos/h3/precrt_probe.py','tests/test_h3_precrt_probe.py','docs/C15_PRECRT_ENTRY_PROBE_20261129.md')
 }
 
 # C12 task-only disposable lab. No production/runtime admission.
@@ -166,6 +171,13 @@ public static class H3TLRuntime {
 function Assert-Lab([bool]$Condition,[string]$Message) {
     if(-not $Condition){throw $Message}
 }
+function Get-ImportedDllNames([string]$Text) {
+    $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($line in @($Text -split "`r?`n")) {
+        if($line -cmatch '^    ([A-Za-z0-9_.-]+\.dll)\s*$'){[void]$names.Add($Matches[1].ToLowerInvariant())}
+    }
+    return @($names | Sort-Object)
+}
 function Write-Receipt([string]$Path,$Value) {
     $Value | ConvertTo-Json -Depth 24 | Set-Content -LiteralPath $Path -Encoding utf8NoBOM
 }
@@ -296,11 +308,13 @@ function Build-TaskLifecycle([string]$BuildRoot) {
     Assert-Lab ($discovery.exit_code -eq 0 -and [bool]$discovery.stdout.Trim()) 'Visual C++ installation unavailable.'
     $vcvars=Join-Path $discovery.stdout.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
     $source=Join-Path $repo 'native\windows\h3_task_lifecycle.c'
+    $object=Join-Path $BuildRoot 'h3_task_lifecycle.obj'
     $binary=Join-Path $BuildRoot 'h3_task_lifecycle.exe'
+    $precrt=Join-Path $BuildRoot 'h3_task_lifecycle_precrt.exe'
     $toolProbe=Join-Path $BuildRoot 'capture-toolchain.ps1'
     $toolReceipt=Join-Path $evidenceRoot 'toolchain.json'
     $pwsh=Join-Path $PSHOME 'pwsh.exe'
-    foreach($path in @($vcvars,$source,$BuildRoot,$binary,$toolProbe,$toolReceipt,$pwsh)) {
+    foreach($path in @($vcvars,$source,$BuildRoot,$object,$binary,$precrt,$toolProbe,$toolReceipt,$pwsh)) {
         Assert-Lab ($path -notmatch '[%"!&|<>^\r\n]') 'Unsupported build path metacharacter.'
     }
     Assert-Lab (Test-Path -LiteralPath $vcvars -PathType Leaf) 'vcvars64 unavailable.'
@@ -314,9 +328,12 @@ foreach($name in @('cl.exe','link.exe','dumpbin.exe')) {
     $item=Get-Item -LiteralPath $path
     $tools += [ordered]@{name=$name;path=$path;file_version=$item.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';link_policy='/WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib','delayimp.lib')} |
+[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';link_policy='/WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';precrt_link_policy='/WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib','delayimp.lib')} |
     ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding utf8NoBOM
 '@ | Set-Content -LiteralPath $toolProbe -Encoding utf8NoBOM
+    $precrtLink=if($PreCrtProbe){
+        "link.exe /nologo /WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /OUT:`"$precrt`" `"$object`" /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib`r`nif errorlevel 1 exit /b %errorlevel%"
+    }else{''}
     $batch=Join-Path $BuildRoot 'build.cmd'
     @"
 @echo off
@@ -325,7 +342,9 @@ call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
 "$pwsh" -NoLogo -NoProfile -NonInteractive -File "$toolProbe" -Output "$toolReceipt"
 if errorlevel 1 exit /b %errorlevel%
-cl.exe /nologo /W4 /WX /O2 /MT /TC /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fo"$BuildRoot\h3_task_lifecycle.obj" /Fe"$binary" "$source" /link /WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib
+cl.exe /nologo /W4 /WX /O2 /MT /TC /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fo"$object" /Fe"$binary" "$source" /link /WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib
+if errorlevel 1 exit /b %errorlevel%
+$precrtLink
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $batch -Encoding ascii
     $compiled=Invoke-BoundedProcess (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d','/c',$batch) $BuildRoot $BuildTimeoutSeconds
@@ -333,9 +352,11 @@ exit /b %errorlevel%
     Assert-Capture $compiled 'native compile'
     Assert-Lab ($compiled.exit_code -eq 0) 'Native task lifecycle compile failed.'
     $artifacts=@()
-    foreach($path in @($binary,(Join-Path $BuildRoot 'h3_task_lifecycle.obj'))) {
+    $artifactPaths=@($binary,$object)
+    if($PreCrtProbe){$artifactPaths+=$precrt}
+    foreach($path in $artifactPaths) {
         $artifact=Get-FileEvidence $path ([IO.Path]::GetFileName($path))
-        if($path -ceq $binary) {$artifact['authenticode_status']=[string](Get-AuthenticodeSignature -LiteralPath $path).Status}
+        if($path -ceq $binary -or $path -ceq $precrt) {$artifact['authenticode_status']=[string](Get-AuthenticodeSignature -LiteralPath $path).Status}
         $artifacts+=$artifact
     }
     Write-Receipt (Join-Path $evidenceRoot 'native-artifacts.json') $artifacts
@@ -362,6 +383,38 @@ exit /b %errorlevel%
     $imageAfterImports=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
     Assert-Lab ($imageAfterImports.sha256 -ceq $artifacts[0].sha256 -and $imageAfterImports.file_id -ceq $artifacts[0].file_id) 'Native image changed during import capture.'
     Assert-Lab ((Get-FileHash -LiteralPath $dumpbinPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $dumpbin[0].sha256) 'Import tool changed during capture.'
+    if($PreCrtProbe){
+        $precrtArtifact=@($artifacts | Where-Object {$_.name -ceq 'h3_task_lifecycle_precrt.exe'})
+        $objectArtifact=@($artifacts | Where-Object {$_.name -ceq 'h3_task_lifecycle.obj'})
+        Assert-Lab ($precrtArtifact.Count -eq 1 -and $objectArtifact.Count -eq 1) 'Pre-CRT artifacts are missing or ambiguous.'
+        $precrtImports=Invoke-BoundedProcess $dumpbinPath @('/IMPORTS',$precrt) $BuildRoot 15 262144
+        Save-Capture $evidenceRoot 'precrt-imports' $precrtImports
+        Assert-Capture $precrtImports 'pre-CRT imports'
+        Assert-Lab ($precrtImports.exit_code -eq 0) 'Pre-CRT import capture failed.'
+        $precrtHeaders=Invoke-BoundedProcess $dumpbinPath @('/HEADERS',$precrt) $BuildRoot 15 262144
+        Save-Capture $evidenceRoot 'precrt-headers' $precrtHeaders
+        Assert-Capture $precrtHeaders 'pre-CRT headers'
+        Assert-Lab ($precrtHeaders.exit_code -eq 0 -and $precrtHeaders.stdout -cmatch '(?im)^\s*[0-9A-F]+ entry point') 'Pre-CRT header capture lacks an entry point.'
+        $precrtSymbols=Invoke-BoundedProcess $dumpbinPath @('/SYMBOLS',$object) $BuildRoot 15 1048576
+        Save-Capture $evidenceRoot 'precrt-symbols' $precrtSymbols
+        Assert-Capture $precrtSymbols 'pre-CRT object symbols'
+        Assert-Lab ($precrtSymbols.exit_code -eq 0 -and $precrtSymbols.stdout -cmatch '(?m)\bh3_precrt_entry\b') 'Pre-CRT object entry symbol is absent.'
+        $controllerDlls=@(Get-ImportedDllNames $imports.stdout)
+        $precrtDlls=@(Get-ImportedDllNames $precrtImports.stdout)
+        Assert-Lab ($controllerDlls.Count -ge 3 -and $precrtDlls.Count -eq $controllerDlls.Count -and -not (Compare-Object $controllerDlls $precrtDlls)) 'Controller and pre-CRT imported DLL sets differ.'
+        Write-Receipt (Join-Path $evidenceRoot 'precrt-image.json') ([ordered]@{
+            schema='continuityos.h3.precrt-image/v1';source_sha=$ExpectedSourceSha
+            controller_image=$artifacts[0];precrt_image=$precrtArtifact[0];shared_object=$objectArtifact[0]
+            custom_entrypoint='h3_precrt_entry';crt_startup_bypassed=$true;marker_exit_code=49474
+            link_policy='/WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll'
+            controller_import_dlls=$controllerDlls;precrt_import_dlls=$precrtDlls;import_dll_sets_match=$true
+            imports_capture='precrt-imports-command.json';headers_capture='precrt-headers-command.json';symbols_capture='precrt-symbols-command.json';symbols_byte_budget=1048576
+            root_cause='UNKNOWN';runtime_admission='HOLD';production_can_execute=$false
+        })
+        $precrtAfter=Get-FileEvidence $precrt 'h3_task_lifecycle_precrt.exe'
+        Assert-Lab ($precrtAfter.sha256 -ceq $precrtArtifact[0].sha256 -and $precrtAfter.file_id -ceq $precrtArtifact[0].file_id) 'Pre-CRT image changed during inspection.'
+        $script:precrtBinary=$precrt
+    }
     return $binary
 }
 function Measure-BinaryReports([string]$Directory,[string]$Case) {
@@ -510,6 +563,60 @@ function Invoke-EntryProbeCase($CaseRecord,[string]$CaseDirectory,[string]$Fixtu
     }
 }
 
+function Invoke-PreCrtProbeCase($CaseRecord,[string]$CaseDirectory,[string]$Fixture) {
+    $caseFailures=[Collections.Generic.List[string]]::new()
+    $native=$null
+    $CaseRecord.status='INVALID_OR_INCOMPLETE'
+    $CaseRecord.started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+    try {
+        Assert-NoReparseAncestry $Fixture
+        Assert-Lab (-not (Test-Path -LiteralPath $Fixture)) 'Pre-CRT fixture must be fresh.'
+        $controllerNow=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+        $precrtNow=Get-FileEvidence $precrtBinary 'h3_task_lifecycle_precrt.exe'
+        Assert-Lab ($controllerNow.sha256 -ceq $binaryBefore.sha256 -and $controllerNow.file_id -ceq $binaryBefore.file_id) 'Controller image changed before pre-CRT invocation.'
+        Assert-Lab ($precrtNow.sha256 -ceq $precrtBefore.sha256 -and $precrtNow.file_id -ceq $precrtBefore.file_id) 'Pre-CRT image changed before invocation.'
+        $CaseRecord.native_attempted=$true
+        $native=Invoke-BoundedProcess $binary @('--precrt-lab',$Fixture,$CaseDirectory,$precrtBinary,'precrt',$ExpectedSourceSha) $buildRoot $NativeTimeoutSeconds $NativeByteBudget
+        $CaseRecord.native_exit_code=$native.exit_code
+        $CaseRecord.controller_termination_verified=$native.termination_verified
+        Save-Capture $CaseDirectory 'native' $native
+        try {
+            Assert-Capture $native 'pre-CRT native'
+            Assert-Lab ($native.exit_code -eq 0 -and $native.stderr_bytes -eq 0) 'Pre-CRT native observation failed or emitted diagnostics.'
+        } catch {$caseFailures.Add($_.Exception.Message)}
+        if($native.termination_verified){
+            $validation=Invoke-BoundedProcess $python @('-B','-m','continuityos.h3.precrt_probe','--log',(Join-Path $CaseDirectory 'native.stdout.log'),'--source',$ExpectedSourceSha,'--controller',$binaryBefore.sha256,'--image',$precrtBefore.sha256) $repo 15 131072
+            Save-Capture $CaseDirectory 'validation' $validation
+            Assert-Capture $validation 'pre-CRT trace validator'
+            $parsed=ConvertFrom-Json -InputObject $validation.stdout -AsHashtable
+            Write-Receipt (Join-Path $CaseDirectory 'validation.json') $parsed
+            $CaseRecord.trace_status=$parsed.status
+            $CaseRecord.marker_count=$parsed.marker_count
+            $CaseRecord.observations=$parsed.observations
+            Assert-Lab ($validation.exit_code -eq 0 -and $parsed.status -ceq 'OBSERVATION_COMPLETE') 'Pre-CRT observation is invalid or incomplete.'
+            Assert-Lab ($parsed.case -ceq 'precrt' -and $parsed.source_sha -ceq $ExpectedSourceSha -and $parsed.controller_image_sha256 -ceq $binaryBefore.sha256 -and $parsed.image_sha256 -ceq $precrtBefore.sha256 -and $parsed.raw_sha256 -ceq $native.stdout_sha256) 'Pre-CRT validator context/raw binding differs.'
+            Assert-Lab ($parsed.actor_count -eq 2 -and $parsed.cleanup_complete -is [bool] -and $parsed.cleanup_complete) 'Pre-CRT actor count or cleanup differs.'
+            Assert-Lab ($parsed.runtime_admission -ceq 'HOLD' -and $parsed.production_can_execute -is [bool] -and -not $parsed.production_can_execute -and $parsed.root_cause -ceq 'UNKNOWN') 'Pre-CRT validator exceeded its authority.'
+            Assert-Lab ($parsed.nonce -cmatch '^[0-9a-f]{32}$' -and $caseNonces.Add($parsed.nonce)) 'Pre-CRT nonce missing or repeated.'
+            $CaseRecord.nonce=$parsed.nonce
+        } else {$caseFailures.Add('Native controller termination unconfirmed; validation not started.')}
+    } catch {$caseFailures.Add($_.Exception.Message)}
+    finally {
+        try {
+            foreach($name in $reportNames){
+                Assert-Lab (-not(Test-Path -LiteralPath (Join-Path $CaseDirectory $name))) 'Unexpected C12 worker report in pre-CRT-only mode.'
+            }
+            Assert-NoReparseAncestry $Fixture
+            $CaseRecord.fixture_absent_after=-not(Test-Path -LiteralPath $Fixture)
+            Assert-Lab $CaseRecord.fixture_absent_after 'Pre-CRT native fixture remains.'
+        } catch {$caseFailures.Add($_.Exception.Message)}
+        $CaseRecord.finished_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+        $CaseRecord.failures=@($caseFailures.ToArray())
+        if($caseFailures.Count -eq 0){$CaseRecord.status='C15_PRECRT_CASE_COMPLETE'}
+        Write-Receipt (Join-Path $CaseDirectory 'case.json') $CaseRecord
+    }
+}
+
 function Invoke-ApplicationEventDiagnostics {
     $diagnosticFailures=[Collections.Generic.List[string]]::new()
     $diagnostics.image_sha256=$record.image_sha256
@@ -649,6 +756,13 @@ if($EntryProbe){
     $caseRecords[0]['observations']=@()
     $caseRecords[0]['lifecycle_status']='NOT_EVALUATED'
 }
+if($PreCrtProbe){
+    $caseRecords[0].schema='continuityos.h3.precrt-probe-case/v1'
+    $caseRecords[0]['marker_count']=0
+    $caseRecords[0]['observations']=@()
+    $caseRecords[0]['c14_entry_result']='ENTRY_NOT_OBSERVED_BOTH'
+    $caseRecords[0]['lifecycle_status']='NOT_EVALUATED'
+}
 $record=[ordered]@{
     schema='continuityos.h3.task-lifecycle-run/v1';started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
     expected_source_sha=$ExpectedSourceSha;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
@@ -671,8 +785,22 @@ if($EntryProbe){
     $record['lifecycle_status']='NOT_EVALUATED'
     $record['root_cause']='UNKNOWN'
 }
+if($PreCrtProbe){
+    $record.schema='continuityos.h3.precrt-probe-run/v1'
+    $record['mode']='PreCrtProbe'
+    $record['marker_exit_code']=49474
+    $record['wait_budget_ms']=6000
+    $record['custom_entrypoint']='h3_precrt_entry'
+    $record['crt_startup_bypassed']=$true
+    $record['c14_entry_result']='ENTRY_NOT_OBSERVED_BOTH'
+    $record['controller_image_sha256']=$null
+    $record['precrt_image_sha256']=$null
+    $record['import_dll_sets_match']=$false
+    $record['lifecycle_status']='NOT_EVALUATED'
+    $record['root_cause']='UNKNOWN'
+}
 $failures=[Collections.Generic.List[string]]::new()
-$sourceInputs=@(); $binary=$null; $binaryBefore=$null; $python=$null; $mayStartNext=$true
+$sourceInputs=@(); $binary=$null; $binaryBefore=$null; $precrtBinary=$null; $precrtBefore=$null; $python=$null; $mayStartNext=$true
 $caseNonces=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $diagnostics=[ordered]@{
     schema='continuityos.h3.application-event-diagnostics/v1';status='NOT_RUN';reason='NOT_ATTEMPTED'
@@ -696,7 +824,7 @@ try {
     Write-Receipt (Join-Path $evidenceRoot 'source-files.json') $sourceInputs
     $python=(Get-Command 'python.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     Write-Receipt (Join-Path $evidenceRoot 'validator-runtime.json') (Get-FileEvidence $python 'python.exe')
-    if(-not $EntryProbe){
+    if(-not $ProbeMode){
         # C13's actor binding deliberately accepts only reviewed native byte profiles.
         # Reject an unsupported image before compiling or creating any worker pair.
         $nativeSource=@($sourceInputs | Where-Object {$_.name -ceq 'native/windows/h3_task_lifecycle.c'})
@@ -710,10 +838,23 @@ try {
     $binary=Build-TaskLifecycle $buildRoot
     $binaryBefore=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
     $record.image_sha256=$binaryBefore.sha256
+    if($PreCrtProbe){
+        Assert-Lab ([bool]$precrtBinary) 'Pre-CRT image path was not returned by the build.'
+        $precrtBefore=Get-FileEvidence $precrtBinary 'h3_task_lifecycle_precrt.exe'
+        $record.controller_image_sha256=$binaryBefore.sha256
+        $record.precrt_image_sha256=$precrtBefore.sha256
+        $precrtReceipt=Get-Content -LiteralPath (Join-Path $evidenceRoot 'precrt-image.json') -Raw | ConvertFrom-Json
+        Assert-Lab ($precrtReceipt.import_dll_sets_match -is [bool] -and $precrtReceipt.import_dll_sets_match) 'Pre-CRT import DLL relation was not verified.'
+        $record.import_dll_sets_match=$true
+    }
     foreach($caseRecord in $caseRecords) {
         $case=$caseRecord.case
         $caseDirectory=Join-Path $evidenceRoot "cases/$case"
         $fixture=Join-Path $runnerTemp "cos-h3-c12-fixture-$wrapperNonce-$case"
+        if($PreCrtProbe){
+            Invoke-PreCrtProbeCase $caseRecord $caseDirectory $fixture
+            continue
+        }
         if($EntryProbe){
             Invoke-EntryProbeCase $caseRecord $caseDirectory $fixture
             continue
@@ -780,8 +921,8 @@ try {
 } catch {$failures.Add($_.Exception.Message)}
 finally {
     try {
-        if($EntryProbe){
-            $diagnostics.status='NOT_RUN';$diagnostics.reason='C14_ENTRY_ONLY_SCOPE'
+        if($ProbeMode){
+            $diagnostics.status='NOT_RUN';$diagnostics.reason=if($PreCrtProbe){'C15_PRECRT_ONLY_SCOPE'}else{'C14_ENTRY_ONLY_SCOPE'}
             Write-Receipt (Join-Path $evidenceRoot 'application-event-diagnostics.json') $diagnostics
         }else{Invoke-ApplicationEventDiagnostics}
     }
@@ -801,11 +942,15 @@ finally {
             $afterImage=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
             Assert-Lab ($binaryBefore.sha256 -ceq $afterImage.sha256 -and $binaryBefore.file_id -ceq $afterImage.file_id) 'Compiled image changed during the lab.'
         }
+        if($null -ne $precrtBefore) {
+            $afterPreCrt=Get-FileEvidence $precrtBinary 'h3_task_lifecycle_precrt.exe'
+            Assert-Lab ($precrtBefore.sha256 -ceq $afterPreCrt.sha256 -and $precrtBefore.file_id -ceq $afterPreCrt.file_id) 'Pre-CRT image changed during the lab.'
+        }
         $protectedAfter=Read-ProtectedDirectory $OutputRoot $controllerSid
         Assert-Lab ($protectedBefore.file_id -ceq $protectedAfter.file_id -and $protectedBefore.security_sha256 -ceq $protectedAfter.security_sha256) 'Protected output changed identity or policy.'
         $record.source_stable=$true
     } catch {$failures.Add($_.Exception.Message)}
-    $expectedCaseStatus=if($EntryProbe){'C14_ENTRY_CASE_COMPLETE'}else{'C12_TASK_CASE_PASS'}
+    $expectedCaseStatus=if($PreCrtProbe){'C15_PRECRT_CASE_COMPLETE'}elseif($EntryProbe){'C14_ENTRY_CASE_COMPLETE'}else{'C12_TASK_CASE_PASS'}
     foreach($caseRecord in $caseRecords) {
         if($caseRecord.status -cne $expectedCaseStatus) {$failures.Add("Case $($caseRecord.case): $($caseRecord.status)")}
         Write-Receipt (Join-Path $evidenceRoot "cases/$($caseRecord.case)/case.json") $caseRecord
@@ -813,13 +958,18 @@ finally {
     $record.failures=@($failures.ToArray())
     $record['finished_at_utc']=[DateTimeOffset]::UtcNow.ToString('o')
     if($failures.Count -eq 0 -and $record.source_stable -and $caseNonces.Count -eq $cases.Count -and $record.capture_fixtures.status -ceq 'PASS') {
-        $record.status=if($EntryProbe){'C14_ENTRY_LAB_COMPLETE'}else{'C12_TASK_LAB_PASS'}
+        $record.status=if($PreCrtProbe){'C15_PRECRT_LAB_COMPLETE'}elseif($EntryProbe){'C14_ENTRY_LAB_COMPLETE'}else{'C12_TASK_LAB_PASS'}
     }
     Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
 }
 Write-Output "$Mode result: $($record.status); runtime_admission=HOLD; production_can_execute=false"
 foreach($caseRecord in $caseRecords) {Write-Output "$($caseRecord.case): $($caseRecord.status)"}
 Write-Output "C13 Application event diagnostics: $($diagnostics.status); observation=$($diagnostics.observation); root_cause=UNKNOWN; runtime_admission=HOLD; production_can_execute=false"
+if($PreCrtProbe){
+    Write-Output "C15 pre-CRT marker count: $($caseRecords[0].marker_count)/2; C14 entry absent; lifecycle NOT_EVALUATED; root_cause UNKNOWN"
+    if($record.status -cne 'C15_PRECRT_LAB_COMPLETE'){exit 1}
+    exit 0
+}
 if($EntryProbe){
     Write-Output "C14 marker count: $($caseRecords[0].marker_count)/2; lifecycle NOT_EVALUATED; root_cause UNKNOWN"
     if($record.status -cne 'C14_ENTRY_LAB_COMPLETE'){exit 1}
