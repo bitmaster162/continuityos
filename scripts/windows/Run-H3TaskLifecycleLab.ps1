@@ -19,7 +19,11 @@ $sourcePaths=@(
     'tests/test_h3_task_lifecycle_lab.py',
     'scripts/windows/Run-H3TaskLifecycleLab.ps1',
     '.github/workflows/h3-task-lifecycle-lab.yml',
-    'docs/H3_TASK_LIFECYCLE_C12_20261129.md'
+    'docs/H3_TASK_LIFECYCLE_C12_20261129.md',
+    'scripts/windows/Collect-H3ApplicationEvents.ps1',
+    'continuityos/h3/application_event_evidence.py',
+    'tests/test_h3_application_event_evidence.py',
+    'docs/H3_APPLICATION_EVENT_OBSERVABILITY_C13_20261129.md'
 )
 
 # C12 task-only disposable lab. No production/runtime admission.
@@ -447,6 +451,100 @@ function Assert-BinaryReportBindings([string]$Directory,[string]$Case,$Raw,$Repo
     $ReportManifest.frame_bindings_verified=$true
 }
 
+function Invoke-ApplicationEventDiagnostics {
+    $diagnosticFailures=[Collections.Generic.List[string]]::new()
+    $diagnostics.image_sha256=$record.image_sha256
+    try {
+        $attempted=@($caseRecords | Where-Object {$_.native_attempted})
+        if(@($attempted | Where-Object {$_.controller_termination_verified -isnot [bool] -or -not $_.controller_termination_verified}).Count -gt 0){
+            $diagnostics.reason='NATIVE_CONTROLLER_TERMINATION_UNCONFIRMED'
+            return
+        }
+        if(-not $record.git_clean_before -or $sourceInputs.Count -ne $sourcePaths.Count -or $null -eq $python -or $null -eq $binaryBefore){
+            $diagnostics.reason='PRIMARY_PREFLIGHT_INCOMPLETE'
+            return
+        }
+        if($attempted.Count -eq 0){$diagnostics.reason='NO_NATIVE_INVOCATION';return}
+        Assert-Lab (Test-Path -LiteralPath (Join-Path $evidenceRoot 'source-files.json') -PathType Leaf) 'C13 source inventory absent.'
+        # Retain the exact mutable run state consumed by prepare before final checks update run.json.
+        $record.failures=@($failures.ToArray())
+        Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
+        [IO.File]::Copy((Join-Path $evidenceRoot 'run.json'),(Join-Path $evidenceRoot 'event-run.json'),$false)
+        $arguments=@('-B','-m','continuityos.h3.application_event_evidence','prepare',
+            '--evidence-root',$evidenceRoot,'--source',$ExpectedSourceSha,'--image',$binaryBefore.sha256,'--run-id',$env:GITHUB_RUN_ID)
+        $prepared=Invoke-BoundedProcess $python $arguments $repo 15 65536
+        Save-Capture $evidenceRoot 'event-prepare' $prepared
+        $diagnostics.capture_bindings+=Get-FileEvidence (Join-Path $evidenceRoot 'event-prepare-command.json') 'event-prepare-command.json' 65536
+        [IO.File]::Copy((Join-Path $evidenceRoot 'event-prepare.stdout.log'),(Join-Path $evidenceRoot 'actors.json'),$false)
+        if($prepared.exit_code -eq 2){$diagnostics.status='INVALID';$diagnostics.reason='ACTOR_PREPARATION_INVALID'}
+        Assert-Capture $prepared 'event actor preparation'
+        $actors=ConvertFrom-Json -InputObject $prepared.stdout -AsHashtable
+        $diagnostics.prepare_status=$actors.status
+        $diagnostics.actor_count=@($actors.actors).Count
+        Assert-Lab ($actors.schema -ceq 'continuityos.h3.application-event-actors/v1') 'C13 actor schema differs.'
+        Assert-Lab ($actors.source_sha -ceq $ExpectedSourceSha -and $actors.image_sha256 -ceq $binaryBefore.sha256 -and $actors.run_id -ceq $env:GITHUB_RUN_ID) 'C13 actor context differs.'
+        Assert-Lab ($actors.may_collect -is [bool]) 'C13 collection admission is not a boolean.'
+        if($prepared.exit_code -eq 1 -and $actors.status -ceq 'INELIGIBLE' -and -not $actors.may_collect){
+            $diagnostics.reason='NO_ELIGIBLE_ACTORS';return
+        }
+        if($prepared.exit_code -ne 0){$diagnostics.status='INVALID';$diagnostics.reason='ACTOR_PREPARATION_INVALID'}
+        Assert-Lab ($prepared.exit_code -eq 0 -and $actors.status -cin @('READY','PARTIAL') -and $actors.may_collect) 'C13 actor preparation failed.'
+        Assert-Lab ($diagnostics.actor_count -ge 1 -and $diagnostics.actor_count -le 6) 'C13 actor count differs.'
+        Assert-Lab ($actors.status -cne 'READY' -or $diagnostics.actor_count -eq 6) 'C13 READY requires all six actors.'
+        $eventsDirectory=Join-Path $evidenceRoot 'application-events'
+        Assert-NoReparseAncestry $eventsDirectory
+        Assert-Lab (-not (Test-Path -LiteralPath $eventsDirectory)) 'Application event directory must be fresh.'
+        New-Item -ItemType Directory -Path $eventsDirectory | Out-Null
+        $pwsh=Join-Path $PSHOME 'pwsh.exe'
+        $collectorArguments=@('-NoLogo','-NoProfile','-NonInteractive','-File',
+            (Join-Path $repo 'scripts/windows/Collect-H3ApplicationEvents.ps1'),
+            '-InputPath',(Join-Path $evidenceRoot 'actors.json'),'-OutputDirectory',$eventsDirectory,
+            '-ExpectedSourceSha',$ExpectedSourceSha,'-ExpectedImageSha256',$binaryBefore.sha256,'-ExpectedRunId',$env:GITHUB_RUN_ID)
+        $collected=Invoke-BoundedProcess $pwsh $collectorArguments $repo 30 65536
+        Save-Capture $evidenceRoot 'event-collector' $collected
+        $diagnostics.capture_bindings+=Get-FileEvidence (Join-Path $evidenceRoot 'event-collector-command.json') 'event-collector-command.json' 65536
+        if(-not $collected.termination_verified){
+            $diagnostics.status='INCOMPLETE';$diagnostics.reason='COLLECTOR_TERMINATION_UNCONFIRMED'
+            $diagnosticFailures.Add('Application event collector termination was not confirmed.')
+            return
+        }
+        try {Assert-Capture $collected 'application event collector'}
+        catch {$diagnosticFailures.Add($_.Exception.Message)}
+        # The offline correlator sees failed/partial collector evidence as well.
+        $arguments=@('-B','-m','continuityos.h3.application_event_evidence','correlate',
+            '--evidence-root',$evidenceRoot,'--source',$ExpectedSourceSha,'--image',$binaryBefore.sha256,'--run-id',$env:GITHUB_RUN_ID,
+            '--input',(Join-Path $evidenceRoot 'actors.json'),'--events-directory',$eventsDirectory,
+            '--collector-capture',(Join-Path $evidenceRoot 'event-collector-command.json'))
+        $correlated=Invoke-BoundedProcess $python $arguments $repo 15 65536
+        Save-Capture $evidenceRoot 'event-correlation' $correlated
+        $diagnostics.capture_bindings+=Get-FileEvidence (Join-Path $evidenceRoot 'event-correlation-command.json') 'event-correlation-command.json' 65536
+        [IO.File]::Copy((Join-Path $evidenceRoot 'event-correlation.stdout.log'),(Join-Path $evidenceRoot 'correlation.json'),$false)
+        Assert-Capture $correlated 'application event correlation'
+        $correlation=ConvertFrom-Json -InputObject $correlated.stdout -AsHashtable
+        $diagnostics.correlation_status=$correlation.status
+        $diagnostics.collection_status=$correlation.collection_status
+        $diagnostics.observation=$correlation.observation
+        $diagnostics.matched_actor_count=$correlation.matched_actor_count
+        Assert-Lab ($correlation.schema -ceq 'continuityos.h3.application-event-correlation/v1') 'C13 correlation schema differs.'
+        Assert-Lab ($correlation.source_sha -ceq $ExpectedSourceSha -and $correlation.image_sha256 -ceq $binaryBefore.sha256 -and $correlation.run_id -ceq $env:GITHUB_RUN_ID) 'C13 correlation context differs.'
+        Assert-Lab ($correlation.root_cause -ceq 'UNKNOWN' -and $correlation.runtime_admission -ceq 'HOLD' -and $correlation.production_can_execute -is [bool] -and -not $correlation.production_can_execute) 'C13 authority ceiling differs.'
+        if($correlated.exit_code -eq 0 -and $correlation.status -ceq 'COMPLETE' -and $collected.exit_code -eq 0 -and
+            $correlation.collection_status -ceq 'COMPLETE' -and $actors.status -ceq 'READY' -and $diagnostics.actor_count -eq 6 -and $diagnosticFailures.Count -eq 0){
+            $diagnostics.status='COMPLETE';$diagnostics.reason=$null
+        } elseif($correlated.exit_code -eq 2 -or $correlation.status -ceq 'INVALID'){
+            $diagnostics.status='INVALID';$diagnostics.reason='CORRELATION_INVALID'
+        } else {
+            $diagnostics.status='INCOMPLETE';$diagnostics.reason=if($actors.status -ceq 'PARTIAL'){'ACTOR_INVENTORY_PARTIAL'}else{'CORRELATION_INCOMPLETE'}
+        }
+    } catch {
+        $diagnosticFailures.Add($_.Exception.Message)
+        if($diagnostics.status -cne 'INVALID'){$diagnostics.status='INCOMPLETE';$diagnostics.reason='DIAGNOSTIC_PIPELINE_FAILED'}
+    } finally {
+        $diagnostics.failures=@($diagnosticFailures.ToArray())
+        Write-Receipt (Join-Path $evidenceRoot 'application-event-diagnostics.json') $diagnostics
+    }
+}
+
 # Refuse owner-machine execution before creating any output or fixture.
 Assert-Lab ($IsWindows -and [IntPtr]::Size -eq 8 -and $env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'X64') 'Windows x64 CI is required.'
 Assert-Lab ($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:GITHUB_RUN_ID -cmatch '^[0-9]+$' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') 'Only the first attempt of a disposable GitHub-hosted run is allowed.'
@@ -501,10 +599,18 @@ $record=[ordered]@{
     lab_execution_authority='AUTHORIZED_DISPOSABLE_CI';production_execution_authority='NONE'
 }
 $failures=[Collections.Generic.List[string]]::new()
-$sourceInputs=@(); $binary=$null; $binaryBefore=$null; $mayStartNext=$true
+$sourceInputs=@(); $binary=$null; $binaryBefore=$null; $python=$null; $mayStartNext=$true
 $caseNonces=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$diagnostics=[ordered]@{
+    schema='continuityos.h3.application-event-diagnostics/v1';status='NOT_RUN';reason='NOT_ATTEMPTED'
+    source_sha=$ExpectedSourceSha;image_sha256=$null;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
+    prepare_status=$null;collection_status=$null;correlation_status=$null;observation='UNDETERMINED'
+    actor_count=0;matched_actor_count=0;capture_bindings=@();failures=@()
+    root_cause='UNKNOWN';runtime_admission='HOLD';production_can_execute=$false
+}
 Write-Receipt (Join-Path $evidenceRoot 'protected-output.json') $protectedBefore
 Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
+Write-Receipt (Join-Path $evidenceRoot 'application-event-diagnostics.json') $diagnostics
 try {
     $record.git_head=Read-Git @('rev-parse','HEAD')
     $record.git_tree=Read-Git @('rev-parse','HEAD^{tree}')
@@ -586,6 +692,12 @@ try {
     }
 } catch {$failures.Add($_.Exception.Message)}
 finally {
+    try {Invoke-ApplicationEventDiagnostics}
+    catch {
+        $diagnostics.status='INCOMPLETE';$diagnostics.reason='PIPELINE_FINALIZATION_FAILED'
+        $diagnostics.failures+=@('Diagnostic receipt finalization failed.')
+        Write-Output 'C13 diagnostics: PIPELINE_FINALIZATION_FAILED; primary final checks continue.'
+    }
     try {
         Assert-Lab ($record.git_clean_before -and (Read-Git @('rev-parse','HEAD')) -ceq $ExpectedSourceSha -and -not (Read-Git @('status','--porcelain=v1','--untracked-files=all'))) 'Source checkout changed during the lab.'
         foreach($source in $sourceInputs) {
@@ -612,5 +724,7 @@ finally {
 }
 Write-Output "C12 task-only result: $($record.status); runtime_admission=HOLD; production_can_execute=false"
 foreach($caseRecord in $caseRecords) {Write-Output "$($caseRecord.case): $($caseRecord.status)"}
+Write-Output "C13 Application event diagnostics: $($diagnostics.status); observation=$($diagnostics.observation); root_cause=UNKNOWN; runtime_admission=HOLD; production_can_execute=false"
 if($record.status -cne 'C12_TASK_LAB_PASS'){exit 1}
+if($diagnostics.status -cne 'COMPLETE'){exit 1}
 exit 0
