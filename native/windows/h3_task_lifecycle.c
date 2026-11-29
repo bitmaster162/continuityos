@@ -278,9 +278,8 @@ static void *token_info(HANDLE token, TOKEN_INFORMATION_CLASS kind)
     return result;
 }
 
-static int read_token(HANDLE process, Token *out)
+static int read_token_handle(HANDLE token, Token *out)
 {
-    HANDLE token = NULL;
     TOKEN_USER *user = NULL;
     TOKEN_MANDATORY_LABEL *label = NULL;
     TOKEN_APPCONTAINER_INFORMATION *package = NULL;
@@ -293,7 +292,6 @@ static int read_token(HANDLE process, Token *out)
     BYTE digest[32];
     int ok = 0;
     ZeroMemory(out, sizeof(*out));
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) goto done;
     user = token_info(token, TokenUser);
     label = token_info(token, TokenIntegrityLevel);
     package = token_info(token, TokenAppContainerSid);
@@ -329,7 +327,68 @@ done:
     if (package != NULL) HeapFree(GetProcessHeap(), 0, package);
     if (label != NULL) HeapFree(GetProcessHeap(), 0, label);
     if (user != NULL) HeapFree(GetProcessHeap(), 0, user);
-    if (token != NULL && !CloseHandle(token)) ok = 0;
+    return ok;
+}
+
+static int read_token(HANDLE process, Token *out)
+{
+    HANDLE token = NULL;
+    int ok;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return 0;
+    ok = read_token_handle(token, out);
+    if (!CloseHandle(token)) ok = 0;
+    return ok;
+}
+
+static int prepare_launch_token(HANDLE *out)
+{
+    HANDLE original = NULL, filtered = NULL;
+    Token observed;
+    TOKEN_MANDATORY_LABEL label;
+    BYTE medium[SECURITY_MAX_SID_SIZE];
+    DWORD medium_size = sizeof(medium), code = ERROR_INVALID_DATA;
+    const char *failure = "LAUNCH_TOKEN_OPEN";
+    int ok = 0;
+    *out = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &original)) {
+        code = GetLastError(); goto done;
+    }
+    failure = "LAUNCH_TOKEN_FILTER";
+    if (!CreateRestrictedToken(original, LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
+            0, NULL, 0, NULL, 0, NULL, &filtered)) { code = GetLastError(); goto done; }
+    failure = "LAUNCH_TOKEN_READBACK";
+    if (!read_token_handle(filtered, &observed)) goto done;
+    /* Only lower the new token; the caller's token is never modified. */
+    if (observed.integrity > SECURITY_MANDATORY_MEDIUM_RID) {
+        failure = "LAUNCH_TOKEN_LABEL";
+        if (!CreateWellKnownSid(WinMediumLabelSid, NULL, medium, &medium_size)) {
+            code = GetLastError(); goto done;
+        }
+        label.Label.Sid = medium;
+        label.Label.Attributes = SE_GROUP_INTEGRITY;
+        if (!SetTokenInformation(filtered, TokenIntegrityLevel, &label,
+                (DWORD)sizeof(label) + medium_size)) { code = GetLastError(); goto done; }
+        failure = "LAUNCH_TOKEN_READBACK";
+        if (!read_token_handle(filtered, &observed)) goto done;
+    }
+    failure = "LAUNCH_TOKEN_CONTRACT";
+    if (!observed.primary || observed.appcontainer || observed.capabilities != 0
+            || !EqualSid(observed.user, host.token.user) || observed.elevated || observed.debug_enabled
+            || observed.integrity < SECURITY_MANDATORY_LOW_RID
+            || observed.integrity > SECURITY_MANDATORY_MEDIUM_RID) goto done;
+    ok = 1;
+done:
+    if (original != NULL && !CloseHandle(original)) {
+        if (ok) { failure = "LAUNCH_ORIGINAL_TOKEN_CLOSE"; code = GetLastError(); }
+        ok = 0;
+    }
+    if (ok) { *out = filtered; filtered = NULL; }
+    if (filtered != NULL && !CloseHandle(filtered)) {
+        error_event("LAUNCH_FILTERED_TOKEN_CLOSE", GetLastError());
+        ok = 0;
+    }
+    if (!ok) error_event(failure, code);
     return ok;
 }
 
@@ -783,6 +842,7 @@ static int launch(Task *task)
 {
     STARTUPINFOEXW startup;
     SECURITY_CAPABILITIES security;
+    HANDLE launch_token = NULL;
     DWORD child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
     wchar_t command[PATH_CHARS * 3], environment[PATH_CHARS * 6];
     SIZE_T attribute_size = 0;
@@ -807,12 +867,17 @@ static int launch(Task *task)
     failure = "LAUNCH_CHILD_POLICY";
     if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
             &child_policy, sizeof(child_policy), NULL, NULL)) { code = GetLastError(); goto done; }
+    failure = "LAUNCH_TOKEN_PREPARE";
+    if (!prepare_launch_token(&launch_token)) goto done;
     failure = "LAUNCH_CREATE";
     /* No handles, including stdio, target, process, token, or job handles, are inherited. */
-    if (!CreateProcessW(host.copied_image, command, NULL, NULL, FALSE,
+    if (!CreateProcessAsUserW(launch_token, host.copied_image, command, NULL, NULL, FALSE,
             CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
             environment, host.launch, &startup.StartupInfo, &task->pi)) { code = GetLastError(); goto done; }
     task->process_created = 1;
+    failure = "LAUNCH_TOKEN_CLOSE";
+    if (!CloseHandle(launch_token)) { code = GetLastError(); goto done; }
+    launch_token = NULL;
     failure = "LAUNCH_ASSIGN_JOB";
     if (!AssignProcessToJobObject(task->job, task->pi.hProcess)) { code = GetLastError(); goto done; }
     failure = "LAUNCH_MEASURE";
@@ -821,6 +886,10 @@ static int launch(Task *task)
     if (ResumeThread(task->pi.hThread) != 1) { code = GetLastError(); goto done; }
     ok = 1;
 done:
+    if (launch_token != NULL && !CloseHandle(launch_token)) {
+        error_event("LAUNCH_FILTERED_TOKEN_CLOSE", GetLastError());
+        ok = 0;
+    }
     if (initialized) DeleteProcThreadAttributeList(startup.lpAttributeList);
     if (startup.lpAttributeList != NULL) HeapFree(GetProcessHeap(), 0, startup.lpAttributeList);
     if (!ok) error_event(failure, code);
