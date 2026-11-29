@@ -9,6 +9,10 @@ on:
       - "scripts/windows/Run-H3TaskLifecycleLab.ps1"
       - ".github/workflows/h3-task-lifecycle-lab.yml"
       - "docs/H3_TASK_LIFECYCLE_C12_20261129.md"
+      - "scripts/windows/Collect-H3ApplicationEvents.ps1"
+      - "continuityos/h3/application_event_evidence.py"
+      - "tests/test_h3_application_event_evidence.py"
+      - "docs/H3_APPLICATION_EVENT_OBSERVABILITY_C13_20261129.md"
   workflow_dispatch:
 
 permissions:
@@ -72,6 +76,11 @@ jobs:
             'toolchain-discovery-command.json','toolchain-discovery.stdout.log','toolchain-discovery.stderr.log',
             'compile-command.json','compile.stdout.log','compile.stderr.log',
             'native-imports.json','native-imports-command.json','native-imports.stdout.log','native-imports.stderr.log',
+            'event-run.json','actors.json','correlation.json','application-event-diagnostics.json',
+            'event-prepare-command.json','event-prepare.stdout.log','event-prepare.stderr.log',
+            'event-collector-command.json','event-collector.stdout.log','event-collector.stderr.log',
+            'event-correlation-command.json','event-correlation.stdout.log','event-correlation.stderr.log',
+            'application-events/index.json',
             'capture-positive-command.json','capture-positive.stdout.log','capture-positive.stderr.log',
             'capture-overflow-command.json','capture-overflow.stdout.log','capture-overflow.stderr.log',
             'capture-timeout-command.json','capture-timeout.stdout.log','capture-timeout.stderr.log'
@@ -85,6 +94,7 @@ jobs:
           foreach($case in @('normal','cancelled','killed')){
             foreach($name in $caseFiles){$files+="cases/$case/$name"}
           }
+          foreach($ordinal in 1..64){$files+=('application-events/{0:D3}.xml' -f $ordinal)}
           $entries=@($files | ForEach-Object {@{root=$lab;relative=$_;destination=$_}})
           foreach($name in @('exact-index.json','exact-index-secret-scan.json','orchestrator-command.json')){
             $entries+=@{root=$preflight;relative=$name;destination="preflight/$name"}
