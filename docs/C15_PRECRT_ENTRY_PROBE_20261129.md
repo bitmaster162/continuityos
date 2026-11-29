@@ -28,7 +28,9 @@ link driver, preserving its standard-library defaults, with:
 The companion retains `/MACHINE:X64`, the `/MT`-compiled source object,
 `/OPT:NOREF` to retain function-level COMDATs from that included object, the
 Advapi32/Bcrypt/Userenv/Ole32/delayimp links, and the existing USERENV/OLE32 delay
-loads. The normal and companion imported-DLL name sets must match before native
+loads. Because this is a link-only invocation, it explicitly supplies the static
+CRT closure `libcmt/libvcruntime/libucrt/oldnames` and `kernel32` rather than
+assuming compiler-driver defaults. The normal and companion imported-DLL name sets must match before native
 execution. Raw import, header and object-symbol captures are retained. Matching
 DLL names do not prove identical function imports or successful DLL initialization.
 

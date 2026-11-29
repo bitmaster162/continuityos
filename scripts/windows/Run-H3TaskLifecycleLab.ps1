@@ -328,11 +328,11 @@ foreach($name in @('cl.exe','link.exe','dumpbin.exe')) {
     $item=Get-Item -LiteralPath $path
     $tools += [ordered]@{name=$name;path=$path;file_version=$item.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';link_policy='/WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';precrt_link_driver='cl.exe';precrt_link_policy='/WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib','delayimp.lib')} |
+[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';link_policy='/WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';precrt_link_driver='cl.exe';precrt_link_policy='/WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib','delayimp.lib');precrt_runtime_links=@('libcmt.lib','libvcruntime.lib','libucrt.lib','oldnames.lib','kernel32.lib')} |
     ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding utf8NoBOM
 '@ | Set-Content -LiteralPath $toolProbe -Encoding utf8NoBOM
     $precrtLink=if($PreCrtProbe){
-        "cl.exe /nologo /Fe`"$precrt`" `"$object`" /link /WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib`r`nif errorlevel 1 exit /b %errorlevel%"
+        "cl.exe /nologo /Fe`"$precrt`" `"$object`" /link /WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib libcmt.lib libvcruntime.lib libucrt.lib oldnames.lib kernel32.lib`r`nif errorlevel 1 exit /b %errorlevel%"
     }else{''}
     $batch=Join-Path $BuildRoot 'build.cmd'
     @"
@@ -405,7 +405,7 @@ exit /b %errorlevel%
         Write-Receipt (Join-Path $evidenceRoot 'precrt-image.json') ([ordered]@{
             schema='continuityos.h3.precrt-image/v1';source_sha=$ExpectedSourceSha
             controller_image=$artifacts[0];precrt_image=$precrtArtifact[0];shared_object=$objectArtifact[0]
-            custom_entrypoint='h3_precrt_entry';crt_startup_bypassed=$true;marker_exit_code=49474;link_driver='cl.exe'
+            custom_entrypoint='h3_precrt_entry';crt_startup_bypassed=$true;marker_exit_code=49474;link_driver='cl.exe';runtime_links=@('libcmt.lib','libvcruntime.lib','libucrt.lib','oldnames.lib','kernel32.lib')
             link_policy='/WX /MACHINE:X64 /SUBSYSTEM:CONSOLE /ENTRY:h3_precrt_entry /OPT:NOREF /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll'
             controller_import_dlls=$controllerDlls;precrt_import_dlls=$precrtDlls;import_dll_sets_match=$true
             imports_capture='precrt-imports-command.json';headers_capture='precrt-headers-command.json';symbols_capture='precrt-symbols-command.json';symbols_byte_budget=1048576

@@ -382,6 +382,8 @@ class PreCrtSourceContractTests(unittest.TestCase):
         for library in required:
             self.assertIn(library, normal)
             self.assertIn(library, companion)
+        for library in ("libcmt.lib", "libvcruntime.lib", "libucrt.lib", "oldnames.lib", "kernel32.lib"):
+            self.assertIn(library, companion)
         self.assertIn("Get-ImportedDllNames $imports.stdout", self.runner)
         self.assertIn("Compare-Object $controllerDlls $precrtDlls", self.runner)
 
