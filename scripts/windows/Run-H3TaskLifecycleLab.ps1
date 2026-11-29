@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSourceSha,
-    [string]$OutputRoot=''
+    [string]$OutputRoot='',
+    [ValidateSet('Lifecycle','EntryProbe')][string]$Mode='Lifecycle'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -11,7 +12,8 @@ $BuildTimeoutSeconds=120
 $NativeTimeoutSeconds=60
 $NativeByteBudget=1048576
 $ReportByteBudget=336
-$cases=@('normal','cancelled','killed')
+$EntryProbe=$Mode -eq 'EntryProbe'
+if($EntryProbe){$cases=@('entry')}else{$cases=@('normal','cancelled','killed')}
 $reportNames=@('A-ready.bin','B-ready.bin','A-initial.bin','B-initial.bin','B-peer_after.bin','A-ack.bin','B-ack.bin')
 $sourcePaths=@(
     'native/windows/h3_task_lifecycle.c',
@@ -25,6 +27,9 @@ $sourcePaths=@(
     'tests/test_h3_application_event_evidence.py',
     'docs/H3_APPLICATION_EVENT_OBSERVABILITY_C13_20261129.md'
 )
+if($EntryProbe){
+    $sourcePaths+=@('continuityos/h3/entry_probe.py','tests/test_h3_entry_probe.py','docs/C14_ENTRY_PROBE_20261129.md')
+}
 
 # C12 task-only disposable lab. No production/runtime admission.
 # The bounded capture implementation is copied, with class names changed, from
@@ -451,6 +456,60 @@ function Assert-BinaryReportBindings([string]$Directory,[string]$Case,$Raw,$Repo
     $ReportManifest.frame_bindings_verified=$true
 }
 
+function Invoke-EntryProbeCase($CaseRecord,[string]$CaseDirectory,[string]$Fixture) {
+    $caseFailures=[Collections.Generic.List[string]]::new()
+    $native=$null
+    $CaseRecord.status='INVALID_OR_INCOMPLETE'
+    $CaseRecord.started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+    try {
+        Assert-NoReparseAncestry $Fixture
+        Assert-Lab (-not (Test-Path -LiteralPath $Fixture)) 'Entry fixture must be fresh.'
+        $imageNow=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+        Assert-Lab ($imageNow.sha256 -ceq $binaryBefore.sha256 -and $imageNow.file_id -ceq $binaryBefore.file_id) 'Entry image changed before invocation.'
+        $CaseRecord.native_attempted=$true
+        $native=Invoke-BoundedProcess $binary @('--entry-lab',$Fixture,$CaseDirectory,'entry',$ExpectedSourceSha) $buildRoot $NativeTimeoutSeconds $NativeByteBudget
+        $CaseRecord.native_exit_code=$native.exit_code
+        $CaseRecord.controller_termination_verified=$native.termination_verified
+        Save-Capture $CaseDirectory 'native' $native
+        try {
+            Assert-Capture $native 'entry native'
+            Assert-Lab ($native.exit_code -eq 0 -and $native.stderr_bytes -eq 0) 'Entry native observation failed or emitted diagnostics.'
+        } catch {$caseFailures.Add($_.Exception.Message)}
+        # Never launch a parser while termination of the native controller is unknown.
+        if($native.termination_verified){
+            $validation=Invoke-BoundedProcess $python @('-B','-m','continuityos.h3.entry_probe','--log',(Join-Path $CaseDirectory 'native.stdout.log'),'--source',$ExpectedSourceSha,'--image',$binaryBefore.sha256) $repo 15 131072
+            Save-Capture $CaseDirectory 'validation' $validation
+            Assert-Capture $validation 'entry trace validator'
+            $parsed=ConvertFrom-Json -InputObject $validation.stdout -AsHashtable
+            Write-Receipt (Join-Path $CaseDirectory 'validation.json') $parsed
+            $CaseRecord.trace_status=$parsed.status
+            $CaseRecord.marker_count=$parsed.marker_count
+            $CaseRecord.observations=$parsed.observations
+            Assert-Lab ($validation.exit_code -eq 0 -and $parsed.status -ceq 'OBSERVATION_COMPLETE') 'Entry observation is invalid or incomplete.'
+            Assert-Lab ($parsed.case -ceq 'entry' -and $parsed.source_sha -ceq $ExpectedSourceSha -and $parsed.image_sha256 -ceq $binaryBefore.sha256 -and $parsed.raw_sha256 -ceq $native.stdout_sha256) 'Entry validator context/raw binding differs.'
+            Assert-Lab ($parsed.actor_count -eq 2 -and $parsed.cleanup_complete -is [bool] -and $parsed.cleanup_complete) 'Entry actor count or cleanup differs.'
+            Assert-Lab ($parsed.runtime_admission -ceq 'HOLD' -and $parsed.production_can_execute -is [bool] -and -not $parsed.production_can_execute -and $parsed.root_cause -ceq 'UNKNOWN') 'Entry validator exceeded its authority.'
+            Assert-Lab ($parsed.nonce -cmatch '^[0-9a-f]{32}$' -and $caseNonces.Add($parsed.nonce)) 'Entry nonce missing or repeated.'
+            $CaseRecord.nonce=$parsed.nonce
+        } else {$caseFailures.Add('Native controller termination unconfirmed; validation not started.')}
+    } catch {$caseFailures.Add($_.Exception.Message)}
+    finally {
+        # This mode never runs the worker I/O or cooperative acknowledgment protocol.
+        try {
+            foreach($name in $reportNames){
+                Assert-Lab (-not(Test-Path -LiteralPath (Join-Path $CaseDirectory $name))) 'Unexpected C12 worker report in entry-only mode.'
+            }
+            Assert-NoReparseAncestry $Fixture
+            $CaseRecord.fixture_absent_after=-not(Test-Path -LiteralPath $Fixture)
+            Assert-Lab $CaseRecord.fixture_absent_after 'Entry native fixture remains.'
+        } catch {$caseFailures.Add($_.Exception.Message)}
+        $CaseRecord.finished_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+        $CaseRecord.failures=@($caseFailures.ToArray())
+        if($caseFailures.Count -eq 0){$CaseRecord.status='C14_ENTRY_CASE_COMPLETE'}
+        Write-Receipt (Join-Path $CaseDirectory 'case.json') $CaseRecord
+    }
+}
+
 function Invoke-ApplicationEventDiagnostics {
     $diagnosticFailures=[Collections.Generic.List[string]]::new()
     $diagnostics.image_sha256=$record.image_sha256
@@ -584,6 +643,12 @@ foreach($case in $cases) {
         scope='TASK_ONLY';runtime_admission='HOLD';production_can_execute=$false
     }
 }
+if($EntryProbe){
+    $caseRecords[0].schema='continuityos.h3.entry-probe-case/v1'
+    $caseRecords[0]['marker_count']=0
+    $caseRecords[0]['observations']=@()
+    $caseRecords[0]['lifecycle_status']='NOT_EVALUATED'
+}
 $record=[ordered]@{
     schema='continuityos.h3.task-lifecycle-run/v1';started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
     expected_source_sha=$ExpectedSourceSha;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
@@ -597,6 +662,14 @@ $record=[ordered]@{
     full_c11_lifecycle='NOT_EVALUATED';persistent_profile_acceptance='NOT_ESTABLISHED';c10_cleanup=$false;scm_connect5='UNRESOLVED'
     production_c0='HOLD';full_r7b1='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';l37='PARKED'
     lab_execution_authority='AUTHORIZED_DISPOSABLE_CI';production_execution_authority='NONE'
+}
+if($EntryProbe){
+    $record.schema='continuityos.h3.entry-probe-run/v1'
+    $record['mode']='EntryProbe'
+    $record['marker_exit_code']=49473
+    $record['wait_budget_ms']=6000
+    $record['lifecycle_status']='NOT_EVALUATED'
+    $record['root_cause']='UNKNOWN'
 }
 $failures=[Collections.Generic.List[string]]::new()
 $sourceInputs=@(); $binary=$null; $binaryBefore=$null; $python=$null; $mayStartNext=$true
@@ -623,6 +696,16 @@ try {
     Write-Receipt (Join-Path $evidenceRoot 'source-files.json') $sourceInputs
     $python=(Get-Command 'python.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     Write-Receipt (Join-Path $evidenceRoot 'validator-runtime.json') (Get-FileEvidence $python 'python.exe')
+    if(-not $EntryProbe){
+        # C13's actor binding deliberately accepts only reviewed native byte profiles.
+        # Reject an unsupported image before compiling or creating any worker pair.
+        $nativeSource=@($sourceInputs | Where-Object {$_.name -ceq 'native/windows/h3_task_lifecycle.c'})
+        Assert-Lab ($nativeSource.Count -eq 1) 'Native source identity is ambiguous.'
+        $profileCheck=Invoke-BoundedProcess $python @('-B','-c','import sys; from continuityos.h3.application_event_evidence import NATIVE_PROFILES; sys.exit(0 if (int(sys.argv[1]), sys.argv[2]) in NATIVE_PROFILES else 1)',[string]$nativeSource[0].bytes,$nativeSource[0].sha256) $repo 15 4096
+        Save-Capture $evidenceRoot 'lifecycle-source-profile' $profileCheck
+        Assert-Capture $profileCheck 'lifecycle source profile'
+        Assert-Lab ($profileCheck.exit_code -eq 0) 'Lifecycle/C13 diagnostics are not qualified for these native bytes; use the reviewed EntryProbe mode.'
+    }
     $record.capture_fixtures=Assert-CaptureFixtures
     $binary=Build-TaskLifecycle $buildRoot
     $binaryBefore=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
@@ -631,6 +714,10 @@ try {
         $case=$caseRecord.case
         $caseDirectory=Join-Path $evidenceRoot "cases/$case"
         $fixture=Join-Path $runnerTemp "cos-h3-c12-fixture-$wrapperNonce-$case"
+        if($EntryProbe){
+            Invoke-EntryProbeCase $caseRecord $caseDirectory $fixture
+            continue
+        }
         if(-not $mayStartNext) {$caseRecord.failures=@('Previous controller termination unconfirmed.'); continue}
         $caseRecord.status='INVALID_OR_INCOMPLETE'
         $caseRecord.started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
@@ -692,7 +779,12 @@ try {
     }
 } catch {$failures.Add($_.Exception.Message)}
 finally {
-    try {Invoke-ApplicationEventDiagnostics}
+    try {
+        if($EntryProbe){
+            $diagnostics.status='NOT_RUN';$diagnostics.reason='C14_ENTRY_ONLY_SCOPE'
+            Write-Receipt (Join-Path $evidenceRoot 'application-event-diagnostics.json') $diagnostics
+        }else{Invoke-ApplicationEventDiagnostics}
+    }
     catch {
         $diagnostics.status='INCOMPLETE';$diagnostics.reason='PIPELINE_FINALIZATION_FAILED'
         $diagnostics.failures+=@('Diagnostic receipt finalization failed.')
@@ -713,18 +805,26 @@ finally {
         Assert-Lab ($protectedBefore.file_id -ceq $protectedAfter.file_id -and $protectedBefore.security_sha256 -ceq $protectedAfter.security_sha256) 'Protected output changed identity or policy.'
         $record.source_stable=$true
     } catch {$failures.Add($_.Exception.Message)}
+    $expectedCaseStatus=if($EntryProbe){'C14_ENTRY_CASE_COMPLETE'}else{'C12_TASK_CASE_PASS'}
     foreach($caseRecord in $caseRecords) {
-        if($caseRecord.status -cne 'C12_TASK_CASE_PASS') {$failures.Add("Case $($caseRecord.case): $($caseRecord.status)")}
+        if($caseRecord.status -cne $expectedCaseStatus) {$failures.Add("Case $($caseRecord.case): $($caseRecord.status)")}
         Write-Receipt (Join-Path $evidenceRoot "cases/$($caseRecord.case)/case.json") $caseRecord
     }
     $record.failures=@($failures.ToArray())
     $record['finished_at_utc']=[DateTimeOffset]::UtcNow.ToString('o')
-    if($failures.Count -eq 0 -and $record.source_stable -and $caseNonces.Count -eq 3 -and $record.capture_fixtures.status -ceq 'PASS') {$record.status='C12_TASK_LAB_PASS'}
+    if($failures.Count -eq 0 -and $record.source_stable -and $caseNonces.Count -eq $cases.Count -and $record.capture_fixtures.status -ceq 'PASS') {
+        $record.status=if($EntryProbe){'C14_ENTRY_LAB_COMPLETE'}else{'C12_TASK_LAB_PASS'}
+    }
     Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
 }
-Write-Output "C12 task-only result: $($record.status); runtime_admission=HOLD; production_can_execute=false"
+Write-Output "$Mode result: $($record.status); runtime_admission=HOLD; production_can_execute=false"
 foreach($caseRecord in $caseRecords) {Write-Output "$($caseRecord.case): $($caseRecord.status)"}
 Write-Output "C13 Application event diagnostics: $($diagnostics.status); observation=$($diagnostics.observation); root_cause=UNKNOWN; runtime_admission=HOLD; production_can_execute=false"
+if($EntryProbe){
+    Write-Output "C14 marker count: $($caseRecords[0].marker_count)/2; lifecycle NOT_EVALUATED; root_cause UNKNOWN"
+    if($record.status -cne 'C14_ENTRY_LAB_COMPLETE'){exit 1}
+    exit 0
+}
 if($record.status -cne 'C12_TASK_LAB_PASS'){exit 1}
 if($diagnostics.status -cne 'COMPLETE'){exit 1}
 exit 0
