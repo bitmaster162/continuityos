@@ -299,12 +299,13 @@ function Build-TaskLifecycle([string]$BuildRoot) {
 param([string]$Output)
 $ErrorActionPreference='Stop'
 $tools=@()
-foreach($name in @('cl.exe','link.exe')) {
-    $path=(Get-Command $name -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$toolDirectory=Split-Path -Parent (Get-Command 'cl.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+foreach($name in @('cl.exe','link.exe','dumpbin.exe')) {
+    $path=Join-Path $toolDirectory $name
     $item=Get-Item -LiteralPath $path
     $tools += [ordered]@{name=$name;path=$path;file_version=$item.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
 }
-[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib')} |
+[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';link_policy='/WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib','delayimp.lib')} |
     ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding utf8NoBOM
 '@ | Set-Content -LiteralPath $toolProbe -Encoding utf8NoBOM
     $batch=Join-Path $BuildRoot 'build.cmd'
@@ -315,7 +316,7 @@ call "$vcvars"
 if errorlevel 1 exit /b %errorlevel%
 "$pwsh" -NoLogo -NoProfile -NonInteractive -File "$toolProbe" -Output "$toolReceipt"
 if errorlevel 1 exit /b %errorlevel%
-cl.exe /nologo /W4 /WX /O2 /MT /TC /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fo"$BuildRoot\h3_task_lifecycle.obj" /Fe"$binary" "$source" /link /WX /MACHINE:X64 Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib
+cl.exe /nologo /W4 /WX /O2 /MT /TC /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fo"$BuildRoot\h3_task_lifecycle.obj" /Fe"$binary" "$source" /link /WX /MACHINE:X64 /DELAYLOAD:USERENV.dll /DELAYLOAD:OLE32.dll Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib delayimp.lib
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $batch -Encoding ascii
     $compiled=Invoke-BoundedProcess (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d','/c',$batch) $BuildRoot $BuildTimeoutSeconds
@@ -329,6 +330,29 @@ exit /b %errorlevel%
         $artifacts+=$artifact
     }
     Write-Receipt (Join-Path $evidenceRoot 'native-artifacts.json') $artifacts
+    $toolchain=Get-Content -LiteralPath $toolReceipt -Raw | ConvertFrom-Json
+    $compiler=@($toolchain.tools | Where-Object {$_.name -ceq 'cl.exe'})
+    $dumpbin=@($toolchain.tools | Where-Object {$_.name -ceq 'dumpbin.exe'})
+    Assert-Lab ($compiler.Count -eq 1 -and $dumpbin.Count -eq 1) 'Import tool identity is missing or ambiguous.'
+    Assert-Lab ([IO.Path]::GetDirectoryName($dumpbin[0].path) -ieq [IO.Path]::GetDirectoryName($compiler[0].path)) 'Import tool is outside the captured compiler directory.'
+    $dumpbinPath=$dumpbin[0].path
+    Assert-Lab ((Get-FileHash -LiteralPath $dumpbinPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $dumpbin[0].sha256) 'Import tool changed before capture.'
+    $imports=Invoke-BoundedProcess $dumpbinPath @('/IMPORTS',$binary) $BuildRoot 15 262144
+    Save-Capture $evidenceRoot 'native-imports' $imports
+    Write-Receipt (Join-Path $evidenceRoot 'native-imports.json') ([ordered]@{
+        schema='continuityos.h3.task-lifecycle-imports/v1';source_sha=$ExpectedSourceSha
+        image_path=$binary;image_sha256=$artifacts[0].sha256;image_bytes=$artifacts[0].bytes
+        tool=$dumpbin[0];exit_code=$imports.exit_code;command_receipt='native-imports-command.json'
+        stdout=[ordered]@{name='native-imports.stdout.log';bytes=$imports.stdout_bytes;sha256=$imports.stdout_sha256}
+        stderr=[ordered]@{name='native-imports.stderr.log';bytes=$imports.stderr_bytes;sha256=$imports.stderr_sha256}
+        timeout_seconds=15;shared_byte_budget=262144;import_table_interpretation='NOT_EVALUATED'
+        faulting_module='UNKNOWN';runtime_admission='HOLD';production_can_execute=$false
+    })
+    Assert-Capture $imports 'native imports'
+    Assert-Lab ($imports.exit_code -eq 0) 'Native import capture failed.'
+    $imageAfterImports=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+    Assert-Lab ($imageAfterImports.sha256 -ceq $artifacts[0].sha256 -and $imageAfterImports.file_id -ceq $artifacts[0].file_id) 'Native image changed during import capture.'
+    Assert-Lab ((Get-FileHash -LiteralPath $dumpbinPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $dumpbin[0].sha256) 'Import tool changed during capture.'
     return $binary
 }
 function Measure-BinaryReports([string]$Directory,[string]$Case) {

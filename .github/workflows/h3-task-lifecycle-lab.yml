@@ -71,6 +71,7 @@ jobs:
             'toolchain.json','native-artifacts.json',
             'toolchain-discovery-command.json','toolchain-discovery.stdout.log','toolchain-discovery.stderr.log',
             'compile-command.json','compile.stdout.log','compile.stderr.log',
+            'native-imports.json','native-imports-command.json','native-imports.stdout.log','native-imports.stderr.log',
             'capture-positive-command.json','capture-positive.stdout.log','capture-positive.stderr.log',
             'capture-overflow-command.json','capture-overflow.stdout.log','capture-overflow.stderr.log',
             'capture-timeout-command.json','capture-timeout.stdout.log','capture-timeout.stderr.log'
