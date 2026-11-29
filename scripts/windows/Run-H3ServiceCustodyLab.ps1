@@ -1030,9 +1030,33 @@ function Invoke-ServiceProfileEventObservation($ServiceIdentity, $PrimaryBounds,
                 }
                 elseif ($node.ValueKind -eq [Text.Json.JsonValueKind]::Array) { foreach ($value in $node.EnumerateArray()) { $pending.Push($value) } }
             }
+            $record.query=$record.process.stdout | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+            $queryJson=$document.RootElement
+            Assert-Lab ($queryJson.ValueKind -eq [Text.Json.JsonValueKind]::Object -and $record.query -is [Collections.IDictionary]) 'ProfSvc JSON query must be an object.'
+            # ConvertFrom-Json may coerce timestamp strings to DateTime. Preserve the
+            # original JSON string values for the existing lexical and binding checks.
+            foreach ($name in @('window_start_utc','window_end_utc','started_at_utc','finished_at_utc')) {
+                $timeJson=$queryJson.GetProperty($name)
+                Assert-Lab ($timeJson.ValueKind -eq [Text.Json.JsonValueKind]::String) 'ProfSvc timestamps must be literal JSON strings.'
+                $record.query[$name]=$timeJson.GetString()
+            }
+            $channelsJson=$queryJson.GetProperty('channels')
+            Assert-Lab ($channelsJson.ValueKind -eq [Text.Json.JsonValueKind]::Array -and $record.query.channels -is [array] -and $record.query.channels.Count -eq $channelsJson.GetArrayLength()) 'ProfSvc JSON channels must remain an array.'
+            for ($i=0;$i -lt $channelsJson.GetArrayLength();$i++) {
+                $channelJson=$channelsJson[$i];$channelQuery=$record.query.channels[$i]
+                Assert-Lab ($channelJson.ValueKind -eq [Text.Json.JsonValueKind]::Object -and $channelQuery -is [Collections.IDictionary]) 'ProfSvc JSON channel must be an object.'
+                $recordsJson=$channelJson.GetProperty('records')
+                Assert-Lab ($recordsJson.ValueKind -eq [Text.Json.JsonValueKind]::Array -and $channelQuery.records -is [array] -and $channelQuery.records.Count -eq $recordsJson.GetArrayLength()) 'ProfSvc JSON records must remain an array.'
+                for ($j=0;$j -lt $recordsJson.GetArrayLength();$j++) {
+                    $eventJson=$recordsJson[$j];$eventQuery=$channelQuery.records[$j]
+                    Assert-Lab ($eventJson.ValueKind -eq [Text.Json.JsonValueKind]::Object -and $eventQuery -is [Collections.IDictionary]) 'ProfSvc JSON record must be an object.'
+                    $timeJson=$eventJson.GetProperty('time_created_utc')
+                    Assert-Lab ($timeJson.ValueKind -eq [Text.Json.JsonValueKind]::String) 'ProfSvc event timestamps must be literal JSON strings.'
+                    $eventQuery.time_created_utc=$timeJson.GetString()
+                }
+            }
         }
         finally { $document.Dispose() }
-        $record.query=$record.process.stdout | ConvertFrom-Json -AsHashtable -ErrorAction Stop
         Assert-ProfileEventQuery $record.query $ServiceIdentity $start $end $record.process.pid
         $record.schema_valid=$true;$record.status=if ($record.query.status -ceq 'COMPLETE') { 'OBSERVED' } else { 'INCOMPLETE' }
     }

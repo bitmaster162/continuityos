@@ -521,3 +521,36 @@ CI plus independent review. Even PASS leaves network isolation, admin resistance
 production install/update/pin provenance/rotation/recovery, actual Twins/tools,
 native authorization/grants/witness/replay, DB/WAL/log protection and full T40
 unproven. No older acceptance row is silently promoted.
+
+## C09: preserve literal ProfSvc JSON timestamps
+
+C08 source `cab486ef613772692f467417468023ca855fe6b3`, run `46209300602`,
+retained canonical timestamp strings in the event worker's original stdout.
+The worker exited successfully and retained one exact-owned-SID XML event,
+but the parent observation failed with `ProfSvc observation time is not
+canonical UTC.` Its recorded `INVALID_OR_FAILED` / `schema_valid=false`
+status remains historical evidence and is not rewritten.
+
+The parent used `ConvertFrom-Json -AsHashtable` before a validator that
+requires literal strings. PowerShell's default timestamp conversion produces
+`DateTime` values; this source-backed reconstruction explains the mismatch,
+although C08 did not record the intermediate CLR types. See Microsoft's
+[ConvertFrom-Json contract](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/convertfrom-json?view=powershell-7.5).
+The `DateKind` parameter starts at PowerShell 7.5; C09 keeps the existing
+PowerShell 7.2 minimum.
+
+C09 preserves the four root timestamps and every retained event's
+`time_created_utc` directly from the existing `JsonDocument` before disposal.
+Require JSON String values and matching array shapes, then copy the decoded
+literal values with `GetString`; do not reconstruct timestamps from converted
+`DateTime` objects. The existing duplicate-key rejection, UTC syntax,
+identity/window, chronology, raw XML, digest and counter checks remain in force.
+[JsonElement.GetString](https://learn.microsoft.com/en-us/dotnet/api/system.text.json.jsonelement.getstring?view=net-6.0)
+does not stringify non-string JSON values.
+
+This is a parent parser repair. The event worker, native probe/controller,
+workflow, identities, access policy, budgets, cleanup and full admission
+expression remain unchanged. A new exact-source Windows run must validate
+the repaired path; a valid observation cannot promote failed SCM access or
+incomplete profile cleanup. The C08 retained event and empty RPC error chains
+do not establish either failure's cause or a profile holder.
