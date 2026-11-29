@@ -368,6 +368,8 @@ class PreCrtSourceContractTests(unittest.TestCase):
         self.assertLess(self.native.index(definition), self.native.index("int wmain(int argc"))
         wmain = self.native[self.native.index("int wmain(int argc"):]
         self.assertNotIn("--precrt-marker", wmain)
+        self.assertIn("wcsrchr(controller_dir, L'\\\\');", self.native)
+        self.assertIn("wcsrchr(worker_dir, L'\\\\');", self.native)
 
     def test_controller_and_companion_share_object_and_link_libraries(self):
         self.assertIn('/Fo"$object" /Fe"$binary"', self.runner)

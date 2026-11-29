@@ -1493,8 +1493,8 @@ static int run_lab(int argc, wchar_t **argv)
                 || memcmp(host.image_digest, host.worker_image_digest, 32) == 0
                 || FAILED(StringCchCopyW(controller_dir, PATH_CHARS, host.image))
                 || FAILED(StringCchCopyW(worker_dir, PATH_CHARS, host.worker_image))) goto done;
-        controller_leaf = wcsrchr(controller_dir, L'\');
-        worker_leaf = wcsrchr(worker_dir, L'\');
+        controller_leaf = wcsrchr(controller_dir, L'\\');
+        worker_leaf = wcsrchr(worker_dir, L'\\');
         if (controller_leaf == NULL || worker_leaf == NULL
                 || wcscmp(worker_leaf + 1, L"h3_task_lifecycle_precrt.exe") != 0) goto done;
         *controller_leaf = 0; *worker_leaf = 0;
