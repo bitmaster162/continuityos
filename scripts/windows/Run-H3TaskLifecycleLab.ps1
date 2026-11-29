@@ -1,0 +1,592 @@
+#requires -Version 7.2
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-fA-F]{40}$')][string]$ExpectedSourceSha,
+    [string]$OutputRoot=''
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+$repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$BuildTimeoutSeconds=120
+$NativeTimeoutSeconds=60
+$NativeByteBudget=1048576
+$ReportByteBudget=336
+$cases=@('normal','cancelled','killed')
+$reportNames=@('A-ready.bin','B-ready.bin','A-initial.bin','B-initial.bin','B-peer_after.bin','A-ack.bin','B-ack.bin')
+$sourcePaths=@(
+    'native/windows/h3_task_lifecycle.c',
+    'continuityos/h3/task_lifecycle_lab.py',
+    'tests/test_h3_task_lifecycle_lab.py',
+    'scripts/windows/Run-H3TaskLifecycleLab.ps1',
+    '.github/workflows/h3-task-lifecycle-lab.yml',
+    'docs/H3_TASK_LIFECYCLE_C12_20261129.md'
+)
+
+# C12 task-only disposable lab. No production/runtime admission.
+# The bounded capture implementation is copied, with class names changed, from
+# C10 source b78a62f8f2cc23e1fd138f07228f8ef264d06d50; no script import.
+function Initialize-TaskLifecycleRuntime {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class H3TLCapture {
+    public bool Started, TimedOut, TerminationVerified, StreamsComplete, OutputTruncated;
+    public int Pid;
+    public int? ExitCode;
+    public long ElapsedMilliseconds, ObservedBytes;
+    public string StartBeforeUtc, TerminationObservedUtc, ErrorType;
+    public byte[] Stdout = new byte[0], Stderr = new byte[0];
+}
+public static class H3TLRuntime {
+    private sealed class CaptureState {
+        public readonly object Gate = new object();
+        public readonly long Limit;
+        public long Captured, Observed;
+        public bool Overflow, StreamError;
+        public CaptureState(long limit) { Limit=limit; }
+    }
+    private static void Stop(Process p) {
+        try { if (!p.HasExited) p.Kill(true); } catch { }
+    }
+    private static async Task<byte[]> Pump(Stream input, Process p, CaptureState state) {
+        using (var output=new MemoryStream()) {
+            var buffer=new byte[8192];
+            try {
+                for (;;) {
+                    int count=await input.ReadAsync(buffer,0,buffer.Length).ConfigureAwait(false);
+                    if (count==0) break;
+                    int retain;
+                    bool overflow;
+                    lock(state.Gate) {
+                        state.Observed+=count;
+                        retain=(int)Math.Min((long)count,Math.Max(0,state.Limit-state.Captured));
+                        state.Captured+=retain;
+                        if(retain<count) state.Overflow=true;
+                        overflow=state.Overflow;
+                    }
+                    if(retain>0) output.Write(buffer,0,retain);
+                    if(overflow) { Stop(p); break; }
+                }
+            } catch { lock(state.Gate) state.StreamError=true; Stop(p); }
+            return output.ToArray();
+        }
+    }
+    public static H3TLCapture Run(string executable,string[] arguments,string directory,int seconds,int limit) {
+        var r=new H3TLCapture();
+        var state=new CaptureState(limit);
+        var watch=Stopwatch.StartNew();
+        Task<byte[]> stdout=null,stderr=null;
+        bool terminationWaitUsed=false;
+        using(var p=new Process()) {
+            p.StartInfo.FileName=executable;
+            p.StartInfo.WorkingDirectory=directory;
+            p.StartInfo.UseShellExecute=false;
+            p.StartInfo.CreateNoWindow=true;
+            p.StartInfo.RedirectStandardOutput=true;
+            p.StartInfo.RedirectStandardError=true;
+            foreach(string value in arguments) p.StartInfo.ArgumentList.Add(value);
+            try {
+                if(seconds<=0 || limit<=0) throw new ArgumentOutOfRangeException();
+                r.StartBeforeUtc=DateTimeOffset.UtcNow.ToString("o");
+                if(!p.Start()) throw new InvalidOperationException("Start returned false.");
+                r.Started=true; r.Pid=p.Id;
+                stdout=Pump(p.StandardOutput.BaseStream,p,state);
+                stderr=Pump(p.StandardError.BaseStream,p,state);
+                r.TimedOut=!p.WaitForExit(checked(seconds*1000));
+                if(r.TimedOut) Stop(p);
+                if(!p.HasExited) { terminationWaitUsed=true; p.WaitForExit(5000); }
+                if(!p.HasExited) throw new InvalidOperationException("Termination unconfirmed.");
+                r.TerminationVerified=true;
+                r.TerminationObservedUtc=DateTimeOffset.UtcNow.ToString("o");
+                r.ExitCode=p.ExitCode;
+                bool drained=Task.WaitAll(new Task[]{stdout,stderr},5000);
+                r.StreamsComplete=drained && !state.StreamError;
+                if(!drained) r.ErrorType="OutputDrainIncomplete";
+            } catch(Exception e) { r.ErrorType=e.GetType().FullName; }
+            finally {
+                if(r.Started) {
+                    Stop(p);
+                    try {
+                        if(!p.HasExited && !terminationWaitUsed) { terminationWaitUsed=true; p.WaitForExit(5000); }
+                        r.TerminationVerified=p.HasExited;
+                        if(r.TerminationVerified) {
+                            r.ExitCode=p.ExitCode;
+                            if(r.TerminationObservedUtc==null) r.TerminationObservedUtc=DateTimeOffset.UtcNow.ToString("o");
+                        }
+                    } catch { r.TerminationVerified=false; }
+                } else r.TerminationVerified=true;
+                if(stdout!=null && stdout.Status==TaskStatus.RanToCompletion) r.Stdout=stdout.Result;
+                if(stderr!=null && stderr.Status==TaskStatus.RanToCompletion) r.Stderr=stderr.Result;
+                r.ObservedBytes=state.Observed;
+                r.OutputTruncated=state.Overflow;
+                watch.Stop(); r.ElapsedMilliseconds=watch.ElapsedMilliseconds;
+            }
+        }
+        return r;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileInfo {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle file,out FileInfo info);
+    public static string FileIdentity(string path) {
+        using(var file=CreateFileW(path,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+            if(file.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            FileInfo info;
+            if(!GetFileInformationByHandle(file,out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if((info.Attributes&0x400)!=0 || info.NumberOfLinks!=1) throw new InvalidOperationException("Not a single-link ordinary owned object.");
+            return String.Format("{0:x8}:{1:x8}:{2:x8}",info.VolumeSerialNumber,info.FileIndexHigh,info.FileIndexLow);
+        }
+    }
+}
+'@
+}
+
+function Assert-Lab([bool]$Condition,[string]$Message) {
+    if(-not $Condition){throw $Message}
+}
+function Write-Receipt([string]$Path,$Value) {
+    $Value | ConvertTo-Json -Depth 24 | Set-Content -LiteralPath $Path -Encoding utf8NoBOM
+}
+function Invoke-BoundedProcess {
+    param([string]$Executable,[string[]]$Arguments,[string]$WorkingDirectory,
+          [int]$TimeoutSeconds,[int]$MaxOutputBytes=1048576)
+    $result=[H3TLRuntime]::Run($Executable,$Arguments,$WorkingDirectory,$TimeoutSeconds,$MaxOutputBytes)
+    $strictUtf8=[Text.UTF8Encoding]::new($false,$true)
+    $stdout=$null; $stderr=$null; $decoding=$true
+    try {$stdout=$strictUtf8.GetString($result.Stdout); $stderr=$strictUtf8.GetString($result.Stderr)}
+    catch {$decoding=$false}
+    return [ordered]@{
+        executable=$Executable; arguments=$Arguments; working_directory=$WorkingDirectory
+        started=$result.Started; pid=$result.Pid; timeout_seconds=$TimeoutSeconds
+        timed_out=$result.TimedOut; exit_code=$result.ExitCode; termination_verified=$result.TerminationVerified
+        start_call_before_utc=$result.StartBeforeUtc; termination_observed_at_utc=$result.TerminationObservedUtc
+        elapsed_milliseconds=$result.ElapsedMilliseconds; byte_budget=$MaxOutputBytes
+        observed_bytes=$result.ObservedBytes; output_truncated=$result.OutputTruncated
+        streams_complete=$result.StreamsComplete; utf8_valid=$decoding; error_type=$result.ErrorType
+        stdout=$stdout; stderr=$stderr
+        stdout_bytes=$result.Stdout.Length; stderr_bytes=$result.Stderr.Length
+        stdout_sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($result.Stdout)).ToLowerInvariant()
+        stderr_sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($result.Stderr)).ToLowerInvariant()
+        raw_stdout_base64=[Convert]::ToBase64String($result.Stdout)
+        raw_stderr_base64=[Convert]::ToBase64String($result.Stderr)
+    }
+}
+function Assert-Capture($Capture,[string]$Name) {
+    foreach($field in @('started','termination_verified','streams_complete','utf8_valid')) {
+        Assert-Lab ($Capture[$field] -is [bool] -and $Capture[$field]) "$Name.$field is not true."
+    }
+    foreach($field in @('timed_out','output_truncated')) {
+        Assert-Lab ($Capture[$field] -is [bool] -and -not $Capture[$field]) "$Name.$field is not false."
+    }
+    Assert-Lab ($null -eq $Capture.error_type) "$Name has a capture failure."
+    Assert-Lab ($Capture.stdout_bytes+$Capture.stderr_bytes -le $Capture.byte_budget) "$Name exceeded retained-byte budget."
+}
+function Save-Capture([string]$Directory,[string]$Prefix,$Capture) {
+    [IO.File]::WriteAllBytes((Join-Path $Directory "$Prefix.stdout.log"),[Convert]::FromBase64String($Capture.raw_stdout_base64))
+    [IO.File]::WriteAllBytes((Join-Path $Directory "$Prefix.stderr.log"),[Convert]::FromBase64String($Capture.raw_stderr_base64))
+    $record=[ordered]@{}
+    foreach($key in $Capture.Keys) {
+        if($key -notin @('raw_stdout_base64','raw_stderr_base64','stdout','stderr')) {$record[$key]=$Capture[$key]}
+    }
+    Write-Receipt (Join-Path $Directory "$Prefix-command.json") $record
+}
+function Read-Git([string[]]$Arguments) {
+    $capture=Invoke-BoundedProcess 'git.exe' $Arguments $repo 15
+    Assert-Capture $capture 'git'
+    Assert-Lab ($capture.exit_code -eq 0) 'Git baseline could not be read.'
+    return $capture.stdout.Trim()
+}
+function Assert-CaptureFixtures {
+    $pwsh=Join-Path $PSHOME 'pwsh.exe'
+    $positive=Invoke-BoundedProcess $pwsh @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Out.Write(('A'*128)); [Console]::Error.Write(('B'*64)); exit 7") $repo 10 4096
+    Save-Capture $evidenceRoot 'capture-positive' $positive
+    Assert-Capture $positive 'capture positive'
+    Assert-Lab ($positive.exit_code -eq 7 -and $positive.stdout -ceq ('A'*128) -and $positive.stderr -ceq ('B'*64)) 'Capture byte/exit fixture failed.'
+    $overflow=Invoke-BoundedProcess $pwsh @('-NoLogo','-NoProfile','-NonInteractive','-Command',"[Console]::Out.Write(('C'*32768)); Start-Sleep -Seconds 20") $repo 10 4096
+    Save-Capture $evidenceRoot 'capture-overflow' $overflow
+    Assert-Lab ($overflow.output_truncated -and $overflow.termination_verified) 'Capture overflow fixture did not terminate.'
+    Assert-Lab ($overflow.stdout_bytes+$overflow.stderr_bytes -le 4096) 'Capture failed its shared hard byte cap.'
+    $timeout=Invoke-BoundedProcess $pwsh @('-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 20') $repo 1 4096
+    Save-Capture $evidenceRoot 'capture-timeout' $timeout
+    Assert-Lab ($timeout.timed_out -and $timeout.termination_verified) 'Capture timeout fixture did not terminate.'
+    return [ordered]@{status='PASS';scope='controller capture byte/exit/overflow/timeout fixtures only';cases=3}
+}
+function Assert-NoReparseAncestry([string]$Path) {
+    $current=[IO.Path]::GetFullPath($Path)
+    while($current) {
+        if(Test-Path -LiteralPath $current) {
+            $item=Get-Item -LiteralPath $current -Force
+            Assert-Lab (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Runner ancestry contains a reparse point.'
+        }
+        $current=[IO.Path]::GetDirectoryName($current)
+    }
+}
+function Get-FileEvidence([string]$Path,[string]$Name,[long]$MaxBytes=67108864) {
+    Assert-NoReparseAncestry $Path
+    $item=Get-Item -LiteralPath $Path -Force
+    Assert-Lab (-not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) "Not an ordinary evidence file: $Name"
+    Assert-Lab ($item.Length -le $MaxBytes) "Evidence file exceeds its budget: $Name"
+    return [ordered]@{
+        name=$Name; bytes=$item.Length
+        file_id=[H3TLRuntime]::FileIdentity($Path)
+        sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+}
+function Set-ProtectedDirectory([string]$Path,[Security.Principal.SecurityIdentifier]$ControllerSid) {
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.SetOwner($ControllerSid)
+    $inherit=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach($sid in @('S-1-5-18',$ControllerSid.Value)) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid),[Security.AccessControl.FileSystemRights]::FullControl,
+            $inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+function Read-ProtectedDirectory([string]$Path,[Security.Principal.SecurityIdentifier]$ControllerSid) {
+    Assert-NoReparseAncestry $Path
+    Assert-Lab ((Get-Item -LiteralPath $Path -Force).PSIsContainer) 'Protected output is not a directory.'
+    $acl=Get-Acl -LiteralPath $Path
+    Assert-Lab ($acl.AreAccessRulesProtected -and $acl.AreAccessRulesCanonical) 'Output DACL is not protected/canonical.'
+    Assert-Lab ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $ControllerSid.Value) 'Output owner differs.'
+    $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    Assert-Lab ($rules.Count -eq 2) 'Output must grant exactly controller and SYSTEM.'
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $inherit=[Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach($rule in $rules) {
+        $sid=$rule.IdentityReference.Value
+        Assert-Lab ($seen.Add($sid) -and $sid -cin @('S-1-5-18',$ControllerSid.Value)) 'Unexpected/duplicate output SID.'
+        Assert-Lab ([long]$rule.FileSystemRights -eq 2032127 -and -not $rule.IsInherited -and $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and $rule.InheritanceFlags -eq $inherit -and $rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None) 'Output ACE differs.'
+    }
+    return [ordered]@{
+        path=$Path; file_id=[H3TLRuntime]::FileIdentity($Path); owner_sid=$ControllerSid.Value
+        security_sha256=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($acl.GetSecurityDescriptorBinaryForm())).ToLowerInvariant()
+        protected_dacl=$true; ace_count=$rules.Count
+    }
+}
+function Build-TaskLifecycle([string]$BuildRoot) {
+    $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+    Assert-Lab (Test-Path -LiteralPath $vswhere -PathType Leaf) 'Visual C++ discovery unavailable.'
+    $discovery=Invoke-BoundedProcess $vswhere @('-latest','-products','*','-requires','Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath') $repo 15
+    Save-Capture $evidenceRoot 'toolchain-discovery' $discovery
+    Assert-Capture $discovery 'toolchain discovery'
+    Assert-Lab ($discovery.exit_code -eq 0 -and [bool]$discovery.stdout.Trim()) 'Visual C++ installation unavailable.'
+    $vcvars=Join-Path $discovery.stdout.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+    $source=Join-Path $repo 'native\windows\h3_task_lifecycle.c'
+    $binary=Join-Path $BuildRoot 'h3_task_lifecycle.exe'
+    $toolProbe=Join-Path $BuildRoot 'capture-toolchain.ps1'
+    $toolReceipt=Join-Path $evidenceRoot 'toolchain.json'
+    $pwsh=Join-Path $PSHOME 'pwsh.exe'
+    foreach($path in @($vcvars,$source,$BuildRoot,$binary,$toolProbe,$toolReceipt,$pwsh)) {
+        Assert-Lab ($path -notmatch '[%"!&|<>^\r\n]') 'Unsupported build path metacharacter.'
+    }
+    Assert-Lab (Test-Path -LiteralPath $vcvars -PathType Leaf) 'vcvars64 unavailable.'
+    @'
+param([string]$Output)
+$ErrorActionPreference='Stop'
+$tools=@()
+foreach($name in @('cl.exe','link.exe')) {
+    $path=(Get-Command $name -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $item=Get-Item -LiteralPath $path
+    $tools += [ordered]@{name=$name;path=$path;file_version=$item.VersionInfo.FileVersion;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
+}
+[ordered]@{schema='continuityos.h3.task-lifecycle-toolchain/v1';tools=$tools;vc_tools_version=$env:VCToolsVersion;windows_sdk_version=$env:WindowsSDKVersion;sdk_root=$env:WindowsSdkDir;target_architecture=$env:VSCMD_ARG_TGT_ARCH;compile_policy='/W4 /WX /O2 /MT /DUNICODE /D_UNICODE';links=@('Advapi32.lib','Bcrypt.lib','Userenv.lib','Ole32.lib')} |
+    ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Output -Encoding utf8NoBOM
+'@ | Set-Content -LiteralPath $toolProbe -Encoding utf8NoBOM
+    $batch=Join-Path $BuildRoot 'build.cmd'
+    @"
+@echo off
+setlocal DisableDelayedExpansion
+call "$vcvars"
+if errorlevel 1 exit /b %errorlevel%
+"$pwsh" -NoLogo -NoProfile -NonInteractive -File "$toolProbe" -Output "$toolReceipt"
+if errorlevel 1 exit /b %errorlevel%
+cl.exe /nologo /W4 /WX /O2 /MT /TC /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /Fo"$BuildRoot\h3_task_lifecycle.obj" /Fe"$binary" "$source" /link /WX /MACHINE:X64 Advapi32.lib Bcrypt.lib Userenv.lib Ole32.lib
+exit /b %errorlevel%
+"@ | Set-Content -LiteralPath $batch -Encoding ascii
+    $compiled=Invoke-BoundedProcess (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d','/c',$batch) $BuildRoot $BuildTimeoutSeconds
+    Save-Capture $evidenceRoot 'compile' $compiled
+    Assert-Capture $compiled 'native compile'
+    Assert-Lab ($compiled.exit_code -eq 0) 'Native task lifecycle compile failed.'
+    $artifacts=@()
+    foreach($path in @($binary,(Join-Path $BuildRoot 'h3_task_lifecycle.obj'))) {
+        $artifact=Get-FileEvidence $path ([IO.Path]::GetFileName($path))
+        if($path -ceq $binary) {$artifact['authenticode_status']=[string](Get-AuthenticodeSignature -LiteralPath $path).Status}
+        $artifacts+=$artifact
+    }
+    Write-Receipt (Join-Path $evidenceRoot 'native-artifacts.json') $artifacts
+    return $binary
+}
+function Measure-BinaryReports([string]$Directory,[string]$Case) {
+    $files=@(); $problems=@()
+    foreach($name in $reportNames) {
+        $path=Join-Path $Directory $name
+        $required=-not ($Case -ceq 'killed' -and $name -ceq 'A-ack.bin')
+        $entry=[ordered]@{name=$name;required=$required;present=$false;bytes=$null;file_id=$null;sha256=$null;error=$null}
+        if(Test-Path -LiteralPath $path) {
+            $entry.present=$true
+            try {
+                $measured=Get-FileEvidence $path $name $ReportByteBudget
+                foreach($key in @('bytes','file_id','sha256')) {$entry[$key]=$measured[$key]}
+                Assert-Lab ($entry.bytes -eq 336) 'Binary report must contain exactly 336 bytes.'
+                Assert-Lab $required 'Unexpected cooperative acknowledgment in killed case.'
+            } catch {$entry.error=$_.Exception.Message; $problems+=$entry.error}
+        } elseif($required) {$entry.error='Required binary report absent.'; $problems+="$name absent"}
+        $files+=$entry
+    }
+    return [ordered]@{
+        schema='continuityos.h3.task-lifecycle-binary-reports/v1';case=$Case;per_report_byte_budget=$ReportByteBudget
+        files=$files;problems=$problems;probe_hashes_match=$false;frame_bindings_verified=$false
+        artifact_authenticity='UNVERIFIED';runtime_admission='HOLD';production_can_execute=$false
+    }
+}
+function Assert-BinaryReportBindings([string]$Directory,[string]$Case,$Raw,$ReportManifest) {
+    # Parse only after the independent strict validator has accepted these exact bytes.
+    Assert-Lab ([BitConverter]::IsLittleEndian) 'Binary report decoder requires little endian.'
+    $events=@($Raw -split "`n" | Where-Object {$_ -ne ''} | ForEach-Object {ConvertFrom-Json -InputObject $_ -AsHashtable})
+    $start=@($events | Where-Object {$_.event -ceq 'start'})
+    Assert-Lab ($start.Count -eq 1) 'Binary frames need exactly one bound start.'
+    foreach($item in @(Get-ChildItem -LiteralPath $Directory -Force)) {
+        if($item.Extension -ieq '.bin') {Assert-Lab ($item.Name -cin $reportNames) 'Unexpected binary report name.'}
+    }
+    foreach($file in $ReportManifest.files) {
+        if(-not $file.required) {Assert-Lab (-not $file.present) 'Killed A unexpectedly acknowledged.'; continue}
+        Assert-Lab ($file.present -and $null -eq $file.error) 'Required raw report is unavailable.'
+        $bytes=[IO.File]::ReadAllBytes((Join-Path $Directory $file.name))
+        Assert-Lab ($bytes.Length -eq 336 -and [Text.Encoding]::ASCII.GetString($bytes,0,4) -ceq 'C12R') 'Invalid binary report magic/length.'
+        Assert-Lab ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -ceq $file.sha256) 'Raw report changed during verification.'
+        Assert-Lab ([BitConverter]::ToUInt32($bytes,4) -eq 1 -and [BitConverter]::ToUInt32($bytes,8) -eq 336) 'Invalid binary version/framing.'
+        $task=$file.name.Substring(0,1)
+        $taskNumber=if($task -ceq 'A'){0}else{1}
+        $phase=$file.name.Substring(2,$file.name.Length-6)
+        $phaseNumber=0; $count=0; $command=0
+        switch -CaseSensitive ($phase) {
+            'ready' {$phaseNumber=0}
+            'initial' {$phaseNumber=1; $count=4}
+            'peer_after' {$phaseNumber=2; $count=2}
+            'ack' {$phaseNumber=3; if($task -ceq 'A' -and $Case -ceq 'cancelled'){$command=1223}}
+            default {throw 'Unexpected binary report phase.'}
+        }
+        $process=@($events | Where-Object {$_.event -ceq 'process' -and $_.task -ceq $task -and $_.phase -ceq 'initial'})
+        Assert-Lab ($process.Count -eq 1) 'Binary report lacks its bound initial process.'
+        Assert-Lab ([BitConverter]::ToUInt32($bytes,12) -eq $taskNumber -and [BitConverter]::ToUInt32($bytes,16) -eq $process[0].pid) 'Binary task/PID binding differs.'
+        Assert-Lab ([BitConverter]::ToUInt32($bytes,20) -eq $phaseNumber -and [BitConverter]::ToUInt32($bytes,24) -eq $count -and [BitConverter]::ToUInt32($bytes,28) -eq $command) 'Binary phase/count/command binding differs.'
+        Assert-Lab ([Convert]::ToHexString([byte[]]$bytes[32..47]).ToLowerInvariant() -ceq $start[0].nonce) 'Binary nonce binding differs.'
+        $probes=@()
+        if($count -gt 0) {
+            $probes=@($events | Where-Object {$_.event -ceq 'probe' -and $_.actor -ceq $task -and $_.phase -ceq $phase})
+            Assert-Lab ($probes.Count -eq $count) 'Binary report has a different probe count.'
+        }
+        for($row=0;$row -lt 4;$row++) {
+            $offset=48+72*$row
+            if($row -ge $count) {
+                for($index=$offset;$index -lt $offset+72;$index++) {Assert-Lab ($bytes[$index] -eq 0) 'Unused binary row is not zero.'}
+                continue
+            }
+            $probe=$probes[$row]
+            $target=if($probe.target -ceq 'A'){0}else{1}
+            $operation=if($probe.operation -ceq 'read'){1}else{2}
+            $expected=@($target,$operation,[int]$probe.opened,[int]$probe.io_ok,$probe.win32_error,$probe.bytes)
+            for($field=0;$field -lt 6;$field++) {
+                Assert-Lab ([BitConverter]::ToUInt32($bytes,$offset+4*$field) -eq $expected[$field]) 'Binary probe scalar differs from event.'
+            }
+            $volume=[BitConverter]::ToUInt32($bytes,$offset+24)
+            $indexHigh=[BitConverter]::ToUInt32($bytes,$offset+28)
+            $indexLow=[BitConverter]::ToUInt32($bytes,$offset+32)
+            if($probe.opened) {
+                $fileId=$volume.ToString('x8')+$indexHigh.ToString('x8')+$indexLow.ToString('x8')
+                Assert-Lab ($fileId -ceq $probe.file_id) 'Binary probe file identity differs.'
+            } else {
+                Assert-Lab ($volume -eq 0 -and $indexHigh -eq 0 -and $indexLow -eq 0 -and $probe.file_id -ceq '') 'Denied probe carries an opened file identity.'
+            }
+            Assert-Lab ([BitConverter]::ToUInt32($bytes,$offset+36) -eq [int]$probe.content_match) 'Binary content result differs.'
+            $pathHash=[Convert]::ToHexString([byte[]]$bytes[($offset+40)..($offset+71)]).ToLowerInvariant()
+            Assert-Lab ($pathHash -ceq $probe.target_path_sha256 -and $probe.report_sha256 -ceq $file.sha256) 'Binary path/report hash binding differs.'
+        }
+        $file['frame_validated']=$true
+    }
+    $ReportManifest.probe_hashes_match=$true
+    $ReportManifest.frame_bindings_verified=$true
+}
+
+# Refuse owner-machine execution before creating any output or fixture.
+Assert-Lab ($IsWindows -and [IntPtr]::Size -eq 8 -and $env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'X64') 'Windows x64 CI is required.'
+Assert-Lab ($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:GITHUB_RUN_ID -cmatch '^[0-9]+$' -and $env:GITHUB_RUN_ATTEMPT -ceq '1') 'Only the first attempt of a disposable GitHub-hosted run is allowed.'
+Assert-Lab ($env:ImageOS -ceq 'win22') 'This lab is limited to the Windows2022 runner image.'
+Assert-Lab ([bool]$env:RUNNER_TEMP -and [IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) 'RUNNER_TEMP must be an absolute path.'
+$ExpectedSourceSha=$ExpectedSourceSha.ToLowerInvariant()
+$runnerTemp=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd([IO.Path]::DirectorySeparatorChar)
+if(-not $OutputRoot){$OutputRoot=Join-Path $runnerTemp 'h3-task-lifecycle'}
+$OutputRoot=[IO.Path]::GetFullPath($OutputRoot).TrimEnd([IO.Path]::DirectorySeparatorChar)
+Assert-Lab ($OutputRoot.StartsWith($runnerTemp+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) 'Output must be strictly beneath RUNNER_TEMP.'
+Assert-Lab (-not $OutputRoot.StartsWith($repo+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($OutputRoot,$repo,[StringComparison]::OrdinalIgnoreCase)) 'Output must be outside the source repository.'
+Assert-NoReparseAncestry $OutputRoot
+Assert-Lab (-not (Test-Path -LiteralPath $OutputRoot)) 'Diagnostic output root must be fresh.'
+Assert-Lab (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($OutputRoot)) -PathType Container) 'Output parent must already exist.'
+Initialize-TaskLifecycleRuntime
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $controllerSid=[Security.Principal.SecurityIdentifier]::new($identity.User.Value)
+    Assert-Lab ($controllerSid.Value -cne 'S-1-5-18') 'A per-user runner identity is required.'
+} finally {$identity.Dispose()}
+New-Item -ItemType Directory -Path $OutputRoot | Out-Null
+Set-ProtectedDirectory $OutputRoot $controllerSid
+$protectedBefore=Read-ProtectedDirectory $OutputRoot $controllerSid
+$evidenceRoot=Join-Path $OutputRoot 'evidence'
+$buildRoot=Join-Path $OutputRoot 'build'
+New-Item -ItemType Directory -Path $evidenceRoot,$buildRoot | Out-Null
+$wrapperNonce=[Guid]::NewGuid().ToString('N')
+$caseRecords=@()
+foreach($case in $cases) {
+    $caseDirectory=Join-Path $evidenceRoot "cases/$case"
+    New-Item -ItemType Directory -Path $caseDirectory -Force | Out-Null
+    $caseRecords += [ordered]@{
+        schema='continuityos.h3.task-lifecycle-case/v1';case=$case;status='NOT_RUN';failures=@()
+        started_at_utc=$null;finished_at_utc=$null;native_attempted=$false
+        native_exit_code=$null;controller_termination_verified=$null;trace_status=$null
+        nonce=$null;retained_report_hashes_match=$false;retained_report_frames_match=$false;fixture_absent_after=$null
+        scope='TASK_ONLY';runtime_admission='HOLD';production_can_execute=$false
+    }
+}
+$record=[ordered]@{
+    schema='continuityos.h3.task-lifecycle-run/v1';started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+    expected_source_sha=$ExpectedSourceSha;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
+    wrapper_nonce=$wrapperNonce
+    workflow_ref=$env:GITHUB_WORKFLOW_REF;workflow_sha=$env:GITHUB_WORKFLOW_SHA
+    runner_environment=$env:RUNNER_ENVIRONMENT;runner_os=$env:RUNNER_OS;runner_arch=$env:RUNNER_ARCH
+    image_os=$env:ImageOS;image_version=$env:ImageVersion;powershell_version=$PSVersionTable.PSVersion.ToString()
+    status='INVALID_OR_INCOMPLETE';git_head=$null;git_tree=$null;git_clean_before=$false;source_stable=$false
+    capture_fixtures=$null;image_sha256=$null;cases=$caseRecords;failures=@()
+    scope='TASK_ONLY';runtime_admission='HOLD';production_can_execute=$false
+    full_c11_lifecycle='NOT_EVALUATED';persistent_profile_acceptance='NOT_ESTABLISHED';c10_cleanup=$false;scm_connect5='UNRESOLVED'
+    production_c0='HOLD';full_r7b1='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';l37='PARKED'
+    lab_execution_authority='AUTHORIZED_DISPOSABLE_CI';production_execution_authority='NONE'
+}
+$failures=[Collections.Generic.List[string]]::new()
+$sourceInputs=@(); $binary=$null; $binaryBefore=$null; $mayStartNext=$true
+$caseNonces=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+Write-Receipt (Join-Path $evidenceRoot 'protected-output.json') $protectedBefore
+Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
+try {
+    $record.git_head=Read-Git @('rev-parse','HEAD')
+    $record.git_tree=Read-Git @('rev-parse','HEAD^{tree}')
+    Assert-Lab ($record.git_head -ceq $ExpectedSourceSha -and -not (Read-Git @('status','--porcelain=v1','--untracked-files=all'))) 'Exact clean committed source is required.'
+    $record.git_clean_before=$true
+    foreach($relative in $sourcePaths) {
+        [void](Read-Git @('ls-files','--error-unmatch','--',$relative))
+        $sourceInputs+=Get-FileEvidence (Join-Path $repo $relative) $relative
+    }
+    Write-Receipt (Join-Path $evidenceRoot 'source-files.json') $sourceInputs
+    $python=(Get-Command 'python.exe' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    Write-Receipt (Join-Path $evidenceRoot 'validator-runtime.json') (Get-FileEvidence $python 'python.exe')
+    $record.capture_fixtures=Assert-CaptureFixtures
+    $binary=Build-TaskLifecycle $buildRoot
+    $binaryBefore=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+    $record.image_sha256=$binaryBefore.sha256
+    foreach($caseRecord in $caseRecords) {
+        $case=$caseRecord.case
+        $caseDirectory=Join-Path $evidenceRoot "cases/$case"
+        $fixture=Join-Path $runnerTemp "cos-h3-c12-fixture-$wrapperNonce-$case"
+        if(-not $mayStartNext) {$caseRecord.failures=@('Previous controller termination unconfirmed.'); continue}
+        $caseRecord.status='INVALID_OR_INCOMPLETE'
+        $caseRecord.started_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+        $caseFailures=[Collections.Generic.List[string]]::new()
+        $native=$null; $validation=$null; $reportManifest=$null
+        try {
+            Assert-NoReparseAncestry $fixture
+            Assert-Lab (-not (Test-Path -LiteralPath $fixture)) 'Native fixture must be fresh.'
+            $imageNow=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+            Assert-Lab ($imageNow.sha256 -ceq $binaryBefore.sha256 -and $imageNow.file_id -ceq $binaryBefore.file_id) 'Compiled image changed before native invocation.'
+            $caseRecord.native_attempted=$true
+            $mayStartNext=$false
+            $native=Invoke-BoundedProcess $binary @('--lab',$fixture,$caseDirectory,$case,$ExpectedSourceSha) $buildRoot $NativeTimeoutSeconds $NativeByteBudget
+            $caseRecord.native_exit_code=$native.exit_code
+            $caseRecord.controller_termination_verified=$native.termination_verified
+            $mayStartNext=$native.termination_verified
+            Save-Capture $caseDirectory 'native' $native
+            try {Assert-Capture $native 'native'; Assert-Lab ($native.exit_code -eq 0) 'Native returned failure.'}
+            catch {$caseFailures.Add($_.Exception.Message)}
+            # A failing/partial native stream still receives an independent parser receipt.
+            $validation=Invoke-BoundedProcess $python @('-B','-m','continuityos.h3.task_lifecycle_lab','--log',(Join-Path $caseDirectory 'native.stdout.log'),'--case',$case,'--source',$ExpectedSourceSha,'--image',$binaryBefore.sha256) $repo 15 131072
+            Save-Capture $caseDirectory 'validation' $validation
+            try {
+                Assert-Capture $validation 'trace validator'
+                $parsed=ConvertFrom-Json -InputObject $validation.stdout -AsHashtable
+                Write-Receipt (Join-Path $caseDirectory 'validation.json') $parsed
+                $caseRecord.trace_status=$parsed.status
+                Assert-Lab ($validation.exit_code -eq 0 -and $parsed.status -ceq 'TRACE_COMPLETE') 'Raw trace did not validate as TRACE_COMPLETE.'
+                Assert-Lab ($parsed.case -ceq $case -and $parsed.source_sha -ceq $ExpectedSourceSha -and $parsed.image_sha256 -ceq $binaryBefore.sha256 -and $parsed.raw_sha256 -ceq $native.stdout_sha256) 'Validator context/raw binding differs.'
+                Assert-Lab ($parsed.runtime_admission -ceq 'HOLD' -and $parsed.production_can_execute -is [bool] -and -not $parsed.production_can_execute) 'Validator authority ceiling differs.'
+                Assert-Lab ($parsed.nonce -cmatch '^[0-9a-f]{32}$' -and $caseNonces.Add($parsed.nonce)) 'Suite nonce missing or repeated.'
+                $caseRecord.nonce=$parsed.nonce
+            } catch {$caseFailures.Add($_.Exception.Message)}
+        } catch {$caseFailures.Add($_.Exception.Message)}
+        finally {
+            try {
+                $reportManifest=Measure-BinaryReports $caseDirectory $case
+                foreach($problem in $reportManifest.problems) {$caseFailures.Add([string]$problem)}
+                if($null -ne $native -and $caseRecord.trace_status -ceq 'TRACE_COMPLETE') {
+                    try {Assert-BinaryReportBindings $caseDirectory $case $native.stdout $reportManifest}
+                    catch {$caseFailures.Add($_.Exception.Message)}
+                }
+                $caseRecord.retained_report_hashes_match=$reportManifest.probe_hashes_match
+                $caseRecord.retained_report_frames_match=$reportManifest.frame_bindings_verified
+                Write-Receipt (Join-Path $caseDirectory 'binary-reports.json') $reportManifest
+                Assert-Lab $reportManifest.probe_hashes_match 'Retained binary probe hashes were not verified.'
+            } catch {$caseFailures.Add($_.Exception.Message)}
+            # No guessed cleanup or wrapper recovery: preserve any failed fixture.
+            try {
+                Assert-NoReparseAncestry $fixture
+                $caseRecord.fixture_absent_after=-not (Test-Path -LiteralPath $fixture)
+                Assert-Lab $caseRecord.fixture_absent_after 'Native fixture remains after the case.'
+            } catch {$caseFailures.Add($_.Exception.Message)}
+            $caseRecord.finished_at_utc=[DateTimeOffset]::UtcNow.ToString('o')
+            $caseRecord.failures=@($caseFailures.ToArray())
+            if($caseFailures.Count -eq 0){$caseRecord.status='C12_TASK_CASE_PASS'}
+            Write-Receipt (Join-Path $caseDirectory 'case.json') $caseRecord
+        }
+    }
+} catch {$failures.Add($_.Exception.Message)}
+finally {
+    try {
+        Assert-Lab ($record.git_clean_before -and (Read-Git @('rev-parse','HEAD')) -ceq $ExpectedSourceSha -and -not (Read-Git @('status','--porcelain=v1','--untracked-files=all'))) 'Source checkout changed during the lab.'
+        foreach($source in $sourceInputs) {
+            $after=Get-FileEvidence (Join-Path $repo $source.name) $source.name
+            Assert-Lab ($source.sha256 -ceq $after.sha256 -and $source.file_id -ceq $after.file_id) 'Source file changed during the lab.'
+        }
+        Assert-Lab ($sourceInputs.Count -eq $sourcePaths.Count) 'Source inventory incomplete.'
+        if($null -ne $binaryBefore) {
+            $afterImage=Get-FileEvidence $binary 'h3_task_lifecycle.exe'
+            Assert-Lab ($binaryBefore.sha256 -ceq $afterImage.sha256 -and $binaryBefore.file_id -ceq $afterImage.file_id) 'Compiled image changed during the lab.'
+        }
+        $protectedAfter=Read-ProtectedDirectory $OutputRoot $controllerSid
+        Assert-Lab ($protectedBefore.file_id -ceq $protectedAfter.file_id -and $protectedBefore.security_sha256 -ceq $protectedAfter.security_sha256) 'Protected output changed identity or policy.'
+        $record.source_stable=$true
+    } catch {$failures.Add($_.Exception.Message)}
+    foreach($caseRecord in $caseRecords) {
+        if($caseRecord.status -cne 'C12_TASK_CASE_PASS') {$failures.Add("Case $($caseRecord.case): $($caseRecord.status)")}
+        Write-Receipt (Join-Path $evidenceRoot "cases/$($caseRecord.case)/case.json") $caseRecord
+    }
+    $record.failures=@($failures.ToArray())
+    $record['finished_at_utc']=[DateTimeOffset]::UtcNow.ToString('o')
+    if($failures.Count -eq 0 -and $record.source_stable -and $caseNonces.Count -eq 3 -and $record.capture_fixtures.status -ceq 'PASS') {$record.status='C12_TASK_LAB_PASS'}
+    Write-Receipt (Join-Path $evidenceRoot 'run.json') $record
+}
+Write-Output "C12 task-only result: $($record.status); runtime_admission=HOLD; production_can_execute=false"
+foreach($caseRecord in $caseRecords) {Write-Output "$($caseRecord.case): $($caseRecord.status)"}
+if($record.status -cne 'C12_TASK_LAB_PASS'){exit 1}
+exit 0
