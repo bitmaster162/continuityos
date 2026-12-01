@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ._http_reject import drain_rejected_body
+
 import argparse
 import ipaddress
 import json
@@ -763,6 +765,7 @@ class _ConsoleHandler(BaseHTTPRequestHandler):
         self._handle_read(head_only=True)
 
     def _reject_write(self) -> None:
+        drain_rejected_body(self)
         self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only console"})
 
     do_POST = _reject_write

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import socket
 import threading
 from pathlib import Path
 from urllib.error import HTTPError
@@ -256,6 +257,28 @@ def test_loopback_server_get_and_head_and_write_methods_fail_closed():
             assert exc.value.code == 405
             body = json.loads(exc.value.read().decode("utf-8"))
             assert body == {"error": "read-only console"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+@pytest.mark.parametrize("content_length,body", [("12", b"{}"), ("invalid", b""), ("65537", b""), ("2", b"{}")])
+def test_write_rejection_does_not_block_on_incomplete_or_invalid_body(content_length, body):
+    server = c.make_server(host="127.0.0.1", port=0, bundle=bundle())
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with socket.create_connection(server.server_address, timeout=3) as client:
+            client.settimeout(3)
+            client.sendall(
+                b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: "
+                + content_length.encode("ascii")
+                + b"\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            response = client.recv(4096)
+            assert b" 405 " in response.split(b"\r\n", 1)[0]
     finally:
         server.shutdown()
         server.server_close()

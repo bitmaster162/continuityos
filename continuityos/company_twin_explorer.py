@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ._http_reject import drain_rejected_body
+
 import argparse
 import json
 import socket
@@ -186,6 +188,7 @@ def _make_handler(fixture: Path):
             self._send_json({"ok": False, "error": "not_found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
+            drain_rejected_body(self)
             self._send_json(
                 {"ok": False, "error": "read_only_surface"},
                 HTTPStatus.METHOD_NOT_ALLOWED,

@@ -26,6 +26,8 @@ import re
 import shutil
 from typing import Any, Dict, Iterable, List, Mapping, Tuple
 
+from .._atomic_directory import publish_new_directory
+
 from .anti_amnesia import (
     GATE,
     MODE,
@@ -558,7 +560,7 @@ def _write_atomic_directory(target: Path, files: Mapping[str, bytes]) -> None:
         cold_start._fsync_directory(temp_root / "candidate")
         cold_start._fsync_directory(temp_root / "controller")
         cold_start._fsync_directory(temp_root)
-        os.replace(temp_root, target)
+        publish_new_directory(temp_root, target)
         cold_start._fsync_directory(target.parent)
     except Exception:
         shutil.rmtree(temp_root, ignore_errors=True)

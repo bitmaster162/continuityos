@@ -16,6 +16,8 @@ import shutil
 import stat
 import zipfile
 
+from continuityos._atomic_directory import publish_new_directory
+
 PACKAGE_SCHEMA = "sovereign-twin.runtime-package/v1"
 RUNTIME_SOURCE_SCHEMA = "sovereign-twin.windows-runtime-source/v3"
 RUNTIME_MODULE_REL = Path("Lib") / "site-packages" / "continuityos" / "sovereign_twin_runtime.py"
@@ -250,7 +252,7 @@ def build_runtime(
 
         # Rename is the only admission into the output namespace.  The builder never
         # overwrites an existing versioned runtime directory.
-        prep.rename(final_root)
+        publish_new_directory(prep, final_root)
         return {
             "schema": "sovereign-twin.windows-runtime-build/v1",
             "ok": True,

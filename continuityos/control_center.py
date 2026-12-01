@@ -1,6 +1,8 @@
 """Read-only local Control Center for the Sovereign Twin R21H baseline."""
 from __future__ import annotations
 
+from ._http_reject import drain_rejected_body
+
 import argparse
 import hashlib
 import ipaddress
@@ -624,6 +626,7 @@ def _make_handler(config: ControlCenterConfig):
             self._send_json(404, {"ok": False, "error": "not found", "read_only": True})
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
+            drain_rejected_body(self)
             self._send_json(
                 405,
                 {
