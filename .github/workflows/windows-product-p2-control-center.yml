@@ -171,7 +171,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $asset)) { throw 'Inno Setup release asset missing after download' }
           Push-Location $download
           try {
-            gh release verify-asset 'innosetup-7.1.0-x64.exe' --repo jrsoftware/issrc
+            gh release verify-asset is-7_1_0 'innosetup-7.1.0-x64.exe' --repo jrsoftware/issrc
             if ($LASTEXITCODE -ne 0) { throw 'GitHub release attestation verification failed for Inno Setup' }
           } finally { Pop-Location }
           $sig = Get-AuthenticodeSignature -LiteralPath $asset

@@ -6,6 +6,10 @@ from pathlib import Path
 import time
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def publish_new_directory(source: Path, target: Path) -> None:
     """Rename a prepared directory; retry only transient Windows sharing failures.
 
@@ -19,7 +23,7 @@ def publish_new_directory(source: Path, target: Path) -> None:
             os.rename(source, target)
             return
         except PermissionError as exc:
-            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32):
+            if not _is_windows() or getattr(exc, "winerror", None) not in (5, 32):
                 raise
             if target.exists() or attempt == 4:
                 raise

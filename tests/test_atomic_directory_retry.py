@@ -29,7 +29,7 @@ def test_publish_new_directory_retries_transient_windows_error(tmp_path: Path) -
             raise _windows_permission_error(5)
         return real_rename(a, b)
 
-    with patch("continuityos._atomic_directory.os.name", "nt"), patch(
+    with patch("continuityos._atomic_directory._is_windows", return_value=True), patch(
         "continuityos._atomic_directory.os.rename", side_effect=flaky_rename
     ), patch("continuityos._atomic_directory.time.sleep") as sleep:
         publish_new_directory(source, target)
@@ -52,7 +52,7 @@ def test_publish_new_directory_never_overwrites_existing_target(tmp_path: Path) 
 def test_publish_new_directory_does_not_retry_unrelated_errors(tmp_path: Path) -> None:
     source, target = tmp_path / "prepared", tmp_path / "published"
     source.mkdir()
-    with patch("continuityos._atomic_directory.os.name", "nt"), patch(
+    with patch("continuityos._atomic_directory._is_windows", return_value=True), patch(
         "continuityos._atomic_directory.os.rename",
         side_effect=_windows_permission_error(87),
     ) as rename:
@@ -64,7 +64,7 @@ def test_publish_new_directory_does_not_retry_unrelated_errors(tmp_path: Path) -
 def test_publish_new_directory_bounds_retries(tmp_path: Path) -> None:
     source, target = tmp_path / "prepared", tmp_path / "published"
     source.mkdir()
-    with patch("continuityos._atomic_directory.os.name", "nt"), patch(
+    with patch("continuityos._atomic_directory._is_windows", return_value=True), patch(
         "continuityos._atomic_directory.os.rename",
         side_effect=_windows_permission_error(32),
     ) as rename, patch("continuityos._atomic_directory.time.sleep") as sleep:
