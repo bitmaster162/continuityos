@@ -41,6 +41,10 @@ def publish_new_directory(source: Path, target: Path) -> None:
     """Rename a prepared directory; retry only transient Windows sharing failures.
 
     Existing targets are never replaced. All other errors propagate unchanged.
+    Requires native no-replace rename support: Windows, Linux renameat2,
+    or macOS renamex_np on a supporting filesystem. Unsupported platforms,
+    libc versions, filesystems or sandbox policies fail closed; no unsafe
+    check-then-rename fallback is used.
     """
     source, target = Path(source), Path(target)
     for attempt in range(5):

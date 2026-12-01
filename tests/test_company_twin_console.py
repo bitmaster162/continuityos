@@ -263,7 +263,7 @@ def test_loopback_server_get_and_head_and_write_methods_fail_closed():
         thread.join(timeout=3)
 
 
-@pytest.mark.parametrize("content_length,body", [("12", b"{}"), ("invalid", b""), ("65537", b"")])
+@pytest.mark.parametrize("content_length,body", [("12", b"{}"), ("invalid", b""), ("65537", b""), ("2", b"{}")])
 def test_write_rejection_does_not_block_on_incomplete_or_invalid_body(content_length, body):
     server = c.make_server(host="127.0.0.1", port=0, bundle=bundle())
     thread = threading.Thread(target=server.serve_forever, daemon=True)

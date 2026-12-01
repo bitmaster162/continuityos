@@ -25,4 +25,7 @@ def drain_rejected_body(handler):
     except OSError:
         pass
     finally:
-        handler.connection.settimeout(previous)
+        try:
+            handler.connection.settimeout(previous)
+        except OSError:
+            pass
