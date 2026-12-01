@@ -1,16 +1,16 @@
-from pathlib import Path
 import socket
 import threading
 from http.server import ThreadingHTTPServer
 
 import pytest
+from test_company_twin import _temp_fixture
 from continuityos import company_twin_explorer as explorer, control_center as cc
 
 
 @pytest.mark.parametrize("surface", ["explorer", "control_center"])
 @pytest.mark.parametrize("length,body", [("12", b"{}"), ("invalid", b""), ("65537", b""), ("2", b"{}")])
 def test_rejected_body(surface, length, body, tmp_path):
-    handler = (explorer._make_handler(Path(__file__).resolve().parents[1] / "examples/company_twin/northstar_labs_2025.json") if surface == "explorer"
+    handler = (explorer._make_handler(_temp_fixture(tmp_path)) if surface == "explorer"
                else cc._make_handler(cc.ControlCenterConfig(runtime_root=tmp_path)))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
