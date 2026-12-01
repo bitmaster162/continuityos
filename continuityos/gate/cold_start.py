@@ -21,6 +21,8 @@ import stat
 import uuid
 from typing import Any, Dict, Iterable, List, Mapping, Tuple
 
+from .._atomic_directory import publish_new_directory
+
 from .anti_amnesia import (
     AntiAmnesiaError,
     GATE,
@@ -446,7 +448,7 @@ def prepare_cold_start_challenge(
         _fsync_directory(temp_root / "candidate")
         _fsync_directory(temp_root / "controller")
         _fsync_directory(temp_root)
-        os.replace(temp_root, target)
+        publish_new_directory(temp_root, target)
         _fsync_directory(target.parent)
     except Exception:
         shutil.rmtree(temp_root, ignore_errors=True)
