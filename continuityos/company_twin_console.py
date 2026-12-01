@@ -770,8 +770,16 @@ class _ConsoleHandler(BaseHTTPRequestHandler):
             size = int(length)
         except ValueError:
             size = -1
-        if 0 <= size <= 65536:
-            self.rfile.read(size)
+        if 0 < size <= 65536:
+            previous_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(0.5)
+                try:
+                    self.rfile.read(size)
+                except (TimeoutError, OSError):
+                    pass  # A malformed client must not block a read-only 405.
+            finally:
+                self.connection.settimeout(previous_timeout)
         self.close_connection = True
         self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only console"})
 
