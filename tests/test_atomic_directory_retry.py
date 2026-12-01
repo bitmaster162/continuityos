@@ -73,3 +73,44 @@ def test_publish_new_directory_bounds_retries(tmp_path: Path) -> None:
     assert rename.call_count == 5
     assert sleep.call_count == 4
     assert source.is_dir() and not target.exists()
+
+
+def test_non_windows_permission_error_not_retried(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    with patch("continuityos._atomic_directory._is_windows", return_value=False), patch("continuityos._atomic_directory._rename_no_replace", side_effect=_windows_permission_error(32)) as rename:
+        with pytest.raises(PermissionError):
+            publish_new_directory(source, target)
+    rename.assert_called_once()
+
+
+def test_target_appears_during_retry(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    with patch("continuityos._atomic_directory._is_windows", return_value=True), patch("continuityos._atomic_directory.os.rename", side_effect=_windows_permission_error(32)) as rename, patch("continuityos._atomic_directory.time.sleep", side_effect=lambda _: target.mkdir()):
+        with pytest.raises(FileExistsError):
+            publish_new_directory(source, target)
+    rename.assert_called_once()
+    assert source.is_dir() and target.is_dir()
+
+
+def test_dangling_target_rejected(tmp_path):
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    try:
+        target.symlink_to(tmp_path / "missing", target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+    with pytest.raises(FileExistsError):
+        publish_new_directory(source, target)
+    assert source.is_dir() and target.is_symlink()
+
+
+def test_native_rename_refuses_existing_empty_directory(tmp_path):
+    from continuityos._atomic_directory import _rename_no_replace
+    source, target = tmp_path / "source", tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    with pytest.raises(FileExistsError):
+        _rename_no_replace(source, target)
+    assert source.is_dir() and target.is_dir()

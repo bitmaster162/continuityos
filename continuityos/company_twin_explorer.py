@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ._http_reject import drain_rejected_body
+
 import argparse
 import json
 import socket
@@ -186,22 +188,7 @@ def _make_handler(fixture: Path):
             self._send_json({"ok": False, "error": "not_found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
-            # Drain bounded bodies to avoid TCP resets masking the HTTP 405.
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                size = -1
-            if 0 < size <= 65536:
-                previous_timeout = self.connection.gettimeout()
-                try:
-                    self.connection.settimeout(0.5)
-                    try:
-                        self.rfile.read(size)
-                    except (TimeoutError, OSError):
-                        pass  # Do not wait indefinitely for a truncated body.
-                finally:
-                    self.connection.settimeout(previous_timeout)
-            self.close_connection = True
+            drain_rejected_body(self)
             self._send_json(
                 {"ok": False, "error": "read_only_surface"},
                 HTTPStatus.METHOD_NOT_ALLOWED,

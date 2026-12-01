@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from ._http_reject import drain_rejected_body
+
 import argparse
 import ipaddress
 import json
@@ -763,24 +765,7 @@ class _ConsoleHandler(BaseHTTPRequestHandler):
         self._handle_read(head_only=True)
 
     def _reject_write(self) -> None:
-        # Consume a small request body before closing: unread bytes can trigger
-        # a TCP reset on Windows and hide the intended HTTP 405 response.
-        length = self.headers.get("Content-Length", "0")
-        try:
-            size = int(length)
-        except ValueError:
-            size = -1
-        if 0 < size <= 65536:
-            previous_timeout = self.connection.gettimeout()
-            try:
-                self.connection.settimeout(0.5)
-                try:
-                    self.rfile.read(size)
-                except (TimeoutError, OSError):
-                    pass  # A malformed client must not block a read-only 405.
-            finally:
-                self.connection.settimeout(previous_timeout)
-        self.close_connection = True
+        drain_rejected_body(self)
         self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only console"})
 
     do_POST = _reject_write
