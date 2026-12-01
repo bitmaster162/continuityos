@@ -624,6 +624,15 @@ def _make_handler(config: ControlCenterConfig):
             self._send_json(404, {"ok": False, "error": "not found", "read_only": True})
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler contract
+            # Drain bounded request bodies so Windows can deliver the 405 response
+            # without resetting the connection on close.
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                size = -1
+            if 0 <= size <= 65536:
+                self.rfile.read(size)
+            self.close_connection = True
             self._send_json(
                 405,
                 {

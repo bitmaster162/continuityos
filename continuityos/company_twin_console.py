@@ -763,6 +763,16 @@ class _ConsoleHandler(BaseHTTPRequestHandler):
         self._handle_read(head_only=True)
 
     def _reject_write(self) -> None:
+        # Consume a small request body before closing: unread bytes can trigger
+        # a TCP reset on Windows and hide the intended HTTP 405 response.
+        length = self.headers.get("Content-Length", "0")
+        try:
+            size = int(length)
+        except ValueError:
+            size = -1
+        if 0 <= size <= 65536:
+            self.rfile.read(size)
+        self.close_connection = True
         self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "read-only console"})
 
     do_POST = _reject_write
