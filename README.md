@@ -22,7 +22,7 @@ pip install continuityos
 
 Requires Python 3.10+. The core package is stdlib-only. The default `HashingEmbedder` is deterministic, local, and does not initialize or download an optional model.
 
-For an exact install of the current release:
+For an exact install of the latest published stable release (0.11.0rc1 is not published):
 
 ```bash
 pip install continuityos==0.10.3
@@ -127,7 +127,7 @@ cos namespaces
 Exact semantic-key lookup is also available:
 
 ```bash
-cos remember "Current release is 0.10.3" -n facts -K current-release
+cos remember "Release status is checked before upgrades" -n facts -K current-release
 cos find facts current-release
 ```
 
@@ -569,7 +569,7 @@ The bridge is shadow-only, reads SQLite immutably, rejects a non-empty WAL, fail
 
 ## Status
 
-Current package release: **v0.10.3**.
+Latest published stable package release: **v0.10.3**. Unpublished release candidate under review: **v0.11.0rc1** ([draft PR #232](https://github.com/bitmaster162/continuityos/pull/232)).
 
 The [continuity trust repair](docs/CONTINUITY_TRUST_REPAIR_20261128.md) records the unreleased candidate and validation scope. The [Person Twin acceptance matrix](docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
 
