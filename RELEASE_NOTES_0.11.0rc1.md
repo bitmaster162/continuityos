@@ -1,0 +1,15 @@
+﻿# ContinuityOS 0.11.0rc1 — release candidate
+
+Unpublished candidate based on master 53493db8c0cd32a41180cb06d733eb98fc47adf3.
+
+## Scope
+- Local-first continuity and memory trust repairs, atomic SQLite writes, scoped retrieval and complete handoffs.
+- Expanded Person and Company Twin, canonical read-only CLI, Work Ledger and review gates.
+- Windows product and HTTP rejection hardening; H3 native custody labs remain experimental.
+- MCP owner-only forget and offline read-only adapter restrictions.
+
+## Migration
+Back up the database before upgrading. Default extraction selects user-authored messages; unreviewed candidates are excluded from accepted context. Handoff overflow returns HOLD. Unknown commit outcomes suspend writes. Review the detailed contract in docs/CONTINUITY_TRUST_REPAIR_20261128.md.
+
+## Evidence and limits
+The baseline passed PR and post-merge Windows/Linux CI. A synthetic five-row database from v0.10.3 retained all original rows and accepted a new row on the baseline, with SQLite integrity checks passing. This does not qualify real databases, macOS, Person production admission, H3 production custody, or deployment. RC-specific build and tests are required. No publication is authorized by these notes.
