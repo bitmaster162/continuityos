@@ -357,9 +357,27 @@ class PreCrtSourceContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root = Path(__file__).resolve().parents[1]
-        cls.native = (cls.root / "native/windows/h3_task_lifecycle.c").read_text(encoding="utf-8")
-        cls.runner = (cls.root / "scripts/windows/Run-H3TaskLifecycleLab.ps1").read_text(encoding="utf-8")
-        cls.workflow = (cls.root / ".github/workflows/h3-task-lifecycle-lab.yml").read_text(encoding="utf-8")
+        paths = (
+            cls.root / "native/windows/h3_task_lifecycle.c",
+            cls.root / "scripts/windows/Run-H3TaskLifecycleLab.ps1",
+            cls.root / ".github/workflows/h3-task-lifecycle-lab.yml",
+        )
+        if (
+            not (cls.root / ".git").exists()
+            and not (cls.root / "continuityos").exists()
+            and not any(path.exists() for path in paths)
+        ):
+            raise unittest.SkipTest("source-only C15 contracts are absent from the isolated wheel suite")
+        cls.native, cls.runner, cls.workflow = (
+            path.read_text(encoding="utf-8") for path in paths
+        )
+
+    def test_controller_dispatches_precrt_runner_mode(self):
+        wmain = self.native[self.native.index("int wmain(int argc"):]
+        dispatch = 'if (argc > 1 && wcscmp(argv[1], L"--precrt-lab") == 0) return run_lab(argc, argv);'
+        self.assertEqual(wmain.count(dispatch), 1)
+        self.assertLess(wmain.index(dispatch), wmain.index("return 30;"))
+        self.assertIn("@('--precrt-lab',", self.runner)
 
     def test_custom_entrypoint_bypasses_wmain_dispatch(self):
         definition = "__declspec(noreturn) void WINAPI h3_precrt_entry(void)"

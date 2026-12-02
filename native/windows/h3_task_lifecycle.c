@@ -1645,6 +1645,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc == 5 && wcscmp(argv[1], L"--entry-marker") == 0) return (int)ENTRY_MARKER_EXIT;
     if (argc > 1 && wcscmp(argv[1], L"--worker") == 0) return worker(argc, argv);
     if (argc > 1 && wcscmp(argv[1], L"--entry-lab") == 0) return run_lab(argc, argv);
+    if (argc > 1 && wcscmp(argv[1], L"--precrt-lab") == 0) return run_lab(argc, argv);
     if (argc > 1 && wcscmp(argv[1], L"--lab") == 0) return run_lab(argc, argv);
     return 30;
 }
