@@ -38,7 +38,7 @@ multi-host-replay = ["psycopg[binary]>=3.2,<4"]
 fastembed = ["fastembed>=0.3"]
 sentence-transformers = ["sentence-transformers>=2.2"]
 
-dev = ["pytest>=7", "pytest-cov>=4", "ruff>=0.5"]
+dev = ["pytest>=7", "pytest-cov>=4", "ruff>=0.5", "tomli>=2; python_version < '3.11'"]
 
 [project.scripts]
 cos = "continuityos.current_entrypoints:cos_main"
