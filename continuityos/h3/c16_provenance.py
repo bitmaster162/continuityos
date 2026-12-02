@@ -43,8 +43,9 @@ def bind_map(image: bytes, map_bytes: bytes, *, expected_image: str,
     require(all(len(line) <= 4096 for line in lines), "MAP_LINE_LIMIT")
     bases = [m for line in lines if (m := BASE.fullmatch(line))]
     entries = [m for line in lines if (m := ENTRY.fullmatch(line))]
-    # Count malformed and duplicate occurrences too, not only well-formed matches.
-    mentions = [line for line in lines if re.search(r"\bh3_precrt_entry\b", line)]
+    # Count bare symbol tokens, including malformed rows; MSVC also emits
+    # distinct metadata names such as $unwind$h3_precrt_entry.
+    mentions = [line for line in lines if re.search(r"(?<!\S)h3_precrt_entry(?!\S)", line)]
     require(len(bases) == len(entries) == len(mentions) == 1, "MAP_AMBIGUOUS")
     require(sum("preferred load address" in line.lower() for line in lines) == 1, "MAP_BASE_AMBIGUOUS")
     require(sum("entry point at" in line.lower() for line in lines) == 1, "MAP_ENTRY_AMBIGUOUS")

@@ -62,6 +62,13 @@ class MapTests(unittest.TestCase):
         _, pair = make_companion(image(), normal_rva=r["normal_rva"], custom_rva=r["custom_rva"])
         self.assertEqual(pair["normal_sha256"], r["image_sha256"])
 
+    def test_msvc_unwind_metadata_is_not_second_entry_symbol(self):
+        metadata = b" 0002:0000b860 $unwind$h3_precrt_entry 0000000140031860 h3_task_lifecycle.obj\n"
+        result = bind(map_bytes=MAP + metadata)
+        self.assertEqual(result["custom_rva"], 0x1080)
+        with self.assertRaises(PeContractError):
+            bind(map_bytes=MAP + metadata + b" h3_precrt_entry malformed\n")
+
     def test_bad_hash(self):
         for kw in (dict(expected_image="0"*64), dict(expected_map="0"*64), dict(source_sha="x"*40)):
             with self.subTest(kw=kw), self.assertRaises(PeContractError):
