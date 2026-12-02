@@ -1,4 +1,4 @@
-name: h3-entry-probe-c14
+name: h3-precrt-entry-probe-c15
 
 on:
   pull_request:
@@ -16,6 +16,9 @@ on:
       - "continuityos/h3/entry_probe.py"
       - "tests/test_h3_entry_probe.py"
       - "docs/C14_ENTRY_PROBE_20261129.md"
+      - "continuityos/h3/precrt_probe.py"
+      - "tests/test_h3_precrt_probe.py"
+      - "docs/C15_PRECRT_ENTRY_PROBE_20261129.md"
   workflow_dispatch:
 
 permissions:
@@ -27,7 +30,7 @@ concurrency:
 
 jobs:
   task-lifecycle:
-    name: Windows x64 / C14 bounded entry observation
+    name: Windows x64 / C15 bounded pre-CRT entry observation
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -48,7 +51,7 @@ jobs:
           --manifest "${{ runner.temp }}/h3-task-lifecycle-preflight/exact-index.json"
           --scan-output "${{ runner.temp }}/h3-task-lifecycle-preflight/exact-index-secret-scan.json"
 
-      - name: Observe one controlled entry-marker pair
+      - name: Observe one controlled pre-CRT custom-entry pair
         shell: pwsh
         env:
           EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -59,9 +62,9 @@ jobs:
           -File scripts/windows/Run-H3TaskLifecycleLab.ps1
           -ExpectedSourceSha "$env:EXPECTED_SOURCE_SHA"
           -OutputRoot "${{ runner.temp }}/h3-task-lifecycle"
-          -Mode EntryProbe
+          -Mode PreCrtProbe
 
-      - name: Stage explicit entry observation evidence
+      - name: Stage explicit pre-CRT observation evidence
         if: always()
         shell: pwsh
         env:
@@ -80,6 +83,10 @@ jobs:
             'toolchain-discovery-command.json','toolchain-discovery.stdout.log','toolchain-discovery.stderr.log',
             'compile-command.json','compile.stdout.log','compile.stderr.log',
             'native-imports.json','native-imports-command.json','native-imports.stdout.log','native-imports.stderr.log',
+            'precrt-image.json',
+            'precrt-imports-command.json','precrt-imports.stdout.log','precrt-imports.stderr.log',
+            'precrt-headers-command.json','precrt-headers.stdout.log','precrt-headers.stderr.log',
+            'precrt-symbols-command.json','precrt-symbols.stdout.log','precrt-symbols.stderr.log',
             'application-event-diagnostics.json',
             'capture-positive-command.json','capture-positive.stdout.log','capture-positive.stderr.log',
             'capture-overflow-command.json','capture-overflow.stdout.log','capture-overflow.stderr.log',
@@ -90,7 +97,7 @@ jobs:
             'validation-command.json','validation.stdout.log','validation.stderr.log',
             'validation.json'
           )
-          foreach($case in @('entry')){
+          foreach($case in @('precrt')){
             foreach($name in $caseFiles){$files+="cases/$case/$name"}
           }
           $entries=@($files | ForEach-Object {@{root=$lab;relative=$_;destination=$_}})
@@ -117,29 +124,29 @@ jobs:
             $copied+=@{name=$entry.destination;bytes=$item.Length;sha256=$targetHash}
           }
           [ordered]@{
-            schema='continuityos.h3.entry-probe-artifact-selection/v1'
+            schema='continuityos.h3.precrt-probe-artifact-selection/v1'
             expected_source_sha=$env:EXPECTED_SOURCE_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
             allowed_files=@($entries | ForEach-Object {$_.destination});copied_files=$copied;missing_files=$missing
             scope='TASK_ONLY';runtime_admission='HOLD';production_can_execute=$false
-            mode='EntryProbe';expected_pairs=1;lifecycle_status='NOT_EVALUATED';root_cause='UNKNOWN'
+            mode='PreCrtProbe';expected_pairs=1;custom_entrypoint='h3_precrt_entry';crt_startup_bypassed=$true;c14_entry_result='ENTRY_NOT_OBSERVED_BOTH';lifecycle_status='NOT_EVALUATED';root_cause='UNKNOWN'
             full_c11_lifecycle='NOT_EVALUATED';persistent_profile_acceptance='NOT_ESTABLISHED'
             c10_cleanup=$false;scm_connect5='UNRESOLVED'
             production_c0='HOLD';full_r7b1='HOLD';t11='HOLD';t12='HOLD';t40='HOLD';l37='PARKED'
             production_execution_authority='NONE';lab_execution_authority='AUTHORIZED_DISPOSABLE_CI'
           } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $upload 'artifact-selection.json') -Encoding utf8NoBOM
 
-      - name: Hash curated entry evidence
+      - name: Hash curated pre-CRT evidence
         if: always()
         run: >-
           python -B -m tools.ci_review receipt-manifest
           --directory "${{ runner.temp }}/h3-task-lifecycle-upload"
           --output "${{ runner.temp }}/h3-task-lifecycle-upload/SHA256SUMS"
 
-      - name: Upload entry evidence including failures
+      - name: Upload pre-CRT evidence including failures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: h3-entry-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          name: h3-precrt-probe-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/h3-task-lifecycle-upload/
           if-no-files-found: error
           retention-days: 14

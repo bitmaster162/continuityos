@@ -22,6 +22,7 @@
 #define HARD_MS 55000u
 #define KILL_EXIT 49440u
 #define ENTRY_MARKER_EXIT 49473u
+#define PRECRT_MARKER_EXIT 49474u
 #define ENTRY_WAIT_MS 6000u
 #define DATA_BYTES 32u
 #define FRAME_BYTES 336u
@@ -77,13 +78,13 @@ typedef struct Host {
     HANDLE finished, watchdog;
     Token token;
     Task tasks[2];
-    wchar_t root[PATH_CHARS], evidence[PATH_CHARS], image[PATH_CHARS];
+    wchar_t root[PATH_CHARS], evidence[PATH_CHARS], image[PATH_CHARS], worker_image[PATH_CHARS];
     wchar_t launch[PATH_CHARS], copied_image[PATH_CHARS], local_appdata[PATH_CHARS];
     wchar_t nonce_text[33];
-    BYTE nonce[16], image_digest[32];
+    BYTE nonce[16], image_digest[32], worker_image_digest[32];
     char source[41], case_name[16];
     int root_created;
-    int entry_probe;
+    int entry_probe, precrt_probe;
     unsigned int initial_probes, peer_probes;
     unsigned int entry_observations, marker_count;
 } Host;
@@ -762,11 +763,11 @@ static int make_fixtures(void)
             || !join(host.copied_image, host.launch, L"h3_task_lifecycle.exe")
             || !make_dir(host.launch, 0, 0, host.token.integrity)) return 0;
     sd = descriptor(0, 0, 0, host.token.integrity);
-    if (sd == NULL || !CopyFileW(host.image, host.copied_image, TRUE)
+    if (sd == NULL || !CopyFileW(host.worker_image, host.copied_image, TRUE)
             || !apply_sd(host.copied_image, sd)
             || !verify_path_sd(host.copied_image, 0, 0, 0, host.token.integrity)
             || !file_hash(host.copied_image, copy_digest)
-            || memcmp(copy_digest, host.image_digest, 32) != 0) {
+            || memcmp(copy_digest, host.worker_image_digest, 32) != 0) {
         if (sd != NULL) LocalFree(sd);
         return 0;
     }
@@ -844,6 +845,7 @@ static void failure_snapshot(const Task *task)
 
 static int observe_entry(const Task *task)
 {
+    DWORD marker_exit = host.precrt_probe ? PRECRT_MARKER_EXIT : ENTRY_MARKER_EXIT;
     DWORD effective_wait = remaining(ENTRY_WAIT_MS), wait_result, wait_error;
     DWORD exit_code = 0, exit_error, times_error;
     FILETIME creation, exit_time, kernel, user;
@@ -868,9 +870,9 @@ static int observe_entry(const Task *task)
         && (wait_result == WAIT_OBJECT_0 || wait_result == WAIT_TIMEOUT);
     /* A timeout followed by a late marker exit is still a negative observation:
      * the original wait, identity, and successful queries must all agree. */
-    marker = valid && wait_result == WAIT_OBJECT_0 && exit_code == ENTRY_MARKER_EXIT;
-    hex(host.image_digest, 32, image_hash);
-    event("entry_observation");
+    marker = valid && wait_result == WAIT_OBJECT_0 && exit_code == marker_exit;
+    hex(host.worker_image_digest, 32, image_hash);
+    event(host.precrt_probe ? "precrt_observation" : "entry_observation");
     printf(",\"task\":\"%s\",\"pid\":%lu,\"image_sha256\":\"%s\","
         "\"wait_budget_ms\":%lu,\"effective_wait_ms\":%lu,\"wait_result\":%lu,"
         "\"wait_error_valid\":%s,\"wait_error\":%lu,\"exit_query_ok\":%s,"
@@ -910,7 +912,7 @@ static int observe_process(Task *task, const char *phase, int establish)
             || !GetProcessTimes(task->pi.hProcess, &creation, &exit_time, &kernel, &user)
             || !QueryFullProcessImageNameW(task->pi.hProcess, 0, image, &chars)
             || _wcsicmp(image, host.copied_image) != 0 || !ordinary(image, 0)
-            || !file_hash(image, digest) || memcmp(digest, host.image_digest, 32) != 0
+            || !file_hash(image, digest) || memcmp(digest, host.worker_image_digest, 32) != 0
             || !GetProcessMitigationPolicy(task->pi.hProcess, ProcessChildProcessPolicy, &child, sizeof(child))) return 0;
     own_ok = IsProcessInJob(task->pi.hProcess, task->job, &own);
     if (!own_ok) { error_event("OWN_JOB_QUERY", GetLastError()); return 0; }
@@ -979,7 +981,7 @@ static int launch(Task *task)
     ZeroMemory(&startup, sizeof(startup)); ZeroMemory(&security, sizeof(security));
     startup.StartupInfo.cb = sizeof(startup);
     if (FAILED(StringCchPrintfW(command, ARRAYSIZE(command), L"\"%s\" %s %s \"%s\" %s",
-            host.copied_image, host.entry_probe ? L"--entry-marker" : L"--worker",
+            host.copied_image, host.precrt_probe ? L"--precrt-marker" : host.entry_probe ? L"--entry-marker" : L"--worker",
             task_wname(task->index), host.root, host.nonce_text))
             || !make_environment(environment, ARRAYSIZE(environment), task)) goto done;
     (void)InitializeProcThreadAttributeList(NULL, 2, 0, &attribute_size);
@@ -1446,7 +1448,9 @@ static int close_watchdog(void)
 static int run_lab(int argc, wchar_t **argv)
 {
     wchar_t temporary[PATH_CHARS], runner[PATH_CHARS], local[PATH_CHARS], flag[64];
-    char nonce_text[33], image_hash[65];
+    wchar_t controller_dir[PATH_CHARS], worker_dir[PATH_CHARS];
+    wchar_t *controller_leaf = NULL, *worker_leaf = NULL;
+    char nonce_text[33], image_hash[65], worker_hash[65];
     BYTE source_bytes[20], report_digest[32];
     Frame ready;
     unsigned int i, entries = 0;
@@ -1455,9 +1459,14 @@ static int run_lab(int argc, wchar_t **argv)
     const char *failure = "ARGUMENTS_OR_ENVIRONMENT";
     ZeroMemory(&host, sizeof(host));
     host.entry_probe = argc > 1 && wcscmp(argv[1], L"--entry-lab") == 0;
+    host.precrt_probe = argc > 1 && wcscmp(argv[1], L"--precrt-lab") == 0;
     host.start = GetTickCount64();
     host.tasks[0].index = 0; host.tasks[1].index = 1;
-    if (argc != 6 || !absolute(argv[2], host.root) || !absolute(argv[3], host.evidence)
+    if (host.precrt_probe) {
+        if (argc != 7 || !absolute(argv[2], host.root) || !absolute(argv[3], host.evidence)
+                || !absolute(argv[4], host.worker_image) || wcscmp(argv[5], L"precrt") != 0
+                || !parse_hex(argv[6], 20, source_bytes)) goto done;
+    } else if (argc != 6 || !absolute(argv[2], host.root) || !absolute(argv[3], host.evidence)
             || !parse_hex(argv[5], 20, source_bytes)
             || !(host.entry_probe ? wcscmp(argv[4], L"entry") == 0
                 : wcscmp(argv[4], L"normal") == 0 || wcscmp(argv[4], L"cancelled") == 0 || wcscmp(argv[4], L"killed") == 0)) goto done;
@@ -1478,22 +1487,48 @@ static int run_lab(int argc, wchar_t **argv)
             || !read_token(GetCurrentProcess(), &host.token) || !host.token.primary || host.token.appcontainer
             || host.token.integrity < SECURITY_MANDATORY_MEDIUM_RID
             || BCryptGenRandom(NULL, host.nonce, sizeof(host.nonce), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) goto done;
+    if (host.precrt_probe) {
+        if (!under(host.worker_image, runner) || !ordinary(host.worker_image, 0)
+                || !file_hash(host.worker_image, host.worker_image_digest)
+                || memcmp(host.image_digest, host.worker_image_digest, 32) == 0
+                || FAILED(StringCchCopyW(controller_dir, PATH_CHARS, host.image))
+                || FAILED(StringCchCopyW(worker_dir, PATH_CHARS, host.worker_image))) goto done;
+        controller_leaf = wcsrchr(controller_dir, L'\\');
+        worker_leaf = wcsrchr(worker_dir, L'\\');
+        if (controller_leaf == NULL || worker_leaf == NULL
+                || wcscmp(worker_leaf + 1, L"h3_task_lifecycle_precrt.exe") != 0) goto done;
+        *controller_leaf = 0; *worker_leaf = 0;
+        if (_wcsicmp(controller_dir, worker_dir) != 0) goto done;
+    } else {
+        if (FAILED(StringCchCopyW(host.worker_image, PATH_CHARS, host.image))) goto done;
+        memcpy(host.worker_image_digest, host.image_digest, sizeof(host.worker_image_digest));
+    }
     hex(source_bytes, 20, host.source);
     hex(host.nonce, 16, nonce_text);
     for (i = 0; i < 32; ++i) host.nonce_text[i] = (wchar_t)nonce_text[i];
-    if (host.entry_probe) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "entry");
+    if (host.precrt_probe) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "precrt");
+    else if (host.entry_probe) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "entry");
     else if (wcscmp(argv[4], L"normal") == 0) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "normal");
     else if (wcscmp(argv[4], L"cancelled") == 0) (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "cancelled");
     else (void)StringCchCopyA(host.case_name, ARRAYSIZE(host.case_name), "killed");
     hex(host.image_digest, 32, image_hash);
+    hex(host.worker_image_digest, 32, worker_hash);
     event("start");
     printf(",\"schema\":\"%s\",\"case\":\"%s\",\"nonce\":\"%s\","
         "\"source_sha\":\"%s\",\"image_sha256\":\"%s\",\"host_pid\":%lu,\"host_user_sha256\":\"%s\","
         "\"host_integrity_rid\":%lu,\"host_elevated\":%s,\"scope\":\"TASK_ONLY\",\"runtime_admission\":\"HOLD\",\"production_can_execute\":false",
-        host.entry_probe ? "continuityos.h3.entry-probe-native/v1" : "continuityos.h3.task-lifecycle-native/v1",
-        host.case_name, nonce_text, host.source, image_hash, GetCurrentProcessId(), host.token.user_hash,
+        host.precrt_probe ? "continuityos.h3.precrt-probe-native/v1" : host.entry_probe
+            ? "continuityos.h3.entry-probe-native/v1" : "continuityos.h3.task-lifecycle-native/v1",
+        host.case_name, nonce_text, host.source, worker_hash, GetCurrentProcessId(), host.token.user_hash,
         host.token.integrity, jb(host.token.elevated));
-    if (host.entry_probe) printf(",\"marker_exit_code\":%lu,\"wait_budget_ms\":%lu", (DWORD)ENTRY_MARKER_EXIT, (DWORD)ENTRY_WAIT_MS);
+    if (host.precrt_probe) {
+        printf(",\"controller_image_sha256\":\"%s\",\"marker_exit_code\":%lu,"
+            "\"wait_budget_ms\":%lu,\"probe_stage\":\"custom_pe_entry\","
+            "\"crt_bypassed\":true,\"link_entrypoint\":\"h3_precrt_entry\"",
+            image_hash, (DWORD)PRECRT_MARKER_EXIT, (DWORD)ENTRY_WAIT_MS);
+    } else if (host.entry_probe) {
+        printf(",\"marker_exit_code\":%lu,\"wait_budget_ms\":%lu", (DWORD)ENTRY_MARKER_EXIT, (DWORD)ENTRY_WAIT_MS);
+    }
     end_event();
     host.finished = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (host.finished == NULL) goto done;
@@ -1514,9 +1549,9 @@ static int run_lab(int argc, wchar_t **argv)
     if (!launch(&host.tasks[0]) || !launch(&host.tasks[1])
             || host.tasks[0].pi.dwProcessId == host.tasks[1].pi.dwProcessId
             || host.tasks[0].pi.dwProcessId == GetCurrentProcessId() || host.tasks[1].pi.dwProcessId == GetCurrentProcessId()) goto done;
-    if (host.entry_probe) {
+    if (host.entry_probe || host.precrt_probe) {
         int observations_ok = 1;
-        failure = "ENTRY_OBSERVATION";
+        failure = host.precrt_probe ? "PRECRT_OBSERVATION" : "ENTRY_OBSERVATION";
         for (i = 0; i < 2; ++i) {
             if (!observe_entry(&host.tasks[i])) observations_ok = 0;
         }
@@ -1547,11 +1582,11 @@ static int run_lab(int argc, wchar_t **argv)
     ok = 1;
 done:
     if (!ok) error_event(failure, ERROR_INVALID_DATA);
-    if (host.entry_probe) {
+    if (host.entry_probe || host.precrt_probe) {
         /* No process termination or cleanup is issued by the normal path until
          * both independent observations have been retained. Incomplete setup
          * is distinguished by the recorded count and failed finish status. */
-        event("entry_cleanup_boundary");
+        event(host.precrt_probe ? "precrt_cleanup_boundary" : "entry_cleanup_boundary");
         printf(",\"observations_recorded\":%u,\"host_termination_may_follow\":true", host.entry_observations);
         end_event();
         for (i = 0; i < 2; ++i) emergency_stop(&host.tasks[i]);
@@ -1569,17 +1604,19 @@ done:
     }
     watchdog_closed = close_watchdog();
     ok = ok && all_clean && root_removed && root_absent && watchdog_closed
-        && (host.entry_probe ? host.entry_observations == 2 && host.initial_probes == 0 && host.peer_probes == 0
+        && ((host.entry_probe || host.precrt_probe) ? host.entry_observations == 2 && host.initial_probes == 0 && host.peer_probes == 0
             : host.initial_probes == 8 && host.peer_probes == 2)
         && GetTickCount64() - host.start < HARD_MS;
     event("finish");
     printf(",\"case\":\"%s\",\"status\":\"%s\",\"initial_probes\":%u,\"peer_probes\":%u,\"cleanup_complete\":%s,"
         "\"root_absent\":%s,\"root_query_error\":%lu,\"elapsed_ms\":%llu,\"scope\":\"TASK_ONLY\","
         "\"runtime_admission\":\"HOLD\",\"production_can_execute\":false",
-        host.case_name, host.entry_probe ? (ok ? "C14_ENTRY_PROBE_COMPLETE" : "C14_ENTRY_PROBE_INCOMPLETE")
+        host.case_name, host.precrt_probe ? (ok ? "C15_PRECRT_PROBE_COMPLETE" : "C15_PRECRT_PROBE_INCOMPLETE")
+            : host.entry_probe ? (ok ? "C14_ENTRY_PROBE_COMPLETE" : "C14_ENTRY_PROBE_INCOMPLETE")
             : (ok ? "C12_TASK_LIFECYCLE_PASS" : "C12_TASK_LIFECYCLE_FAIL"), host.initial_probes, host.peer_probes,
         jb(all_clean && root_removed && root_absent && watchdog_closed), jb(root_absent), root_error, GetTickCount64() - host.start);
-    if (host.entry_probe) printf(",\"entry_observations\":%u,\"marker_count\":%u", host.entry_observations, host.marker_count);
+    if (host.precrt_probe) printf(",\"precrt_observations\":%u,\"marker_count\":%u", host.entry_observations, host.marker_count);
+    else if (host.entry_probe) printf(",\"entry_observations\":%u,\"marker_count\":%u", host.entry_observations, host.marker_count);
     end_event();
     if (!watchdog_closed) {
         /* Failure remains nonzero; process teardown ends any unjoined helper. */
@@ -1596,11 +1633,19 @@ done:
     return ok ? 0 : 1;
 }
 
+__declspec(noreturn) void WINAPI h3_precrt_entry(void)
+{
+    /* This custom PE entrypoint deliberately bypasses CRT startup and wmain.
+     * It calls only the already imported process-termination API. */
+    ExitProcess((UINT)PRECRT_MARKER_EXIT);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc == 5 && wcscmp(argv[1], L"--entry-marker") == 0) return (int)ENTRY_MARKER_EXIT;
     if (argc > 1 && wcscmp(argv[1], L"--worker") == 0) return worker(argc, argv);
     if (argc > 1 && wcscmp(argv[1], L"--entry-lab") == 0) return run_lab(argc, argv);
+    if (argc > 1 && wcscmp(argv[1], L"--precrt-lab") == 0) return run_lab(argc, argv);
     if (argc > 1 && wcscmp(argv[1], L"--lab") == 0) return run_lab(argc, argv);
     return 30;
 }
