@@ -1,4 +1,4 @@
-﻿# ContinuityOS 0.11.0rc1 — release candidate
+# ContinuityOS 0.11.0rc2 — release candidate
 
 Pre-release candidate based on master 53493db8c0cd32a41180cb06d733eb98fc47adf3.
 
@@ -7,6 +7,10 @@ Pre-release candidate based on master 53493db8c0cd32a41180cb06d733eb98fc47adf3.
 - Expanded Person and Company Twin, canonical read-only CLI, Work Ledger and review gates.
 - Windows product and HTTP rejection hardening; H3 native custody labs remain experimental.
 - MCP owner-only forget and offline read-only adapter restrictions.
+
+## RC2 compatibility corrections
+- Normalize fractional seconds for Python 3.10 without altering timezone validation.
+- Correct Windows explicit-environment and SQLite authorizer test fixtures; production execution policy unchanged.
 
 ## Migration
 Back up the database before upgrading. Default extraction selects user-authored messages; unreviewed candidates are excluded from accepted context. Handoff overflow returns HOLD. Unknown commit outcomes suspend writes. Review the detailed contract in [Continuity Trust Repair (baseline commit)](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/CONTINUITY_TRUST_REPAIR_20261128.md).

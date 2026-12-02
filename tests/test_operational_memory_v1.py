@@ -311,6 +311,27 @@ def test_timestamps_use_fixed_utc_precision_for_ordering(tmp_path):
         assert row["recorded_at"] == "2026-08-01T20:00:00.120000Z"
 
 
+@pytest.mark.parametrize("fraction, expected", [
+    ("1", "100000"), ("12", "120000"), ("123", "123000"),
+    ("1234", "123400"), ("12345", "123450"), ("123456", "123456"),
+])
+def test_fractional_seconds_are_portable(fraction, expected):
+    from continuityos.operational_memory import _normalize_time
+    for zone in ("Z", "+00:00", "+07:00"):
+        hour = "03" if zone == "+07:00" else "20"
+        day = "02" if zone == "+07:00" else "01"
+        value = f"2026-08-{day}T{hour}:00:00.{fraction}{zone}"
+        assert _normalize_time(value, field="test") == f"2026-08-01T20:00:00.{expected}Z"
+
+
+@pytest.mark.parametrize("value", ["2026-08-01T20:00:00.12", "2026-02-30T20:00:00.12Z",
+                                  "2026-08-01T20:00:00.xZ"])
+def test_fraction_normalization_does_not_admit_invalid_time(value):
+    from continuityos.operational_memory import _normalize_time
+    with pytest.raises(ValueError):
+        _normalize_time(value, field="test")
+
+
 def test_projection_is_byte_deterministic(tmp_path):
     with make_db(tmp_path) as db:
         db.append_event(

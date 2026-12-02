@@ -99,6 +99,13 @@ def _normalize_time(value: Optional[str], *, field: str) -> str:
         raise ValueError(f"{field} must be a non-empty ISO-8601 string")
     raw = value.strip()
     parse = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    # Python 3.10 fromisoformat accepts only 3 or 6 fractional digits.
+    # Normalize seconds only; do not modify the offset or accept invalid dates.
+    parse = re.sub(
+        r"^([0-9]{4}-[0-9]{2}-[0-9]{2}.[0-9]{2}:[0-9]{2}:[0-9]{2})\.([0-9]{1,6})(?=[+-]|$)",
+        lambda match: match.group(1) + "." + match.group(2).ljust(6, "0"),
+        parse, count=1,
+    )
     try:
         parsed = _dt.datetime.fromisoformat(parse)
     except ValueError as exc:

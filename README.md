@@ -569,7 +569,7 @@ The bridge is shadow-only, reads SQLite immutably, rejects a non-empty WAL, fail
 
 ## Status
 
-This source tree targets **v0.11.0rc1**, a pre-release. Check [PyPI](https://pypi.org/project/continuityos/) for distribution availability. Windows and Linux are the qualification targets; macOS and realistic existing database migrations are not qualified by this release candidate.
+This source tree targets **v0.11.0rc2**, a pre-release. Check [PyPI](https://pypi.org/project/continuityos/) for distribution availability. Windows and Linux are the qualification targets; macOS and realistic existing database migrations are not qualified by this release candidate.
 
 The [continuity trust repair](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/CONTINUITY_TRUST_REPAIR_20261128.md) records the unreleased candidate and validation scope. The [Person Twin acceptance matrix](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
 
