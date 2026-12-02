@@ -1,0 +1,126 @@
+name: h3-matched-control-c16
+
+on:
+  pull_request:
+    branches:
+      - robert/h3-precrt-entry-probe-c15-20261129
+    paths:
+      - "native/windows/h3_task_lifecycle.c"
+      - "continuityos/h3/matched_pe_entry.py"
+      - "continuityos/h3/c16_provenance.py"
+      - "continuityos/h3/c16_build_pair.py"
+      - "tests/test_h3_matched_pe_entry.py"
+      - "tests/test_h3_c16_provenance.py"
+      - "tests/test_h3_c16_build_pair.py"
+      - "scripts/windows/Run-H3MatchedControlC16.ps1"
+      - ".github/workflows/h3-matched-control-c16.yml"
+      - "docs/C16_MATCHED_PE_ENTRY_20261202.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h3-matched-control-c16-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  matched-control:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    name: Windows x64 / C16 matched-image positive controls
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Check out exact control source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Set up receipt tooling
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Bind and scan exact source index
+        run: >-
+          python -B -m tools.ci_review exact-index
+          --manifest "${{ runner.temp }}/h3-c16-preflight/exact-index.json"
+          --scan-output "${{ runner.temp }}/h3-c16-preflight/exact-index-secret-scan.json"
+
+      - name: Build one matched image pair and run ordinary positive controls
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          python -B -m tools.ci_review run
+          --output "${{ runner.temp }}/h3-c16-preflight/orchestrator-command.json"
+          -- pwsh -NoLogo -NoProfile -NonInteractive
+          -File scripts/windows/Run-H3MatchedControlC16.ps1
+          -ExpectedSourceSha "$env:EXPECTED_SOURCE_SHA"
+          -OutputRoot "${{ runner.temp }}/h3-matched-control-c16"
+
+      - name: Stage explicit C16 control evidence
+        if: always()
+        shell: pwsh
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference='Stop'
+          $lab=Join-Path $env:RUNNER_TEMP 'h3-matched-control-c16/evidence'
+          $preflight=Join-Path $env:RUNNER_TEMP 'h3-c16-preflight'
+          $upload=Join-Path $env:RUNNER_TEMP 'h3-c16-upload'
+          if(Test-Path -LiteralPath $upload){throw 'Curated upload directory must be fresh.'}
+          New-Item -ItemType Directory -Path $upload | Out-Null
+          $files=@('run.json','protected-output.json','source-files.json','validator-runtime.json',
+            'toolchain.json','native-artifacts.json','linker.map','build.cmd','pair.json','controls.json','control-validation.json')
+          foreach($prefix in @('toolchain-discovery','compile','normal-headers','object-symbols','linked-disassembly',
+            'pair','capture-positive','capture-overflow','capture-timeout','capture-identity','control-normal','control-custom','control-validation')){
+            $files+=@("$prefix-command.json","$prefix.stdout.log","$prefix.stderr.log")
+          }
+          $entries=@($files | ForEach-Object {@{root=$lab;relative=$_;destination=$_}})
+          foreach($name in @('exact-index.json','exact-index-secret-scan.json','orchestrator-command.json')){
+            $entries+=@{root=$preflight;relative=$name;destination="preflight/$name"}
+          }
+          $copied=@(); $missing=@()
+          foreach($entry in $entries){
+            $source=Join-Path $entry.root $entry.relative
+            if(-not(Test-Path -LiteralPath $source)){$missing+=$entry.destination;continue}
+            $ancestor=[IO.Path]::GetFullPath($source)
+            while($ancestor){
+              if((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Curated ancestry is a reparse point.'}
+              $ancestor=[IO.Path]::GetDirectoryName($ancestor)
+            }
+            $item=Get-Item -LiteralPath $source -Force
+            $cap=if($entry.relative -ceq 'linked-disassembly.stdout.log'){16777216}else{2097152}
+            if($item.PSIsContainer -or $item.Length -gt $cap){throw 'Curated receipt type or size differs.'}
+            $target=Join-Path $upload $entry.destination
+            New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($target)) -Force | Out-Null
+            [IO.File]::Copy($source,$target,$false)
+            $sourceHash=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            $targetHash=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            if($sourceHash -cne $targetHash){throw 'Curated bytes differ.'}
+            $copied+=@{name=$entry.destination;bytes=$item.Length;sha256=$targetHash}
+          }
+          [ordered]@{schema='continuityos.h3.c16-artifact-selection/v1';expected_source_sha=$env:EXPECTED_SOURCE_SHA;
+            run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;
+            allowed_files=@($entries|ForEach-Object {$_.destination});copied_files=$copied;missing_files=$missing;
+            scope='MATCHED_POSITIVE_CONTROLS_ONLY';appcontainer='NOT_RUN';root_cause='UNKNOWN';
+            runtime_admission='HOLD';production_can_execute=$false;production_execution_authority='NONE'
+          } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $upload 'artifact-selection.json') -Encoding utf8NoBOM
+
+      - name: Hash curated C16 evidence
+        if: always()
+        run: >-
+          python -B -m tools.ci_review receipt-manifest
+          --directory "${{ runner.temp }}/h3-c16-upload"
+          --output "${{ runner.temp }}/h3-c16-upload/SHA256SUMS"
+
+      - name: Upload C16 control evidence including failures
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: h3-matched-control-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/h3-c16-upload/
+          if-no-files-found: error
+          retention-days: 14
