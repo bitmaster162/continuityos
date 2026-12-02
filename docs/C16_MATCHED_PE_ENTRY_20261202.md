@@ -13,3 +13,7 @@ Status: Draft, offline prerequisite only. Baseline C15 552526b04cf253d8e862e6d67
 - Current implementation slice is pure offline pair construction/verification and synthetic malformed-image tests. No native invocation, map binding, harness integration, workflow change, or C16 CI in this slice.
 
 Runtime HOLD, production_can_execute=false, root_cause=UNKNOWN, L37 PARKED, other inherited gates unchanged. No merge, release, client attachment or owner-system changes.
+
+## C16 offline provenance slice
+
+The map parser checks one exact MSVC symbol/object row, preferred image base, section coordinates, normal entry and custom VA against supplied hashes. Its positive-control validator checks two closed, ordered receipts bound to distinct image hashes, source, run and attempt, original-handle identities, exact exit markers and empty complete streams. Both functions are offline only; caller-supplied hashes and receipt assertions do not establish origin authenticity or prove execution. No live linker map, disassembly, original-handle capture implementation or native positive control has been validated yet. Unsupported map syntax fails closed. The C15 workflow is unchanged.
