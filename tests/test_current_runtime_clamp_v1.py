@@ -4,7 +4,10 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 test tooling
+    import tomli as tomllib
 
 import continuityos.current_runtime as runtime
 import continuityos.current_runtime_cli as cli

@@ -3,7 +3,10 @@ from __future__ import annotations
 from importlib import metadata
 import json
 from pathlib import Path
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 test tooling
+    import tomli as tomllib
 
 import continuityos.current_entrypoints as guard
 

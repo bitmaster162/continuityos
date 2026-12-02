@@ -111,9 +111,13 @@ def test_fts_failure_rolls_back_the_base_item(memory):
         with pytest.raises(sqlite3.DatabaseError):
             memory.remember("must not leave an orphan")
     finally:
-        memory.store.con.set_authorizer(None)
+        # Python 3.10 does not reliably remove the callback with None.
+        # This connection is an isolated test fixture, never a production gate.
+        memory.store.con.set_authorizer(lambda *_args: sqlite3.SQLITE_OK)
     assert memory.count() == 0
     assert not memory.store.con.in_transaction
+    with sqlite3.connect(memory.store.path) as reopened:
+        assert reopened.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
 
 
 def test_supersede_failure_preserves_old_current_and_no_new_item(memory, monkeypatch):

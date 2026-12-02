@@ -1,6 +1,6 @@
 # ContinuityOS
 
-[![tests](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml/badge.svg)](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/continuityos.svg)](https://pypi.org/project/continuityos/) [![Python](https://img.shields.io/pypi/pyversions/continuityos)](https://pypi.org/project/continuityos/) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![tests](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml/badge.svg)](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) [![PyPI](https://img.shields.io/pypi/v/continuityos.svg)](https://pypi.org/project/continuityos/) [![Python](https://img.shields.io/pypi/pyversions/continuityos)](https://pypi.org/project/continuityos/) [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/LICENSE)
 
 **Durable memory + continuity for AI agents and humans. Local-first, offline by default, Apache-2.0.**
 
@@ -22,7 +22,7 @@ pip install continuityos
 
 Requires Python 3.10+. The core package is stdlib-only. The default `HashingEmbedder` is deterministic, local, and does not initialize or download an optional model.
 
-For an exact install of the current release:
+For an exact install of the previous stable release (0.10.3):
 
 ```bash
 pip install continuityos==0.10.3
@@ -71,7 +71,7 @@ cos demo continuity --json
 
 It proves a bounded persistence property. It does **not** prove that a different model is behaviorally identical to the previous model, and it does not claim a production security boundary.
 
-![ContinuityOS demo: bi-temporal recall and governance gate](docs/demo.gif)
+![ContinuityOS demo: bi-temporal recall and governance gate](https://github.com/bitmaster162/continuityos/raw/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/demo.gif)
 
 ---
 
@@ -111,7 +111,7 @@ cos import export.json --dry-run
 
 Raw import dedup uses the PAM `content_hash` standard. Extraction dedup uses exact source-bound keys, so identical text from different messages is retained as separate evidence. Import is deterministic and does not require vendor API keys.
 
-Extraction filters message roles before processing (user-only by default), preserves source IDs/timestamps and exact spans, and marks results `UNREVIEWED` / `CANDIDATE` / `accepted=false`. A proposed `type: fact` is not acceptance. Missing authors remain unknown. See [the repair and migration notes](docs/CONTINUITY_TRUST_REPAIR_20261128.md) for source binding, confidence changes and LLM-span validation.
+Extraction filters message roles before processing (user-only by default), preserves source IDs/timestamps and exact spans, and marks results `UNREVIEWED` / `CANDIDATE` / `accepted=false`. A proposed `type: fact` is not acceptance. Missing authors remain unknown. See [the repair and migration notes](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/CONTINUITY_TRUST_REPAIR_20261128.md) for source binding, confidence changes and LLM-span validation.
 
 ---
 
@@ -127,7 +127,7 @@ cos namespaces
 Exact semantic-key lookup is also available:
 
 ```bash
-cos remember "Current release is 0.10.3" -n facts -K current-release
+cos remember "Release status is checked before upgrades" -n facts -K current-release
 cos find facts current-release
 ```
 
@@ -186,7 +186,7 @@ pip install "continuityos[m2v]"
 pip install "continuityos[embeddings]"
 ```
 
-The optional embedder path is available, but no current comparative result artifact is shipped. See [BENCHMARKS.md](BENCHMARKS.md) for the reproducible zero-dependency floor and its limitations.
+The optional embedder path is available, but no current comparative result artifact is shipped. See [BENCHMARKS.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/BENCHMARKS.md) for the reproducible zero-dependency floor and its limitations.
 
 ---
 
@@ -227,7 +227,7 @@ The repository also includes a cross-platform bridge option:
 }
 ```
 
-See [docs/MCP_INTEGRATION.md](docs/MCP_INTEGRATION.md) for Hermes, Claude Desktop, and Cursor integration details.
+See [docs/MCP_INTEGRATION.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/MCP_INTEGRATION.md) for Hermes, Claude Desktop, and Cursor integration details.
 
 ---
 
@@ -313,7 +313,7 @@ continuity run shell -- rm -rf /     # blocked by the controlled path
 continuity run shell -- npm test     # allowed by the controlled path when policy permits
 ```
 
-ContinuityBench v0 is a **30-case, hand-labeled regression corpus**, not a security-boundary certification. The current verified run is summarized in [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md), and CI fails if the corpus regresses. The bundled MCP adapter supplies its local continuity context; third-party adapters must explicitly provide and validate their own context.
+ContinuityBench v0 is a **30-case, hand-labeled regression corpus**, not a security-boundary certification. The current verified run is summarized in [BUILD_GATE_STATUS.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/BUILD_GATE_STATUS.md), and CI fails if the corpus regresses. The bundled MCP adapter supplies its local continuity context; third-party adapters must explicitly provide and validate their own context.
 
 Useful governance commands include:
 
@@ -366,7 +366,7 @@ Update checks and optional model downloads are separate, explicit network-capabl
 
 ContinuityOS currently provides a deterministic decision engine, an argv-only controlled CLI runner, and opt-in host hooks. These are useful enforcement points **inside the paths that are actually wired to them**. The MCP `preflight_action` tool is advisory: exposing it does not force an agent's other tools through it. Raw shell access, a direct SDK call, or an unconfigured host can bypass the gate entirely.
 
-The ledger is append-only and hash-chained, with transactional concurrent appends, but it is not cryptographically signed or externally anchored. Local rollback is materialized by the controlled CLI immediately before approved execution for supported explicit file targets; advisory preflight responses do not claim that a snapshot already exists. These artifacts can support an audit, but they are not by themselves evidence of regulatory compliance. See [THREAT_MODEL.md](THREAT_MODEL.md) and [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md).
+The ledger is append-only and hash-chained, with transactional concurrent appends, but it is not cryptographically signed or externally anchored. Local rollback is materialized by the controlled CLI immediately before approved execution for supported explicit file targets; advisory preflight responses do not claim that a snapshot already exists. These artifacts can support an audit, but they are not by themselves evidence of regulatory compliance. See [THREAT_MODEL.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/THREAT_MODEL.md) and [BUILD_GATE_STATUS.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/BUILD_GATE_STATUS.md).
 
 ---
 
@@ -400,25 +400,25 @@ ContinuityOS stores continuity state outside a model: canon, rules, bi-temporal 
 
 ## Sim-OS — experimental closed-loop simulation
 
-Beyond memory, ContinuityOS ships an experimental layer in [`continuityos/sim/`](continuityos/sim/): a durable OODA-style loop with a mock simulation engine, risk scoring, loop detection, and local rollback hooks. It is designed to keep unverified results out of canon, but is not a sandbox or a guarantee against canon contamination.
+Beyond memory, ContinuityOS ships an experimental layer in [`continuityos/sim/`](https://github.com/bitmaster162/continuityos/tree/53493db8c0cd32a41180cb06d733eb98fc47adf3/continuityos/sim): a durable OODA-style loop with a mock simulation engine, risk scoring, loop detection, and local rollback hooks. It is designed to keep unverified results out of canon, but is not a sandbox or a guarantee against canon contamination.
 
 ```bash
 cos sim --objective edge --iters 6
 ```
 
-See [continuityos/sim/README.md](continuityos/sim/README.md) for the architecture.
+See [continuityos/sim/README.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/continuityos/sim/README.md) for the architecture.
 
 ---
 
 ## Extension seams
 
-ContinuityOS is a memory + governance library, not a closed product. The [`Memory`](continuityos/memory.py) API, advisory governance preflight, and [`sim/`](continuityos/sim/) package are available extension seams. The in-repository Sim-OS/Pandora code is an experimental integration; no independent-user, retention, or production-dependency claim is made here without a linked receipt.
+ContinuityOS is a memory + governance library, not a closed product. The [`Memory`](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/continuityos/memory.py) API, advisory governance preflight, and [`sim/`](https://github.com/bitmaster162/continuityos/tree/53493db8c0cd32a41180cb06d733eb98fc47adf3/continuityos/sim) package are available extension seams. The in-repository Sim-OS/Pandora code is an experimental integration; no independent-user, retention, or production-dependency claim is made here without a linked receipt.
 
 ---
 
 ## Honest limits
 
-Full detail is in [THREAT_MODEL.md](THREAT_MODEL.md).
+Full detail is in [THREAT_MODEL.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/THREAT_MODEL.md).
 
 - **Installation is not interception.** Only the controlled runner and correctly installed hooks enforce a result. MCP preflight is advisory, and direct/raw tools remain outside this boundary.
 - **The classifier is not an oracle.** It covers known shell/file/git patterns and typed paths where supplied; it does not understand arbitrary application logic or close every TOCTOU gap.
@@ -445,7 +445,7 @@ continuity-memory checkpoint --label after-import
 continuity-memory verify
 ```
 
-It stores schema-enforced append-only events, bi-temporal claims, authority-bound decisions, physical broker custody, and replay checkpoints in a **local SQLite WAL database outside DriveFS**. Imported returns are forced to `content_status=UNREVIEWED` and `apply_status=NOT_APPLIED`. See [`docs/COMMON_OPERATIONAL_MEMORY_V1.md`](docs/COMMON_OPERATIONAL_MEMORY_V1.md).
+It stores schema-enforced append-only events, bi-temporal claims, authority-bound decisions, physical broker custody, and replay checkpoints in a **local SQLite WAL database outside DriveFS**. Imported returns are forced to `content_status=UNREVIEWED` and `apply_status=NOT_APPLIED`. See [`docs/COMMON_OPERATIONAL_MEMORY_V1.md`](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/COMMON_OPERATIONAL_MEMORY_V1.md).
 
 For evidence-bound project memory, the operator workflow separates verified current-session read-only surfaces from effectful gates:
 
@@ -569,8 +569,8 @@ The bridge is shadow-only, reads SQLite immutably, rejects a non-empty WAL, fail
 
 ## Status
 
-Current package release: **v0.10.3**.
+This source tree targets **v0.11.0rc2**, a pre-release. Check [PyPI](https://pypi.org/project/continuityos/) for distribution availability. Windows and Linux are the qualification targets; macOS and realistic existing database migrations are not qualified by this release candidate.
 
-The [continuity trust repair](docs/CONTINUITY_TRUST_REPAIR_20261128.md) records the unreleased candidate and validation scope. The [Person Twin acceptance matrix](docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
+The [continuity trust repair](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/CONTINUITY_TRUST_REPAIR_20261128.md) records the unreleased candidate and validation scope. The [Person Twin acceptance matrix](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](https://github.com/bitmaster162/continuityos/blob/53493db8c0cd32a41180cb06d733eb98fc47adf3/BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
 
 Release/package publication and repository deployment are separate operations. Installing ContinuityOS does not deploy an agent, mutate external canonical state, enable trading, access a wallet, or grant capital permission.
