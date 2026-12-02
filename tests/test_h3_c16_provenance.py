@@ -5,7 +5,33 @@ import unittest
 
 from continuityos.h3.c16_provenance import bind_map, check_controls, digest
 from continuityos.h3.matched_pe_entry import PeContractError, make_companion
-from test_h3_matched_pe_entry import fixture
+
+
+def put(raw, offset, value, fmt="<I"):
+    struct.pack_into(fmt, raw, offset, value)
+
+
+def fixture():
+    raw = bytearray(0x600)
+    raw[:2] = b"MZ"
+    put(raw, 0x3C, 0x80)
+    raw[0x80:0x84] = b"PE\0\0"
+    put(raw, 0x84, 0x8664, "<H")
+    put(raw, 0x86, 2, "<H")
+    put(raw, 0x94, 240, "<H")
+    put(raw, 0x96, 0x22, "<H")
+    opt = 0x98
+    put(raw, opt, 0x20B, "<H")
+    put(raw, opt + 16, 0x1010)
+    put(raw, opt + 56, 0x3000)
+    put(raw, opt + 60, 0x200)
+    put(raw, opt + 68, 3, "<H")
+    put(raw, opt + 108, 16)
+    for i, (rva, pointer, flags) in enumerate(((0x1000, 0x200, 0x60000020), (0x2000, 0x400, 0x40000040))):
+        s = opt + 240 + i * 40
+        for off, value in ((8, 0x180), (12, rva), (16, 0x200), (20, pointer), (36, flags)):
+            put(raw, s + off, value)
+    return bytes(raw)
 
 SOURCE = "a" * 40
 NORMAL = "b" * 64

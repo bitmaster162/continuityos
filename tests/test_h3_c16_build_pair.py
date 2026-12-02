@@ -1,5 +1,6 @@
 """Synthetic C16 build preparation, no real PE execution."""
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,7 +8,64 @@ import unittest
 from continuityos.h3.c16_build_pair import prepare, validate_control_file
 from continuityos.h3.c16_provenance import digest
 from continuityos.h3.matched_pe_entry import PeContractError
-from test_h3_c16_provenance import SOURCE, NORMAL, CUSTOM, MAP, image, rows
+
+
+def put(raw, offset, value, fmt="<I"):
+    struct.pack_into(fmt, raw, offset, value)
+
+
+def fixture():
+    raw = bytearray(0x600)
+    raw[:2] = b"MZ"
+    put(raw, 0x3C, 0x80)
+    raw[0x80:0x84] = b"PE\0\0"
+    put(raw, 0x84, 0x8664, "<H")
+    put(raw, 0x86, 2, "<H")
+    put(raw, 0x94, 240, "<H")
+    put(raw, 0x96, 0x22, "<H")
+    opt = 0x98
+    put(raw, opt, 0x20B, "<H")
+    put(raw, opt + 16, 0x1010)
+    put(raw, opt + 56, 0x3000)
+    put(raw, opt + 60, 0x200)
+    put(raw, opt + 68, 3, "<H")
+    put(raw, opt + 108, 16)
+    for i, (rva, pointer, flags) in enumerate(((0x1000, 0x200, 0x60000020), (0x2000, 0x400, 0x40000040))):
+        s = opt + 240 + i * 40
+        for off, value in ((8, 0x180), (12, rva), (16, 0x200), (20, pointer), (36, flags)):
+            put(raw, s + off, value)
+    return bytes(raw)
+
+SOURCE = "a" * 40
+NORMAL = "b" * 64
+CUSTOM = "c" * 64
+MAP = b""" h3_task_lifecycle
+
+ Preferred load address is 0000000140000000
+
+ Address         Publics by Value              Rva+Base       Lib:Object
+
+ 0001:00000080 h3_precrt_entry 0000000140001080 f h3_task_lifecycle.obj
+
+ entry point at 0001:00000010
+"""
+
+
+def image():
+    raw = bytearray(fixture())
+    struct.pack_into("<Q", raw, 0x98 + 24, 0x140000000)
+    return bytes(raw)
+
+
+def rows():
+    result = []
+    for i, (role, sha, marker) in enumerate((("normal", NORMAL, 0xC141), ("custom", CUSTOM, 0xC142))):
+        stamp = f"{i+1:016x}"
+        result.append(dict(role=role, image_sha256=sha, source_sha=SOURCE, run_id="123", attempt=1,
+                           pid=100+i, creation_before=stamp, creation_after=stamp, original_handle=True,
+                           exit_code=marker, wait_result=0, termination_verified=True, timed_out=False,
+                           truncated=False, streams_complete=True, stdout_bytes=0, stderr_bytes=0))
+    return result
 
 
 class BuildPairTests(unittest.TestCase):
