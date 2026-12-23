@@ -54,6 +54,9 @@ Non-loopback bind additionally requires both `CONTINUITYOS_ALLOW_REMOTE=1` and
 `CONTINUITYOS_TOKEN`.
 
 Requests without an `Origin` header retain local CLI/curl compatibility on loopback.
+Without a token, the `Host` header must also name this machine (`localhost`, `127.x.x.x`,
+`[::1]`), because a web page can point its own name at a loopback port. The Control Center,
+the Sovereign Twin API and the Company Twin servers apply the same rule.
 This does not turn the stdlib HTTP server into an Internet-facing production service.
 
 
