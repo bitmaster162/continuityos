@@ -22,6 +22,7 @@ import json, hmac, hashlib, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
 
+from .continuity import remember_from_agent, require_agent_overwrite
 from .current_effect_boundary import assert_current_effect_allowed
 
 READ_METHODS = {"ping", "memory.find", "memory.recall", "governance.alignment",
@@ -81,11 +82,14 @@ def build_dispatch(memory, twin=None, continuity=None):
 
     def m_upsert(p):
         assert_current_effect_allowed("bus.memory.upsert")
+        require_agent_overwrite(p["namespace"])
         return {"id": memory.upsert(p["text"], namespace=p["namespace"], key=p["key"])}
 
     def m_remember(p):
         assert_current_effect_allowed("bus.memory.remember")
-        return {"id": memory.remember(p["text"], namespace=p.get("namespace", "notes"))}
+        namespace = p.get("namespace", "notes")
+        rid, stored = remember_from_agent(memory, p["text"], namespace=namespace)
+        return {"id": rid} if stored == namespace else {"id": rid, "namespace": stored}
 
     def g_align(p):
         return twin.alignment(p["action"]) if twin is not None else {"error": "no twin"}
