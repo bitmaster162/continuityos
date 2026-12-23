@@ -7,6 +7,8 @@ services:
     environment:
       # Container must bind 0.0.0.0 internally, but the host exposure above stays localhost-only.
       CONTINUITYOS_ALLOW_REMOTE: "1"
+      # The API refuses that bind without a bearer token. Keep the value in .env (see README).
+      CONTINUITYOS_TOKEN: ${CONTINUITYOS_TOKEN:?set CONTINUITYOS_TOKEN in .env, see README section Docker}
     volumes:
       - ./cos-data:/data     # durable local memory; nothing leaves the host
     command: ["cos", "--db", "/data/memory.db", "api", "--host", "0.0.0.0", "--port", "8077"]

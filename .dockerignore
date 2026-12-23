@@ -1,0 +1,11 @@
+# Never bake the token, a memory database or the history into an image layer.
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/__pycache__/
+.git/
+.venv/
+backups/
+cos-data/
