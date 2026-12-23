@@ -11,7 +11,7 @@ import math
 import time
 from typing import Any, Dict, List, Optional
 
-from .memory import Memory
+from .memory import Memory, one_item
 
 FRONTIER_KINDS = ("trunk", "cash", "lab", "parked")
 LIFECYCLES = ("ACTIVE", "PAUSED", "DONE")
@@ -52,6 +52,30 @@ def _unreviewed_record(meta: Dict[str, Any]) -> bool:
     return (meta.get("accepted") is False
             or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
             or meta.get("admission_status") in {"CANDIDATE", "QUARANTINED"})
+
+
+CANON_PROPOSALS = "canon-proposals"
+
+
+def remember_from_agent(memory: Memory, text: str, *, namespace: str,
+                        tags: Optional[List[str]] = None) -> tuple[int, str]:
+    """Store a record that arrived over an agent surface (MCP, HTTP or the bus).
+
+    Canon is non-negotiable because only the owner changes it (``cos canon "<text>"``).
+    An agent can still propose a rule. The proposal goes to a namespace of its own, so
+    nothing that reads canon can take it for a rule. Returns the id and the namespace.
+    """
+    if namespace != "canon":
+        return memory.remember(text, namespace=namespace, tags=tags), namespace
+    meta = {"accepted": False, "review_status": "UNREVIEWED", "admission_status": "CANDIDATE"}
+    return memory.remember(text, namespace=CANON_PROPOSALS, tags=tags, meta=meta), CANON_PROPOSALS
+
+
+def require_agent_overwrite(namespace: str) -> None:
+    """Refuse a keyed agent write to canon: it would retire the owner's current rule."""
+    if namespace == "canon":
+        raise PermissionError(
+            "CANON_IS_OWNER_ONLY: propose the rule with remember, or run cos canon as the owner")
 
 
 def _canonical(value: Any) -> bytes:
@@ -313,16 +337,17 @@ class Continuity:
         out.append("\n## Canon (non-negotiable)")
         out += [f"- [mem:{row['id']}] {row['text']}" for row in payload["canon"]] or ["- (none)"]
         out.append("\n## Frontiers")
-        out += [f"- {row['meta'].get('kind', 'parked')}: {row['text']} [mem:{row['id']}]"
+        out += [f"- {row['meta'].get('kind', 'parked')}: {one_item(row['text'])} [mem:{row['id']}]"
                 for row in payload["frontiers"]] or ["- (none)"]
         out.append("\n## Open loops")
-        out += [f"- [#{row['id']}] {row['text']}" for row in payload["open_loops"]] or ["- (none)"]
+        out += [f"- [#{row['id']}] {one_item(row['text'])}" for row in payload["open_loops"]] or ["- (none)"]
         out.append("\n## Closed loops (recorded outcomes; external effects not verified)")
-        out += [f"- [#{row['id']}] {row['text']} | RESULT: {row['meta'].get('result', '')}"
-                f" | PROOF: {row['meta'].get('proof', '')}" for row in payload["closed_loops"]] or ["- (none)"]
+        out += [f"- [#{row['id']}] {one_item(row['text'])} | RESULT: {one_item(row['meta'].get('result', ''))}"
+                f" | PROOF: {one_item(row['meta'].get('proof', ''))}"
+                for row in payload["closed_loops"]] or ["- (none)"]
         out.append("\n## Last checkpoint")
         checkpoint = payload["last_checkpoint"]
-        out.append(f"- [mem:{checkpoint['id']}] {checkpoint['text']}" if checkpoint else "- (none)")
+        out.append(f"- [mem:{checkpoint['id']}] {one_item(checkpoint['text'])}" if checkpoint else "- (none)")
         if checkpoint:
             out.append("Lifecycle: " + checkpoint["meta"].get("lifecycle", "ACTIVE"))
         out.append("\nCounts: " + json.dumps(snapshot["counts"], sort_keys=True) + "; omitted: 0")
