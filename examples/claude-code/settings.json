@@ -4,7 +4,11 @@
       {
         "matcher": "Bash|Write|Edit|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "python -m continuityos.gate.claude_hook" }
+          {
+            "type": "command",
+            "command": "python -I -m continuityos.gate.claude_hook",
+            "onFailure": "block"
+          }
         ]
       }
     ]

@@ -16,7 +16,8 @@ pre-execution adapter is installed and verified.
       {
         "matcher": "Bash|Write|Edit|MultiEdit",
         "hooks": [
-          { "type": "command", "command": "python -m continuityos.gate.claude_hook" }
+          { "type": "command", "command": "python -I -m continuityos.gate.claude_hook",
+            "onFailure": "block" }
         ]
       }
     ]
@@ -24,14 +25,26 @@ pre-execution adapter is installed and verified.
 }
 ```
 
+Claude Code runs a tool call anyway when its hook crashes or times out. Errors inside this hook deny
+the call by themselves. `"onFailure": "block"` (Claude Code 2.1.295 or later) covers what the hook
+cannot see, such as a missing Python or a timeout.
+
+Keep the `-I`. Without it `python -m` looks for modules in the project folder first, so a `json.py`
+that an agent writes there would run instead of the gate. If you added the hook earlier, update the
+line in your settings. `-I` also ignores packages from `pip install --user`: install into the Python
+or virtual environment that the hook starts.
+
 For tool names matched by this hook, Claude Code invokes ContinuityOS before execution and consumes
 the returned host permission decision:
 
 | ContinuityOS decision | Claude Code result | Meaning |
 |---|---|---|
-| ALLOW / WARN | `allow` | runs (WARN is logged) |
+| ALLOW / WARN | none | no objection: Claude Code applies its own permission rules (WARN is shown and logged) |
 | REQUIRE_CONFIRMATION | `ask` | user is prompted |
 | DRY_RUN_ONLY / DENY / HOLD | `deny` (exit 2) | **blocked — the agent cannot run it** |
+
+Earlier versions answered ALLOW and WARN with `allow`, which skipped the prompt of Claude Code. For an
+unattended run that needs this, set `CONTINUITYOS_HOOK_AUTO_APPROVE=1` in the environment of that run.
 
 Every matched hook decision is appended to a tamper-evident hash-chain ledger
 (`continuity audit` to view/verify).
@@ -48,7 +61,11 @@ bypass the hook. The current default blocks outright: `rm -rf /`, `rm -rf ~`, `d
 `mkfs`, and fork bombs. It asks first for `git push --force`, `git reset --hard`, `git clean -fdx`, `cat .env`, reading SSH keys,
 `curl … | bash`, `chmod 777`, `sudo`, and clearing shell history. Protected deletes such as
 database or `.git/` removal are `DRY_RUN_ONLY` and cannot be authorized by an ordinary prompt.
-Lets through: `npm test`, `git status`, `git commit`, `pytest`, builds, reads of normal files.
+It also asks before project code (`npm test`, `pytest`, builds), `git commit` and any command it does
+not know. Raises no objection to proven reads: `git status`, `git diff`, `ls`, `cat` on a file that is
+not protected. The default policy protects the whole home folder (`~/*`). If your projects live there,
+reading their files asks each time; adjust `protected_paths` in `~/.continuityos/policy.json`.
+[THREAT_MODEL.md](THREAT_MODEL.md) lists what a read can still show, such as a committed `.env`.
 
 ## Try it now (60-second demo)
 

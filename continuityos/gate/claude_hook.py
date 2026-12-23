@@ -1,8 +1,8 @@
 """ContinuityOS — Claude Code PreToolUse hook.
 
 Wire ContinuityOS into a *real* coding agent. Claude Code runs this BEFORE every
-tool call; we preflight Bash/file/git actions and allow / ask / deny — with the
-decision fed straight back to the agent, plus an append-only audit record.
+tool call; we preflight Bash/file/git actions and ask, deny or stay out of the way —
+with the decision fed straight back to the agent, plus an append-only audit record.
 
 Install (.claude/settings.json):
 {
@@ -10,14 +10,22 @@ Install (.claude/settings.json):
     "PreToolUse": [
       { "matcher": "Bash",
         "hooks": [ { "type": "command",
-                     "command": "python -m continuityos.gate.claude_hook" } ] }
+                     "command": "python -I -m continuityos.gate.claude_hook",
+                     "onFailure": "block" } ] }
     ]
   }
 }
 
 Protocol: reads the hook JSON on stdin (tool_name, tool_input.command), prints a
 PreToolUse permission decision on stdout. deny blocks the call; ask prompts the
-user; allow proceeds. Also exits 2 on hard-deny as a belt-and-suspenders block.
+user. An ALLOW prints nothing: "no objection" is not the owner's approval, so Claude
+Code keeps its own permission prompt. Unattended runs that relied on the old automatic
+approval can opt back in with CONTINUITYOS_HOOK_AUTO_APPROVE=1.
+
+Claude Code runs the tool anyway when a hook crashes or times out. Errors inside the
+hook therefore deny and exit 2; "onFailure": "block" (Claude Code 2.1.295 or later)
+covers the rest, such as a missing Python or a timeout. "-I" keeps Python from importing
+modules out of the project folder, where an agent could put a json.py of its own.
 """
 from __future__ import annotations
 import sys, json, os
@@ -27,9 +35,12 @@ from .engine import preflight
 from .ledger import Ledger
 from .policy import PolicyError, default_policy, discover_policy, load_policy
 
-# preflight decision -> Claude Code permissionDecision
+AUTO_APPROVE_ENV = "CONTINUITYOS_HOOK_AUTO_APPROVE"
+MAX_COMMAND_CHARS = 131_072  # Linux passes no longer argument to a shell
+
+# preflight decision -> Claude Code permissionDecision ("" leaves the decision to the host)
 _MAP = {
-    "ALLOW": "allow", "WARN": "allow",
+    "ALLOW": "", "WARN": "",
     "REQUIRE_CONFIRMATION": "ask",
     "DRY_RUN_ONLY": "deny", "DENY": "deny", "HOLD": "deny",
 }
@@ -38,7 +49,7 @@ def _extract(tool_name: str, tool_input: dict, cwd: str = ""):
     """Map a Claude Code tool call to an ActionSpec."""
     ti = tool_input or {}
     if tool_name == "Bash":
-        cmd = ti.get("command", "")
+        cmd = ti.get("command")
         return ActionSpec(tool="shell", command=cmd, paths=_paths(cmd), agent="claude-code", cwd=cwd)
     if tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         p = ti.get("file_path") or ti.get("notebook_path") or ""
@@ -49,7 +60,7 @@ def _extract(tool_name: str, tool_input: dict, cwd: str = ""):
 def _paths(cmd: str):
     import re
     return list(dict.fromkeys(re.findall(
-        r"(?:\.{0,2}/[\w./\-*]+|~[\w./\-*]*|[\w\-]+\.(?:env|pem|key|db|sqlite)|\.git[\w./\-]*)", cmd or "")))
+        r"(?:\.{0,2}/[\w./\-*]+|~[\w./\-*]*|(?<![\w\-])[\w\-]+\.(?:env|pem|key|db|sqlite)|\.git[\w./\-]*)", cmd or "")))
 
 def _context(home: str):
     """Resolve and validate the exact governance context without creating it.
@@ -89,17 +100,28 @@ def _context(home: str):
             {**resolved, "status": "invalid"},
         )
 
-def main():
-    try:
-        data = json.load(sys.stdin)
-    except Exception:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-              "permissionDecision": "deny",
-              "permissionDecisionReason": "ContinuityOS: failed to parse hook payload (fail-closed)"}}))
-        return 2
+def _emit(permission: str, reason: str) -> int:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+          "permissionDecision": permission, "permissionDecisionReason": reason}}))
+    if permission == "deny":
+        sys.stderr.write(reason + "\n")
+        return 2   # hard block
+    return 0
+
+def _decide(data):
+    """Return (decision, reasons) for one hook payload and record it in the ledger."""
+    if not isinstance(data, dict):
+        raise TypeError("the payload is not an object")
     tool_name = data.get("tool_name", "")
+    tool_input = data.get("tool_input") or {}
     cwd = data.get("cwd") or os.getcwd()
-    spec = _extract(tool_name, data.get("tool_input", {}), cwd=cwd)
+    if not (isinstance(tool_name, str) and isinstance(tool_input, dict) and isinstance(cwd, str)):
+        raise TypeError("tool_name, tool_input or cwd has the wrong type")
+    spec = _extract(tool_name, tool_input, cwd=cwd)
+    if not isinstance(spec.command, str) or "\0" in spec.command:
+        raise ValueError("the command is not text that a shell can run")
+    if len(spec.command) > MAX_COMMAND_CHARS:
+        raise ValueError("the command is too long to assess")
     home = os.path.expanduser("~/.continuityos")
     os.makedirs(home, exist_ok=True)
     try:
@@ -112,15 +134,27 @@ def main():
         spec.meta["context_error"] = context_error
     with Ledger(os.path.join(home, "ledger.db")) as ledger:
         r = preflight(spec, policy=pol, ledger=ledger, context=ctx)
-    decision = r["decision"]
+    return r["decision"], r["reasons"]
+
+def main():
+    try:
+        # The payload is UTF-8. Text mode would decode it with the Windows code page.
+        data = json.loads(getattr(sys.stdin, "buffer", sys.stdin).read())
+    except Exception:
+        return _emit("deny", "ContinuityOS: failed to parse hook payload (fail-closed)")
+    try:
+        decision, reasons = _decide(data)
+    except Exception as exc:
+        # Any other exit code would let the tool call go ahead unassessed.
+        return _emit("deny", f"ContinuityOS: no decision, {type(exc).__name__}: {str(exc)[:200]} (fail-closed)")
     perm = _MAP.get(decision, "ask")
-    reason = f"ContinuityOS [{decision}]: " + "; ".join(r["reasons"][:3])
-    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
-           "permissionDecision": perm, "permissionDecisionReason": reason}}
-    print(json.dumps(out))
-    if perm == "deny":
-        sys.stderr.write(reason + "\n")
-        return 2   # hard block
+    reason = f"ContinuityOS [{decision}]: " + "; ".join(reasons[:3])
+    if perm:
+        return _emit(perm, reason)
+    if os.environ.get(AUTO_APPROVE_ENV, "").strip() == "1":
+        return _emit("allow", reason)
+    if decision == "WARN":
+        print(json.dumps({"systemMessage": reason}))
     return 0
 
 if __name__ == "__main__":
