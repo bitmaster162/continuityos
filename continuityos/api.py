@@ -5,13 +5,15 @@ from __future__ import annotations
 import json, os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+from ._http_reject import LoopbackOnlyMixin
+from .continuity import remember_from_agent
 from .memory import Memory
 from .current_effect_boundary import CurrentEffectBoundaryError, assert_current_effect_allowed
 
 TOKEN_ENV = "CONTINUITYOS_TOKEN"
 ALLOW_REMOTE_ENV = "CONTINUITYOS_ALLOW_REMOTE"
 ALLOWED_ORIGINS_ENV = "CONTINUITYOS_ALLOWED_ORIGINS"
-_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", ""}
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}  # an empty host binds every interface
 
 
 def _truthy(v: str | None) -> bool:
@@ -81,7 +83,10 @@ def make_handler(mem: Memory, token: str | None = None, allowed_origins: set[str
     if allowed_origins and not token:
         raise RuntimeError("browser-origin HTTP API access requires a bearer token")
 
-    class H(BaseHTTPRequestHandler):
+    class H(LoopbackOnlyMixin, BaseHTTPRequestHandler):
+        # A bearer token proves the caller, so only the open mode depends on the names.
+        loopback_only = not token
+
         def _cors_origin(self) -> str | None:
             values = self.headers.get_all("Origin") or []
             if len(values) != 1:
@@ -205,8 +210,8 @@ def make_handler(mem: Memory, token: str | None = None, allowed_origins: set[str
                 tags = body.get("tags")
                 if tags is not None and not isinstance(tags, list):
                     return self._j(400, {"error": "tags must be a list"})
-                rid = mem.remember(text, namespace=namespace, tags=tags)
-                return self._j(200, {"id": rid})
+                rid, stored = remember_from_agent(mem, text, namespace=namespace, tags=tags)
+                return self._j(200, {"id": rid} if stored == namespace else {"id": rid, "namespace": stored})
             if u.path == "/epoch/commit":
                 from .epochgraph import EpochGraph
                 g = EpochGraph(mem)
