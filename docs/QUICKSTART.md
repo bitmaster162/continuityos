@@ -87,7 +87,7 @@ mcp_servers:
 ## 8. HTTP API
 
 ```bash
-cos --db memory.db api --host 0.0.0.0 --port 8077
+cos --db memory.db api --port 8077
 # → POST /remember {"text":"hello","namespace":"notes"}
 # → GET /recall?q=hello&k=5
 # → GET /namespaces
@@ -96,8 +96,9 @@ cos --db memory.db api --host 0.0.0.0 --port 8077
 ## 9. Docker
 
 ```bash
-docker-compose up -d
-# → API on http://localhost:8077
+python -c "import secrets; open('.env','a').write('CONTINUITYOS_TOKEN='+secrets.token_urlsafe(32)+'\n')"
+docker compose up -d
+# → API on http://localhost:8077, needs "Authorization: Bearer <token>"
 # → Persistent volume at /data/memory.db
 ```
 
