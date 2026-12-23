@@ -1,3 +1,42 @@
+## Unreleased — Gate and local surface hardening (2026-12-24)
+
+Gate:
+
+- Reserve a plain `ALLOW` for proven reads. The program must be a bare name or live in a system
+  directory, its options are checked, and a shell string must be one literal command. Other commands
+  keep an effect that needs confirmation. Covers git, gh, curl, wget, Terraform/OpenTofu, kubectl, helm,
+  interpreter version queries and shell builtins. `THREAT_MODEL.md` lists what stays outside the proof.
+- Recognize protected paths behind `file:` URLs, `--option=path`, `revision:path`, variables, wildcards,
+  links, folders that Git prints, bare names such as `id_rsa`, other letter case and the Git Bash
+  spelling `/c/Users`. A relative folder such as `secrets/*` is protected from every subfolder.
+- On Windows, ask when a file in the working directory answers to the program name and when an argument
+  is a network path.
+- Make the risk rules linear in the command length and look files up within a fixed budget, so that a
+  long command does not stall a host hook.
+- Upgrade note: a brokered preflight stored before this version is held when its classification changed.
+  Request a new preflight.
+
+Claude Code hook:
+
+- `ALLOW` and `WARN` no longer skip the host's own permission prompt. Set
+  `CONTINUITYOS_HOOK_AUTO_APPROVE=1` for unattended runs that need the old behaviour.
+- Any error inside the hook denies the call. **Update your hook entry** as shown in `INTEGRATION.md`:
+  `python -I -m …` keeps modules in the project folder from replacing the gate, and
+  `"onFailure": "block"` covers failures that the hook cannot see.
+- Read the payload as UTF-8 on Windows, whatever the console code page is.
+
+Memory and local servers:
+
+- Canon is changed by the owner only (`cos canon`). Over MCP, HTTP and the bus, `remember` files a canon
+  record under `canon-proposals`; `upsert` and `memory_write_checked` refuse it.
+- Keep every record, with its namespace and tag, inside its own list item in the handoff, the context
+  block and the `cos rules` export.
+- Local HTTP servers without a token answer only requests addressed to a loopback name, and refuse writes
+  from other sites' pages. Clients of the memory API that use another host name need `CONTINUITYOS_TOKEN`.
+  An empty `--host` counts as a remote bind.
+- Docker Compose requires `CONTINUITYOS_TOKEN`; without it the container could never start. Add a
+  `.dockerignore` that keeps the token, the database and the Git history out of the image.
+
 ## Unreleased — Continuity trust repair (2026-11-28)
 
 - Keep token/context budgeting local unless provider disclosure is explicitly requested.
