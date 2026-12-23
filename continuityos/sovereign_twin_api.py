@@ -3,13 +3,15 @@
 The R21G API is retained byte-exact in sovereign_twin_api_r21g.py. Request
 handlers and all existing endpoints remain inherited. R21H changes only service
 startup: exact FAST is prewarmed through the R21H runtime before the listening
-socket is created, so a successfully bound server is already warm for FAST.
+socket is created, so a successfully bound server is already warm for FAST. It
+also refuses requests that a page on another site can cause.
 """
 from __future__ import annotations
 
 from threading import Lock
 
 from . import sovereign_twin_api_r21g as _r21g_api
+from ._http_reject import LoopbackOnlyMixin
 from .sovereign_twin_api_r21g import *  # noqa: F401,F403
 from .sovereign_twin_runtime import (
     DEFAULT_EMBEDDING_MODEL,
@@ -26,6 +28,10 @@ del _legacy_name, _legacy_value
 
 # Preserve monkeypatch semantics for inherited R21G request dispatch.
 _r21g_api.run_deep_lite = lambda *args, **kwargs: run_deep_lite(*args, **kwargs)
+
+
+class _Handler(LoopbackOnlyMixin, _r21g_api._Handler):
+    """The R21G endpoints, reachable only for programs and pages of this machine."""
 
 
 _R21H_STARTUP_PREWARM_LOCK = Lock()
@@ -141,7 +147,7 @@ def serve(
 
         # Construction binds the socket. Keep it strictly after successful
         # prewarm/revalidation so a bound R21H server never advertises cold FAST.
-        server = _r21g_api._TwinServer((host, int(port)), _r21g_api._Handler)
+        server = _r21g_api._TwinServer((host, int(port)), _Handler)
         server.runtime = runtime
         server.admissions = admissions
         server.startup_prewarm = startup_prewarm

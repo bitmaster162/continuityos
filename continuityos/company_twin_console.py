@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ._http_reject import drain_rejected_body
+from ._http_reject import LoopbackOnlyMixin, drain_rejected_body
 
 import argparse
 import ipaddress
@@ -714,7 +714,7 @@ $("refresh").addEventListener("click",refresh); refresh();
 </script></body></html>"""
 
 
-class _ConsoleHandler(BaseHTTPRequestHandler):
+class _ConsoleHandler(LoopbackOnlyMixin, BaseHTTPRequestHandler):
     server_version = "ContinuityOSCompanyTwinConsole/1"
 
     def _send_json(self, status: int, payload: Mapping[str, Any], *, head_only: bool = False) -> None:
