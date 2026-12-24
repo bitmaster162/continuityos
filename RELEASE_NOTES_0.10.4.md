@@ -16,8 +16,9 @@ differently. Existing databases, ledgers and `policy.json` files are read as the
    Unattended runs that relied on the automatic approval need `CONTINUITYOS_HOOK_AUTO_APPROVE=1`.
 
 2. **Gate.** 0.10.3 allowed every command without a known danger sign. Now only proven reads pass without
-   a question. `git push`, package installs, network writes, project code such as `npm test` and unknown
-   programs ask first; cloud, cluster and SSH changes are held.
+   a question. Local changes such as `git commit` and `mkdir`, `git push`, package installs, network
+   writes, cloud commands, project code such as `npm test` and unknown programs ask first. `ssh`, changes
+   with `kubectl`, `helm` or `terraform` and recognised cloud changes are blocked with `HOLD`.
 
 3. **Memory written with the `fast` extra.** The 0.10.3 MCP server used FastEmbed whenever it was
    installed. Now every entry point starts with the built-in embedder, and vectors of different sizes are
@@ -44,7 +45,9 @@ differently. Existing databases, ledgers and `policy.json` files are read as the
    print(result["verification"])
    ```
 
-   For FastEmbed use `FastEmbedEmbedder()` from `continuityos.embedders` instead.
+   For FastEmbed use `FastEmbedEmbedder()` from `continuityos.embedders` instead. Stop the MCP server and
+   other clients before the rebuild, then use the new file through `--db` or `CONTINUITYOS_DB`. A snapshot
+   of the original and a receipt are written next to it.
 
 4. **MCP tools.** `forget` is no longer offered: deleting is the owner's decision. A canon record sent with
    `remember` is kept as a proposal, and `upsert` and `memory_write_checked` refuse canon. The owner puts a
