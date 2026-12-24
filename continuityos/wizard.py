@@ -149,6 +149,7 @@ def run_wizard(db: str, quick: bool = False) -> int:
     if memory_rc is not None:
         return memory_rc
     assert memory is not None
+    memory.store.check_vector_size(len(memory.embed("continuityos: vector size")))
     continuity = Continuity(memory=memory)
 
     old = _load_state()

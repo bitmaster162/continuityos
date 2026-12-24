@@ -1,15 +1,20 @@
 """Explicit offline R13/pre-R14 governance-state migration to R14 witness mode.
 
 This utility is deliberately not imported by product startup or exposed through
-MCP.  Stop all writers before running it.
+MCP.  Stop all writers before running it.  Without arguments it takes the state in
+~/.continuityos.  A ledger written only by the hook, the CLI or a release up to
+0.10.3 has no broker registry yet; it gets an empty one.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import os
 import secrets
 import sqlite3
 
+from continuityos.gate.broker import REGISTRY_TABLE, GateBroker
 from continuityos.gate.ledger import Ledger
 from continuityos.gate.witness import (
     WitnessAuthority, WitnessError, _canonical, _document, _is_state_id,
@@ -107,6 +112,58 @@ def _validate_execution_attempt_bindings(ledger):
             )
 
 
+def _has_broker_requests(ledger):
+    for row in ledger.con.execute("SELECT payload FROM events WHERE kind='preflight'"):
+        payload = json.loads(row["payload"])
+        action = payload.get("action") if isinstance(payload, dict) else None
+        meta = action.get("meta") if isinstance(action, dict) else None
+        if isinstance(meta, dict) and "broker_request_key" in meta:
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def _verified_ledger(path):
+    with Ledger(path) as ledger:
+        verification = ledger.verify()
+        if not verification.get("ok"):
+            raise WitnessError("legacy ledger hash chain is invalid")
+        try:
+            # Only a broker request can be executed again, so an unclaimed execution of
+            # an older release matters only in a ledger that has such requests.
+            ledger.validate_execution_lifecycle(
+                allow_unclaimed=not _has_broker_requests(ledger)
+            )
+        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            raise WitnessError("legacy execution lifecycle is invalid") from exc
+        _validate_execution_attempt_bindings(ledger)
+        yield ledger
+
+
+def _open_registry(path, ledger):
+    exists = os.path.isfile(path)
+    if not exists and (ledger.state_id() is not None or _has_broker_requests(ledger)):
+        raise WitnessError("this ledger had a broker registry, and the registry is missing")
+    con = sqlite3.connect(path, timeout=30)
+    if not exists:
+        con.execute(REGISTRY_TABLE)
+    return con
+
+
+def _finished(authority):
+    """The state of a migration that is already complete and in use, otherwise None."""
+    paths = (authority.path, authority.ledger_path, authority.registry_path)
+    if not all(os.path.isfile(path) for path in paths):
+        return None
+    with authority.locked(), Ledger(authority.ledger_path) as ledger, contextlib.closing(
+        sqlite3.connect(authority.registry_path, timeout=30)
+    ) as registry:
+        if ledger.state_id() is None or _metadata(registry) != ledger.state_id():
+            return None
+        doc, frontier = authority.validate_ledger(ledger)
+        return {"state_id": doc["state_id"], "witness_path": authority.path, **frontier}
+
+
 def _require_exact_witness_frontier(authority, ledger):
     doc = authority.read()
     frontier = ledger.frontier()
@@ -125,20 +182,15 @@ def migrate(ledger_path, registry_path, witness_path):
     ledger_path = authority.ledger_path
     registry_path = authority.registry_path
     witness_path = authority.path
-    if not os.path.isfile(ledger_path) or not os.path.isfile(registry_path):
-        raise WitnessError("offline migration requires existing ledger and registry")
+    if not os.path.isfile(ledger_path):
+        raise WitnessError("offline migration requires an existing ledger")
+    finished = _finished(authority)
+    if finished is not None:
+        return finished
 
-    with authority.locked(), Ledger(ledger_path) as ledger, sqlite3.connect(
-        registry_path, timeout=30
+    with authority.locked(), _verified_ledger(ledger_path) as ledger, _open_registry(
+        registry_path, ledger
     ) as registry:
-        verification = ledger.verify()
-        if not verification.get("ok"):
-            raise WitnessError("legacy ledger hash chain is invalid")
-        try:
-            ledger.validate_execution_lifecycle()
-        except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
-            raise WitnessError("legacy execution lifecycle is invalid") from exc
-        _validate_execution_attempt_bindings(ledger)
         try:
             mappings = registry.execute(
                 "SELECT request_key,action_sha256,preflight_hash "
@@ -146,7 +198,6 @@ def migrate(ledger_path, registry_path, witness_path):
             ).fetchall()
         except sqlite3.Error as exc:
             raise WitnessError("legacy broker registry schema is invalid") from exc
-        from continuityos.gate.broker import GateBroker
         request_keys = set()
         preflight_hashes = set()
         for mapping in mappings:
@@ -227,11 +278,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Offline one-time migration of valid R13 state to R14 witness mode"
     )
-    parser.add_argument("--ledger", required=True)
-    parser.add_argument("--registry", required=True)
-    parser.add_argument("--witness", required=True)
+    home = os.path.expanduser("~/.continuityos")
+    parser.add_argument("--ledger", default=os.path.join(home, "ledger.db"))
+    parser.add_argument("--registry", default=os.path.join(home, "gate_broker.db"))
+    parser.add_argument("--witness", default=os.path.join(home, "governance.witness.json"))
     args = parser.parse_args(argv)
-    result = migrate(args.ledger, args.registry, args.witness)
+    try:
+        result = migrate(args.ledger, args.registry, args.witness)
+    except WitnessError as exc:
+        print(f"not migrated: {exc}")
+        return 2
     print("migrated state_id=%s events=%d witness=%s" % (
         result["state_id"], result["event_count"], result["witness_path"]
     ))

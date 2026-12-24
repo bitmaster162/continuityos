@@ -1,5 +1,5 @@
 """ContinuityOS CLI.
-Memory:     cos remember | recall | namespaces | import
+Memory:     cos remember | recall | namespaces | import | reembed
 Continuity: cos canon | frontier | loop | checkpoint | doctor | handoff | rules
 Twin:       cos predict | alignment
 RaaS:       cos usage (metering + plan quota)
@@ -13,6 +13,7 @@ from .embed import HashingEmbedder
 from .continuity import Continuity, LIFECYCLES
 from .twin import Twin
 from .db import resolve_memory_db
+from .store import VectorMismatch
 
 
 def _scoped(parser):
@@ -57,6 +58,49 @@ def _read_only_command(args):
         return args.close is None and not args.text
     return False
 
+def _embedder(mode):
+    if mode in {"fast", "fastembed"}:
+        from .embedders import FastEmbedEmbedder
+        return FastEmbedEmbedder()
+    return HashingEmbedder()
+
+
+def _reembed(db, target, mode):
+    from .reembed import reembed
+    try:
+        done = reembed(db, target, _embedder(mode))
+    except Exception as exc:
+        print("COS_REEMBED_HOLD: %s: %s" % (type(exc).__name__, exc))
+        return 2
+    print("%d records copied to %s, vector size %d. The original is unchanged.\n"
+          "Use the copy with --db or CONTINUITYOS_DB. It does not get later changes of the original."
+          % (done["records"], target, done["dimension"]))
+    return 0
+
+
+def _lacks_columns(memory):
+    """True for a memory from before 0.9. Opening it for writing adds the columns."""
+    columns = {row[1] for row in memory.store.con.execute("PRAGMA table_info(items)")}
+    return not {"key", "version"} <= columns
+
+
+def _check_vectors_on_use(memory):
+    """Compare vector sizes when the first text is embedded, not when the memory is opened.
+
+    Commands that need no vectors, such as handoff, keep working on a memory of another embedder.
+    """
+    embed, checked = memory.embed, []
+
+    def embed_checked(text):
+        vector = embed(text)
+        if not checked:
+            memory.store.check_vector_size(len(vector))
+            checked.append(True)
+        return vector
+
+    memory.embed = embed_checked
+
+
 def _advocate_gate(m, t, action_text, label="next action"):
     """Auto devil's-advocate: challenge a consequential action before it lands.
     Non-blocking — surfaces STOP/RECONSIDER/CAUTION so the human sees it. Implements
@@ -78,6 +122,14 @@ def _db(a):
     return resolve_memory_db(a.db)["path"]
 
 def main(argv=None):
+    try:
+        return _main(argv)
+    except VectorMismatch as exc:
+        print("COS_MEMORY_HOLD: %s" % exc)
+        return 2
+
+
+def _main(argv=None):
     # Windows consoles default to cp1252 and crash on Cyrillic/emoji memory output; force UTF-8.
     for _stream in (sys.stdout, sys.stderr):
         try:
@@ -165,6 +217,8 @@ def main(argv=None):
     lg.add_argument("--path", default="fleet_ledger.db"); lg.add_argument("--host", default="127.0.0.1"); lg.add_argument("--port", type=int, default=8090)
     lg.add_argument("--secret", default=os.environ.get("COS_LEDGER_SECRET","")); lg.add_argument("--sub", default="agent"); lg.add_argument("--scope", default="read", choices=["read","write"])
     lg.add_argument("--url", default=None); lg.add_argument("--token", default=None); lg.add_argument("--limit", type=int, default=100)
+    rb = s.add_parser("reembed", help="Copy the memory with vectors of the selected embedder; the original stays as it is")
+    rb.add_argument("--out", required=True, help="the new database file")
     sw = s.add_parser("setup", help="Guided onboarding wizard — sets up memory, frontiers, twin, agents, dashboard")
     sw.add_argument("--quick", action="store_true", help="accept all recommended defaults (non-interactive)")
     sw.add_argument("--dashboard-only", action="store_true", help="just (re)generate the ORCA dashboard")
@@ -237,6 +291,8 @@ def main(argv=None):
     if mode not in {"", "hash", "hashing", "offline", "local", "fast", "fastembed"}:
         print("COS_EMBEDDER_POLICY_HOLD: UNSUPPORTED_EMBEDDER_MODE")
         return 2
+    if a.cmd == "reembed":
+        return _reembed(_db(a), a.out, mode)
     try:
         db = _db(a)
         import_preview = a.cmd == "import" and a.dry_run
@@ -245,14 +301,21 @@ def main(argv=None):
             # A preview may need an empty store for extraction deduplication;
             # keep it entirely in memory and leave the chosen target untouched.
             db, read_only = ":memory:", False
-        embedder = HashingEmbedder()
-        if mode in {"fast", "fastembed"} and not import_preview:
-            try:
-                from .embedders import FastEmbedEmbedder
-                embedder = FastEmbedEmbedder()
-            except Exception:
-                pass  # Retain the legacy local fallback after an explicit opt-in.
+        if read_only and db != ":memory:" and not os.path.exists(db):
+            print("COS_MEMORY_HOLD: MEMORY_DB_NOT_FOUND %s; cos setup creates one" % db)
+            return 2
+        try:
+            embedder = _embedder("" if import_preview else mode)
+        except Exception as exc:
+            # Retain the legacy local fallback after an explicit opt-in.
+            print("[continuityos] FastEmbed is not available (%s); using the built-in embedder"
+                  % type(exc).__name__, file=sys.stderr)
+            embedder = HashingEmbedder()
         m = Memory(db, embedder=embedder, read_only=read_only)
+        if read_only and not import_preview and _lacks_columns(m):
+            m.store.con.close()
+            m = Memory(db, embedder=embedder)
+        _check_vectors_on_use(m)
     except Exception as exc:
         print("COS_MEMORY_HOLD: MEMORY_OPEN_FAILED (%s)" % type(exc).__name__)
         return 2
@@ -450,6 +513,7 @@ def main(argv=None):
                 print(fd.render(fd.digest()))
         elif a.cmd == "ledger":
             from . import ledger_server as _ls
+            a.path = os.path.abspath(os.path.expanduser(a.path))
             if a.ledger_cmd == "token":
                 print(_ls.mint_token(a.secret, a.sub, a.scope))
             elif a.ledger_cmd == "serve":

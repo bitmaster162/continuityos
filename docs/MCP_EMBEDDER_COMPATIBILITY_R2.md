@@ -93,3 +93,9 @@ The prior Opus REVISE supports the findings; it is not approval of this correcti
 Independent review and a new official wheel/CI remain required. No push, PR edit,
 merge, deployment, runtime switch, real-user-data access, model download or trading
 is part of this local work.
+
+## Update for 0.10.4
+
+`cos` and the HTTP API apply the same dimension barrier: `cos` right before it embeds the first text, the
+API when it starts. `cos reembed --out <file>` writes a converted copy of a memory and never changes the
+original. The Python API still leaves the choice of embedder to its caller.

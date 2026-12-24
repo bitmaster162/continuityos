@@ -32,7 +32,7 @@ cannot see, such as a missing Python or a timeout.
 Keep the `-I`. Without it `python -m` looks for modules in the project folder first, so a `json.py`
 that an agent writes there would run instead of the gate. If you added the hook earlier, update the
 line in your settings. `-I` also ignores packages from `pip install --user`: install into the Python
-or virtual environment that the hook starts.
+or virtual environment that the hook starts, or use `-P` instead of `-I` (Python 3.11 or later).
 
 For tool names matched by this hook, Claude Code invokes ContinuityOS before execution and consumes
 the returned host permission decision:
@@ -45,6 +45,8 @@ the returned host permission decision:
 
 Earlier versions answered ALLOW and WARN with `allow`, which skipped the prompt of Claude Code. For an
 unattended run that needs this, set `CONTINUITYOS_HOOK_AUTO_APPROVE=1` in the environment of that run.
+It changes nothing for actions that the policy asks about: allow those under `effect_decision` in
+`~/.continuityos/policy.json`, for example `{"effect_decision": {"DYNAMIC_CODE": "ALLOW"}}` for project code.
 
 Every matched hook decision is appended to a tamper-evident hash-chain ledger
 (`continuity audit` to view/verify).

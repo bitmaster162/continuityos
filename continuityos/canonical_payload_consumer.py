@@ -20,11 +20,12 @@ BINDING_ENV = "CONTINUITYOS_CANONICAL_PAYLOAD_BINDING"
 BINDING_SHA_ENV = "CONTINUITYOS_CANONICAL_PAYLOAD_BINDING_SHA256"
 PASSWORD_ENV = "CONTINUITYOS_CANONICAL_PAYLOAD_PASSWORD"
 
-ORIGIN = "https://archiveos.bitevo.work"
-HOST = "archiveos.bitevo.work"
+# The server and the account are the operator's. They come from the binding file, which
+# the operator pins by SHA-256 next to the password.
+ORIGIN_RE = re.compile(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
+USERNAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 PORT = 443
 AUTH_SCHEME = "Basic"
-USERNAME = "archiveos"
 TIMEOUT_SECONDS = 5
 
 STABLE_SOURCE_ID = "SRC-MEMORY-CANON-CURRENT"
@@ -171,7 +172,6 @@ def _require_binding_contract(binding: Any) -> dict[str, Any]:
         raise ConsumerHold("HOLD_BINDING_SCHEMA", "binding must be a JSON object")
     required = {
         "schema": BINDING_SCHEMA,
-        "origin": ORIGIN,
         "stable_source_id": STABLE_SOURCE_ID,
         "role": ROLE,
         "resolution_disposition": DISPOSITION,
@@ -188,8 +188,14 @@ def _require_binding_contract(binding: Any) -> dict[str, Any]:
     for key, expected in required.items():
         if binding.get(key) != expected:
             raise ConsumerHold("HOLD_BINDING_IDENTITY_MISMATCH", f"binding field mismatch: {key}")
+    if not ORIGIN_RE.fullmatch(str(binding.get("origin"))):
+        raise ConsumerHold("HOLD_BINDING_IDENTITY_MISMATCH", "binding origin is not a plain https host")
     auth = binding.get("auth")
-    if not isinstance(auth, dict) or auth.get("scheme") != AUTH_SCHEME or auth.get("username") != USERNAME:
+    if (
+        not isinstance(auth, dict)
+        or auth.get("scheme") != AUTH_SCHEME
+        or not USERNAME_RE.fullmatch(str(auth.get("username") or ""))
+    ):
         raise ConsumerHold("HOLD_BINDING_IDENTITY_MISMATCH", "binding auth identity mismatch")
     tokens = binding.get("cache_control_required_tokens")
     if not isinstance(tokens, list) or {str(v).lower() for v in tokens} != CACHE_CONTROL_TOKENS:
@@ -286,7 +292,8 @@ class CanonicalPayloadConsumer:
         self._connection_factory = connection_factory
 
     def _authorization(self) -> str:
-        token = base64.b64encode(f"{USERNAME}:{self.config.password}".encode("utf-8")).decode("ascii")
+        username = self.config.binding["auth"]["username"]
+        token = base64.b64encode(f"{username}:{self.config.password}".encode("utf-8")).decode("ascii")
         return f"Basic {token}"
 
     def _get_json(
@@ -308,7 +315,8 @@ class CanonicalPayloadConsumer:
         connection = None
         try:
             context = ssl.create_default_context()
-            connection = self._connection_factory(HOST, PORT, timeout=TIMEOUT_SECONDS, context=context)
+            host = self.config.binding["origin"].removeprefix("https://")
+            connection = self._connection_factory(host, PORT, timeout=TIMEOUT_SECONDS, context=context)
             connection.request("GET", path, headers=headers)
             response = connection.getresponse()
             status = int(response.status)

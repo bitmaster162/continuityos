@@ -1,4 +1,25 @@
-## Unreleased — Gate and local surface hardening (2026-12-24)
+## [0.10.4] — 2026-12-24
+
+Upgrade steps and an overview of everything since 0.10.3 are in
+[RELEASE_NOTES_0.10.4.md](RELEASE_NOTES_0.10.4.md).
+
+### Upgrade from 0.10.3 (2026-12-24)
+
+- `preflight_action` over MCP failed on every ledger that the hook, the CLI or 0.10.3 had written, because no
+  anti-rollback witness covered it. The advice works there again; `preflight_exec` and `execute_preflight`
+  stay on hold until the owner runs `python -m continuityos.gate.witness_migrate`. The migration now accepts
+  a ledger without a broker registry and with executions of 0.10.3, and takes `~/.continuityos` by default.
+  The advice also works when that folder is a link.
+- `cos` and the HTTP API refuse to add or compare vectors of another size, as the MCP server did already.
+  `cos reembed --out <file>` writes a converted copy of the memory and leaves the original as it is.
+- `cos ledger` accepts its default path and relative paths again.
+- `cos connect` writes the Python of the active virtual environment and the FastEmbed choice, keeps other
+  variables of the entry, and starts the server for its check without the variables of the shell.
+- `continuity-canon` takes the server and the account from its binding file.
+- `cos recall`, `cos handoff` and other reading commands open a memory from before 0.9 and say so when there
+  is no memory. `cos boot` still needs one of them to run first on such an old memory.
+
+### Gate and local surface hardening (2026-12-24)
 
 Gate:
 
@@ -37,7 +58,7 @@ Memory and local servers:
 - Docker Compose requires `CONTINUITYOS_TOKEN`; without it the container could never start. Add a
   `.dockerignore` that keeps the token, the database and the Git history out of the image.
 
-## Unreleased — Continuity trust repair (2026-11-28)
+### Continuity trust repair (2026-11-28)
 
 - Keep token/context budgeting local unless provider disclosure is explicitly requested.
 - Preserve message authorship, timestamps and exact spans during extraction; emit unreviewed candidates without invented confidence and deduplicate by exact source binding.

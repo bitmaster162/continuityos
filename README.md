@@ -25,7 +25,7 @@ Requires Python 3.10+. The core package is stdlib-only. The default `HashingEmbe
 For an exact install of the current release:
 
 ```bash
-pip install continuityos==0.10.3
+pip install continuityos==0.10.4
 ```
 
 ### 2. Run the canonical onboarding
@@ -127,7 +127,7 @@ cos namespaces
 Exact semantic-key lookup is also available:
 
 ```bash
-cos remember "Current release is 0.10.3" -n facts -K current-release
+cos remember "Current release is 0.10.4" -n facts -K current-release
 cos find facts current-release
 ```
 
@@ -572,8 +572,8 @@ The bridge is shadow-only, reads SQLite immutably, rejects a non-empty WAL, fail
 
 ## Status
 
-Current package release: **v0.10.3**.
+Current package release: **v0.10.4**. The [release notes](RELEASE_NOTES_0.10.4.md) list the upgrade steps from 0.10.3.
 
-The [continuity trust repair](docs/CONTINUITY_TRUST_REPAIR_20261128.md) records the unreleased candidate and validation scope. The [Person Twin acceptance matrix](docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
+The [continuity trust repair](docs/CONTINUITY_TRUST_REPAIR_20261128.md) records what changed in the memory core and how it was validated. The [Person Twin acceptance matrix](docs/PERSON_TWIN_ACCEPTANCE_MATRIX_20261128.md) separates implemented contracts from production admission. [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md) is historical evidence for its stated baseline; inspect the exact candidate's [CI runs](https://github.com/bitmaster162/continuityos/actions/workflows/ci.yml) for repository validation.
 
 Release/package publication and repository deployment are separate operations. Installing ContinuityOS does not deploy an agent, mutate external canonical state, enable trading, access a wallet, or grant capital permission.

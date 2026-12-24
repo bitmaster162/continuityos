@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import threading
 import uuid
+from pathlib import Path
 
 from continuityos.persistent_governance_store import require_persistent_governance_store_path
 
@@ -132,6 +133,37 @@ def _read_nofollow(path, limit):
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def predates_witness(ledger_path, registry_path, witness_path):
+    """True for a ledger that no witness ever covered.
+
+    The hook, the CLI and every release up to 0.10.3 write such ledgers. A folder
+    behind a link belongs here from the start, because a witness refuses it. Any trace
+    of a broker registry, a witness or its state_id means that state was lost, and
+    the answer is False.
+    """
+    if any(os.path.lexists(path) for path in (registry_path, witness_path)):
+        return False
+    if not os.path.isfile(ledger_path):
+        try:
+            _assert_no_reparse_chain(os.path.dirname(ledger_path))
+        except WitnessError:
+            return True
+        return False
+    try:
+        con = sqlite3.connect(
+            Path(os.path.abspath(ledger_path)).as_uri() + "?mode=ro", uri=True, timeout=30
+        )
+        try:
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+    return "events" in tables and "governance_metadata" not in tables
 
 
 def _document(state_id, event_count, event_hash):
@@ -572,6 +604,12 @@ class WitnessAuthority:
                 self.bootstrap_recovery = True
                 return doc
             if not witness_exists:
+                if predates_witness(self.ledger_path, self.registry_path, self.path):
+                    raise WitnessError(
+                        "this ledger was written without an anti-rollback witness; the owner "
+                        "enables broker execution once with "
+                        "python -m continuityos.gate.witness_migrate"
+                    )
                 raise WitnessError(
                     "external anti-rollback witness is missing for existing governance state"
                 )

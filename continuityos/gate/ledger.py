@@ -314,8 +314,12 @@ class Ledger:
                     raise ValueError("no started_hash requires exit_code None")
         return data
 
-    def validate_execution_lifecycle(self) -> None:
-        """Validate every attempt row and reject every orphan lifecycle event."""
+    def validate_execution_lifecycle(self, *, allow_unclaimed: bool = False) -> None:
+        """Validate every attempt row and reject every orphan lifecycle event.
+
+        Releases up to 0.10.3 executed without claiming the preflight first.
+        ``allow_unclaimed`` accepts the events of such executions.
+        """
         references = {
             "attempt_claimed": [],
             "execution_started": [],
@@ -354,6 +358,7 @@ class Ledger:
             if data.get("terminal_hash") is not None:
                 references[data["terminal_kind"]].append(data["terminal_hash"])
 
+        claimed = set()  # "attempt_claimed" is the first kind, so this is complete before it is used
         for kind, hashes in references.items():
             if len(hashes) != len(set(hashes)):
                 raise ValueError(f"duplicate {kind} lifecycle mapping")
@@ -374,6 +379,10 @@ class Ledger:
                     ) from exc
                 if not isinstance(payload, dict):
                     raise ValueError(f"malformed {kind} lifecycle event payload")
+                if kind == "attempt_claimed":
+                    claimed.add(payload.get("preflight_hash"))
+                elif allow_unclaimed and payload.get("preflight_hash") not in claimed:
+                    continue
                 actual.append(event_hash)
             if len(actual) != len(set(actual)) or set(actual) != set(hashes):
                 raise ValueError(

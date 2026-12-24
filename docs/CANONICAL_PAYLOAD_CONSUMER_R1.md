@@ -1,6 +1,6 @@
 # Canonical Payload Consumer R1
 
-`continuity-canon` is a default-disabled, fail-closed, read-only ContinuityOS consumer for the frozen Central Memory canonical payload API at `https://archiveos.bitevo.work`.
+`continuity-canon` is a default-disabled, fail-closed, read-only ContinuityOS consumer for the frozen Central Memory canonical payload API. The binding file names the server.
 
 ## Effect boundary
 
@@ -21,7 +21,7 @@ CONTINUITYOS_CANONICAL_PAYLOAD_PASSWORD=<runtime-only basic-auth password>
 
 The password is never persisted or logged. The binding file must be an existing canonical absolute file path, must not be a symlink, and must match the supplied SHA-256 before any network request is attempted.
 
-Binding schema: `CONTINUITYOS_CANONICAL_PAYLOAD_BINDING_V1`. The binding freezes origin/auth identity plus the expected Central Memory source, role, disposition, currentness, digests, counts, project status counts, and `private,no-store` cache-control contract.
+Binding schema: `CONTINUITYOS_CANONICAL_PAYLOAD_BINDING_V1`. It names the server (`"origin": "https://memory.example"`, a plain host on port 443) and the account (`"auth": {"scheme": "Basic", "username": "reader"}`), and freezes the expected Central Memory source, role, disposition, currentness, digests, counts, project status counts, and `private,no-store` cache-control contract.
 
 ## Commands
 
@@ -65,6 +65,6 @@ Decision IDs must match `^D[0-9]{3}$`; project IDs must match `^[a-z0-9][a-z0-9-
 
 ## Transport hardening
 
-The implementation is stdlib-only and uses `http.client.HTTPSConnection` plus `ssl.create_default_context()`. Host/port are fixed to `archiveos.bitevo.work:443`; redirects are denied; retries are zero; only identity content encoding is accepted; response byte ceilings are enforced; duplicate JSON keys and non-finite constants are rejected. Payload/data responses require both `private` and `no-store` cache-control tokens.
+The implementation is stdlib-only and uses `http.client.HTTPSConnection` plus `ssl.create_default_context()`. Host and account come only from the pinned binding file and the port is always 443; redirects are denied; retries are zero; only identity content encoding is accepted; response byte ceilings are enforced; duplicate JSON keys and non-finite constants are rejected. Payload/data responses require both `private` and `no-store` cache-control tokens.
 
 A remote 503 remains a HOLD and does not trigger fallback or a new effect-generating attempt.

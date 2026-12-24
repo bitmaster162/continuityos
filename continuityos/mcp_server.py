@@ -19,8 +19,10 @@ from .continuity import Continuity, remember_from_agent, require_agent_overwrite
 from .twin import Twin
 from .control import ControlPlane
 from .db import resolve_memory_db
+from .store import VectorMismatch
 from .gate import ActionSpec as _AS, preflight as _preflight, Ledger as _Ledger
 from .gate.broker import GateBroker as _GateBroker
+from .gate.witness import predates_witness as _predates_witness
 from .gate.policy import discover_policy as _discover_policy, load_policy as _load_policy
 from . import __version__
 
@@ -176,31 +178,8 @@ class Server:
                 raise ValueError("EMBEDDER_PROBE_FAILED") from exc
             if not isinstance(probe, (list, tuple)) or not probe:
                 raise ValueError("EMBEDDER_PROBE_INVALID")
-            selected_dimension = len(probe)
-            # All non-NULL vectors, across namespaces; no text or BLOB payload reads.
-            cursor = self.m.store.con.execute(
-                "SELECT MIN(length(vec)), MAX(length(vec)), "
-                "COALESCE(SUM(CASE WHEN typeof(vec) <> 'blob' "
-                "OR length(vec) = 0 OR length(vec) % 4 <> 0 "
-                "THEN 1 ELSE 0 END), 0) FROM items WHERE vec IS NOT NULL"
-            )
-            try:
-                minimum_bytes, maximum_bytes, malformed = cursor.fetchone()
-            finally:
-                cursor.close()
-            if malformed:
-                raise ValueError("EMBEDDER_VECTOR_DATA_INVALID: non-empty float32 BLOB required")
-            if minimum_bytes is not None and (
-                minimum_bytes != maximum_bytes or minimum_bytes != selected_dimension * 4
-            ):
-                stored = str(minimum_bytes // 4)
-                if minimum_bytes != maximum_bytes:
-                    stored += ".." + str(maximum_bytes // 4) + " (mixed)"
-                raise ValueError(
-                    f"EMBEDDER_DIMENSION_MISMATCH store={stored} selected={selected_dimension}; "
-                    "set CONTINUITYOS_EMBEDDER to the original compatible backend; "
-                    "restore or re-embed separately, never mix vector spaces"
-                )
+            # All non-NULL vectors, across namespaces.
+            self.m.store.check_vector_size(len(probe))
         except BaseException:
             # A failed startup must not leave its opened Memory connection alive.
             self.m.store.con.close()
@@ -236,6 +215,7 @@ class Server:
             "custody_path": r15_custody_path,
         }
         supplied = {key for key, value in r15_values.items() if value}
+        self._default_witness = not (governance_witness_path or supplied)
         if supplied:
             missing = sorted(set(r15_values) - supplied)
             if missing:
@@ -336,7 +316,10 @@ class Server:
             # Compatibility for bounded unit adapters that replace the legacy
             # ledger factory. A normally constructed product server always uses
             # its product-owned witness authority here.
-            if _Ledger is not _PRODUCT_LEDGER:
+            if _Ledger is not _PRODUCT_LEDGER or self._ledger_predates_witness():
+                # This advice grants nothing, so a ledger of the hook, the CLI or an
+                # older release takes it as before. Broker execution stays on hold
+                # until the owner puts that ledger under a witness.
                 ledger_context = _Ledger(
                     os.path.expanduser("~/.continuityos/ledger.db")
                 )
@@ -487,6 +470,11 @@ class Server:
             ):
                 raise ValueError("paths must be a bounded array of strings")
 
+    def _ledger_predates_witness(self):
+        """Never true with an explicit witness or R15 runtime: those must hold."""
+        paths = getattr(self, "_governance_paths", None)
+        return bool(paths) and self._default_witness and _predates_witness(**paths)
+
     def _gate_broker(self):
         if getattr(self, "_broker", None) is None:
             paths = getattr(self, "_governance_paths", None)
@@ -531,15 +519,19 @@ def main():
                     help="Explicit OWNER opt-in; requires capability SHA-256 supplied in environment")
     a = ap.parse_args()
     owner_hash = os.environ.get("CONTINUITYOS_OWNER_FORGET_SHA256", "") if a.enable_owner_forget else ""
-    srv = Server(
-        a.db, a.policy,
-        governance_witness_path=a.governance_witness,
-        r15_controller_profile_path=a.r15_controller_profile,
-        r15_controller_profile_sha256=a.r15_controller_profile_sha256,
-        r15_custody_path=a.r15_custody,
-        allow_owner_forget=a.enable_owner_forget,
-        owner_capability_sha256=owner_hash,
-    )
+    try:
+        srv = Server(
+            a.db, a.policy,
+            governance_witness_path=a.governance_witness,
+            r15_controller_profile_path=a.r15_controller_profile,
+            r15_controller_profile_sha256=a.r15_controller_profile_sha256,
+            r15_custody_path=a.r15_custody,
+            allow_owner_forget=a.enable_owner_forget,
+            owner_capability_sha256=owner_hash,
+        )
+    except VectorMismatch as exc:
+        # One line for the client's log. It goes to stderr: stdout belongs to the protocol.
+        raise SystemExit(f"COS_MEMORY_HOLD: {exc}") from None
     # Read at most one bounded JSON-RPC frame and drain oversized lines.
     while True:
         line = sys.stdin.readline(MAX_STDIN_LINE_CHARS + 1)

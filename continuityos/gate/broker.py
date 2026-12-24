@@ -27,6 +27,14 @@ _ENV_ALLOWLIST = (
     "TEMP", "TMP", "USERPROFILE", "WINDIR",
 )
 
+REGISTRY_TABLE = (
+    "CREATE TABLE IF NOT EXISTS broker_requests("
+    "request_key TEXT PRIMARY KEY, "
+    "action_sha256 TEXT NOT NULL, "
+    "preflight_hash TEXT NOT NULL UNIQUE, "
+    "created_ts REAL NOT NULL)"
+)
+
 # contextlib redirects process-global sys.stdout/sys.stderr. Broker instances
 # therefore share this lock even though their request/registry locks are local.
 _STDIO_REDIRECT_LOCK = threading.RLock()
@@ -65,13 +73,7 @@ class GateBroker:
         with sqlite3.connect(self.registry_path, timeout=30) as con:
             con.execute("PRAGMA busy_timeout=30000")
             con.execute("PRAGMA synchronous=FULL")
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS broker_requests("
-                "request_key TEXT PRIMARY KEY, "
-                "action_sha256 TEXT NOT NULL, "
-                "preflight_hash TEXT NOT NULL UNIQUE, "
-                "created_ts REAL NOT NULL)"
-            )
+            con.execute(REGISTRY_TABLE)
             if self.witness is not None:
                 doc = self.witness.read()
                 con.execute("""CREATE TABLE IF NOT EXISTS governance_metadata(
