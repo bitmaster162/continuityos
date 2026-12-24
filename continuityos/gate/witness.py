@@ -138,13 +138,18 @@ def _read_nofollow(path, limit):
 def predates_witness(ledger_path, registry_path, witness_path):
     """True for a ledger that no witness ever covered.
 
-    The hook, the CLI and every release up to 0.10.3 write such ledgers. Any trace
+    The hook, the CLI and every release up to 0.10.3 write such ledgers. A folder
+    behind a link belongs here from the start, because a witness refuses it. Any trace
     of a broker registry, a witness or its state_id means that state was lost, and
     the answer is False.
     """
-    if not os.path.isfile(ledger_path) or any(
-        os.path.lexists(path) for path in (registry_path, witness_path)
-    ):
+    if any(os.path.lexists(path) for path in (registry_path, witness_path)):
+        return False
+    if not os.path.isfile(ledger_path):
+        try:
+            _assert_no_reparse_chain(os.path.dirname(ledger_path))
+        except WitnessError:
+            return True
         return False
     try:
         con = sqlite3.connect(

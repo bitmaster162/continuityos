@@ -150,6 +150,20 @@ def _open_registry(path, ledger):
     return con
 
 
+def _finished(authority):
+    """The state of a migration that is already complete and in use, otherwise None."""
+    paths = (authority.path, authority.ledger_path, authority.registry_path)
+    if not all(os.path.isfile(path) for path in paths):
+        return None
+    with authority.locked(), Ledger(authority.ledger_path) as ledger, contextlib.closing(
+        sqlite3.connect(authority.registry_path, timeout=30)
+    ) as registry:
+        if ledger.state_id() is None or _metadata(registry) != ledger.state_id():
+            return None
+        doc, frontier = authority.validate_ledger(ledger)
+        return {"state_id": doc["state_id"], "witness_path": authority.path, **frontier}
+
+
 def _require_exact_witness_frontier(authority, ledger):
     doc = authority.read()
     frontier = ledger.frontier()
@@ -170,6 +184,9 @@ def migrate(ledger_path, registry_path, witness_path):
     witness_path = authority.path
     if not os.path.isfile(ledger_path):
         raise WitnessError("offline migration requires an existing ledger")
+    finished = _finished(authority)
+    if finished is not None:
+        return finished
 
     with authority.locked(), _verified_ledger(ledger_path) as ledger, _open_registry(
         registry_path, ledger

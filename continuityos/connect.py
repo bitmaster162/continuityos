@@ -13,6 +13,7 @@ import sys
 import tempfile
 from typing import Any, Mapping, Sequence
 
+from .current_entrypoints import EMBEDDER_ENV, _FAST_EMBEDDER_MODES
 from .db import resolve_memory_db
 
 SCHEMA = "continuityos.product_connect/v1"
@@ -106,10 +107,23 @@ def _python() -> str:
 
 
 def _server(db_path: str) -> dict[str, Any]:
-    return {
+    server: dict[str, Any] = {
         "command": _python(),
         "args": ["-m", "continuityos.mcp_server", "--db", _canon(db_path)],
     }
+    mode = os.environ.get(EMBEDDER_ENV, "").strip().lower()
+    if mode in _FAST_EMBEDDER_MODES:
+        # The client does not start the server with the variables of this shell.
+        server["env"] = {EMBEDDER_ENV: mode}
+    return server
+
+
+def _same_server(entry: Mapping[str, Any], server: Mapping[str, Any]) -> bool:
+    """Compare what cos connect writes. Other variables of the entry belong to the user."""
+    def managed(value: Mapping[str, Any]) -> tuple[Any, ...]:
+        env = value.get("env")
+        return value.get("command"), value.get("args"), env.get(EMBEDDER_ENV) if isinstance(env, dict) else None
+    return managed(entry) == managed(server)
 
 
 def _read_config(path: Path) -> tuple[dict[str, Any], bool, bytes]:
@@ -130,7 +144,11 @@ def _patch_config(original: Mapping[str, Any], server: Mapping[str, Any]) -> dic
     if not isinstance(section, dict):
         raise ValueError("mcpServers must be a JSON object")
     section = copy.deepcopy(section)
-    section[SERVER_NAME] = copy.deepcopy(dict(server))
+    previous = section.get(SERVER_NAME)
+    env = previous.get("env") if isinstance(previous, dict) else None
+    env = {key: value for key, value in env.items() if key != EMBEDDER_ENV} if isinstance(env, dict) else {}
+    env.update(server.get("env", {}))
+    section[SERVER_NAME] = {**copy.deepcopy(dict(server)), **({"env": env} if env else {})}
     result["mcpServers"] = section
     return result
 
@@ -180,8 +198,8 @@ def _status(client: str, config_path: Path, server: Mapping[str, Any]) -> dict[s
         "config_path": str(config_path),
         "config_exists": exists,
         "configured": configured,
-        "connected": configured and entry == dict(server),
-        "drift": configured and entry != dict(server),
+        "connected": configured and _same_server(entry, server),
+        "drift": configured and not _same_server(entry, server),
         "server": entry if configured else None,
     }
 
@@ -189,11 +207,16 @@ def _status(client: str, config_path: Path, server: Mapping[str, Any]) -> dict[s
 def _verify_mcp(db_path: str, timeout: float = 5.0) -> dict[str, Any]:
     server = _server(db_path)
     command = [server["command"], *server["args"]]
+    own = {EMBEDDER_ENV, "CONTINUITYOS_DB"}
+    env = {**{key: value for key, value in os.environ.items() if key not in own}, **server.get("env", {})}
+    if "env" in server:
+        timeout = max(timeout, 60.0)  # the optional model takes longer to load
     request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     try:
         completed = subprocess.run(
             command,
             input=request + "\n",
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
