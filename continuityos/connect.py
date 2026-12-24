@@ -94,9 +94,20 @@ def _config_path(client: str, override: str | None = None) -> Path | None:
     return None
 
 
+def _python() -> str:
+    """The interpreter that has this package.
+
+    In a virtual environment on Linux and macOS it is a link to the system Python, which
+    does not have the package. The link has to stay a link.
+    """
+    if sys.prefix != sys.base_prefix:
+        return os.path.normcase(os.path.abspath(sys.executable))
+    return _canon(sys.executable)
+
+
 def _server(db_path: str) -> dict[str, Any]:
     return {
-        "command": _canon(sys.executable),
+        "command": _python(),
         "args": ["-m", "continuityos.mcp_server", "--db", _canon(db_path)],
     }
 
@@ -176,7 +187,8 @@ def _status(client: str, config_path: Path, server: Mapping[str, Any]) -> dict[s
 
 
 def _verify_mcp(db_path: str, timeout: float = 5.0) -> dict[str, Any]:
-    command = [sys.executable, "-m", "continuityos.mcp_server", "--db", _canon(db_path)]
+    server = _server(db_path)
+    command = [server["command"], *server["args"]]
     request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     try:
         completed = subprocess.run(

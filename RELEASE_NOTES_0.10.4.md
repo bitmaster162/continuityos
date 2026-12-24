@@ -2,7 +2,7 @@
 
 This release contains everything that reached `master` since 0.10.3 (August 2026). It changes more than
 its number suggests: the gate, the Claude Code hook, the MCP tools and the memory core behave
-differently. Existing databases, ledgers and `policy.json` files are read as they are.
+differently. The memory database, the ledger and `policy.json` of 0.10.3 stay in use.
 
 ## Before you upgrade
 
@@ -13,64 +13,69 @@ differently. Existing databases, ledgers and `policy.json` files are read as the
    { "type": "command", "command": "python -I -m continuityos.gate.claude_hook", "onFailure": "block" }
    ```
 
-   Unattended runs that relied on the automatic approval need `CONTINUITYOS_HOOK_AUTO_APPROVE=1`.
+   `onFailure` needs Claude Code 2.1.295 or later. `-I` cannot see packages from `pip install --user`.
+   Use `-P` instead there, which needs Python 3.11 or later.
 
 2. **Gate.** 0.10.3 allowed every command without a known danger sign. Now only proven reads pass without
    a question. Local changes such as `git commit` and `mkdir`, `git push`, package installs, network
    writes, cloud commands, project code such as `npm test` and unknown programs ask first. `ssh`, changes
    with `kubectl`, `helm` or `terraform` and recognised cloud changes are blocked with `HOLD`.
 
-3. **Memory written with the `fast` extra.** The 0.10.3 MCP server used FastEmbed whenever it was
-   installed. Now every entry point starts with the built-in embedder, and vectors of different sizes are
-   refused instead of compared: `cos recall` stops with `vector dimension mismatch`, and the MCP server
-   does not start. Set `CONTINUITYOS_EMBEDDER=fast` for `cos` and the MCP server where you used FastEmbed.
+   Unattended runs have nobody to ask. Allow the effects they need in `~/.continuityos/policy.json` and set
+   `CONTINUITYOS_HOOK_AUTO_APPROVE=1` for the run. This example allows project code and unknown programs:
 
-   A memory that was filled by both the MCP server and `cos remember` holds two sizes, and the HTTP API
-   always uses the built-in embedder. In both cases rebuild the memory into a new file. The original is
-   not changed:
-
-   ```python
-   from continuityos.embed import HashingEmbedder
-   from continuityos.sovereign_twin_reembed import reembed_memory
-
-   class Local:
-       def __init__(self, embedder):
-           self.embedder = embedder
-
-       def embed(self, text, **_):
-           return self.embedder(text)
-
-   result = reembed_memory("memory.db", "memory.rebuilt.db", client=Local(HashingEmbedder()),
-                           embedding_model="hashing", commit=True)
-   print(result["verification"])
+   ```json
+   { "effect_decision": { "DYNAMIC_CODE": "ALLOW", "UNKNOWN_EXEC": "ALLOW" } }
    ```
 
-   For FastEmbed use `FastEmbedEmbedder()` from `continuityos.embedders` instead. Stop the MCP server and
-   other clients before the rebuild, then use the new file through `--db` or `CONTINUITYOS_DB`. A snapshot
-   of the original and a receipt are written next to it.
+3. **Memory written with FastEmbed.** 0.10.3 used FastEmbed whenever it was installed. Now the built-in
+   embedder is the default, and vectors of different sizes are not mixed: `cos`, the MCP server and the
+   HTTP API stop with `EMBEDDER_DIMENSION_MISMATCH`. Stop the MCP server and other clients and convert the
+   memory once:
+
+   ```bash
+   cos reembed --out ~/.continuityos/memory.new.db
+   ```
+
+   The original is not changed. Use the new file through `--db` or `CONTINUITYOS_DB`. To keep FastEmbed
+   instead, set `CONTINUITYOS_EMBEDDER=fast` for `cos` and the MCP server. The hook, `continuity` and the
+   HTTP API know only the built-in embedder: on a FastEmbed memory with canon or rules the hook denies
+   every call.
 
 4. **MCP tools.** `forget` is no longer offered: deleting is the owner's decision. A canon record sent with
    `remember` is kept as a proposal, and `upsert` and `memory_write_checked` refuse canon. The owner puts a
    rule in force with `cos canon "<rule>"`.
 
 5. **Local HTTP API.** It no longer answers pages of other sites. Without a token it accepts only requests
-   to `localhost`, `127.x.x.x` or `[::1]`. Another host name, a remote bind, browser access and Docker
-   Compose need `CONTINUITYOS_TOKEN`.
+   to `localhost`, `127.x.x.x` or `[::1]`. Another host name, a remote bind and Docker Compose need
+   `CONTINUITYOS_TOKEN`; browser access needs it together with `CONTINUITYOS_ALLOWED_ORIGINS`.
+
+6. **Smaller changes.** Commands that only read, such as `cos handoff`, no longer create an empty memory;
+   without one they stop with exit code 2. `cos import --extract` ties each fact to its export file, so a
+   newer export of the same chats adds its facts again. `Ledger` from Python needs an absolute path.
 
 ## New
 
 - **Gate:** every action gets effect classes derived from its exact arguments. MCP clients can store a
-  preflight (`preflight_exec`) and run exactly that action later (`execute_preflight`).
+  preflight (`preflight_exec`) and run exactly that action later (`execute_preflight`). If the hook or
+  0.10.3 has already written a ledger, stop the clients and run
+  `python -m continuityos.gate.witness_migrate` once to enable the two tools.
 - **Continuity:** `--project` and `--subject` select exact state, closed loops keep their result and proof,
   checkpoints can be `ACTIVE`, `PAUSED` or `DONE`, and `cos handoff --json` returns a complete snapshot
   with a digest.
 - **Import:** `--extract` keeps author, time and exact text spans, and marks results as unreviewed.
-- **Backup:** `cos backup` writes a consistent snapshot of the memory database.
+- **Backup:** `cos backup` writes a snapshot of the memory database. Stop the MCP server first: a database
+  with changes in its write-ahead log is refused.
 - **Privacy:** token and cost estimates stay local unless a call explicitly allows the provider.
-- **Control Center:** `continuityos-control-center serve` shows the local state in the browser, read-only.
 
-The package also contains experimental modules (Sovereign Twin, Company Twin, Person Twin, TPM and
-multi-host approval stores). They are not part of the supported core and grant no execution authority.
+## Fixed
+
+- `cos connect` inside a virtual environment on Linux and macOS wrote the system Python, which does not
+  have the package. Run `cos connect <client> --yes` again if your client could not start the server.
+
+The package also contains experimental modules (Sovereign Twin with its Control Center, Company Twin,
+Person Twin, TPM and multi-host approval stores). They are not part of the supported core and grant no
+execution authority.
 
 `CHANGELOG.md` has the details, `THREAT_MODEL.md` the limits.
 
@@ -78,5 +83,5 @@ multi-host approval stores). They are not part of the supported core and grant n
 
 - The full test suite passes on Linux and Windows. The wheel is also tested on its own.
 - A home folder created by 0.10.3 (memory, ledger, policy) was opened with 0.10.4: recall, canon, handoff,
-  doctor, audit, the hook and the MCP server work. The rebuild above was run on a memory with two vector
-  sizes.
+  doctor, audit, the hook and the MCP server work, including the gate tools. The conversion above was run
+  on memories with one and with two vector sizes.
