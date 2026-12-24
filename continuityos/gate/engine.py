@@ -11,8 +11,10 @@ from .spec import ActionSpec
 from .classifier import (classify, extract_candidate_paths, match_protected,
                          path_within, SEVERITY_RANK)
 from .effects import classify_effects
+from .named_files import match_protected_words
 from .policy import DEFAULT_POLICY, policy_fingerprint
 from .ledger import Ledger
+from .shell_words import shell_readings
 
 _ORDER = ["ALLOW", "DRY_RUN_ONLY", "WARN", "REQUIRE_CONFIRMATION", "HOLD", "DENY"]
 _ERASURE_SIGNAL_IDS = {
@@ -135,6 +137,12 @@ def preflight(spec: ActionSpec, policy: Optional[Dict[str, Any]] = None,
 
     # 3) protected path touch
     protected = match_protected(effective_paths, pol.get("protected_paths", []), spec.cwd)
+    if spec.tool in ("exec", "shell", "git"):
+        for command in assessment_commands:
+            for reading in shell_readings(command):
+                protected += match_protected_words(
+                    reading.words, pol.get("protected_paths", []), spec.cwd, spec.tool)
+        protected = list(dict.fromkeys(protected))
     protected_delete_dry_run = False
     if protected:
         reasons.append("touches protected paths: " + ", ".join(protected))
@@ -281,9 +289,10 @@ def _authoritative_cwd(cwd: str) -> bool:
 def _is_delete(spec: ActionSpec) -> bool:
     if spec.tool == "file.delete":
         return True
+    # "find … -delete" and "truncate -s 0" already count as erasure signals.
     return bool(re.search(
         r"(^|[\s;&|/\"'\\(){}\x60])(rm|del|erase|rmdir|rd|ri|remove-item|unlink|shred|srm|wipe|sdelete(?:64)?)"
-        r"(\s|$)|\bfind\b.*\s-delete\b|\btruncate\b[^\n]*-s\s*0\b",
+        r"(\s|$)",
         spec.command or "",
         re.IGNORECASE,
     ))
@@ -295,7 +304,7 @@ def _can_create_supported_file(spec: ActionSpec, lexical_paths: List[str]) -> bo
     command = spec.command or ""
     if re.search(r"(^|\s)cp(\s|$)", command, re.IGNORECASE):
         if re.search(
-            r"(^|\s)(--recursive|--archive|-[A-Za-z]*[aArR][A-Za-z]*)(\s|$)",
+            r"(^|\s)(--recursive|--archive|-(?=[A-Za-z]*[aArR])[A-Za-z]+)(\s|$)",
             command,
         ):
             return False

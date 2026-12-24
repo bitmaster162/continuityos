@@ -15,7 +15,7 @@ Newline-delimited JSON-RPC over stdin/stdout (MCP stdio transport).
 from __future__ import annotations
 import sys, json, os, argparse, hashlib, hmac, re
 from .memory import Memory
-from .continuity import Continuity
+from .continuity import Continuity, remember_from_agent, require_agent_overwrite
 from .twin import Twin
 from .control import ControlPlane
 from .db import resolve_memory_db
@@ -51,7 +51,7 @@ def _build_windows_r15_monotonic_anchor(**kwargs):
 
 
 TOOLS = [
- {"name":"remember","description":"Store a durable memory. Use for facts about the user, projects, rules, decisions you should recall later.",
+ {"name":"remember","description":"Store a durable memory. Use for facts about the user, projects, rules, decisions you should recall later. The owner alone changes canon: a record sent to namespace canon is kept as a proposal.",
   "inputSchema":{"type":"object","properties":{
      "text":{"type":"string","description":"The memory content."},
      "namespace":{"type":"string","description":"Folder-like bucket: identity|projects|rules|facts|events|notes (or your own).","default":"notes"},
@@ -63,7 +63,7 @@ TOOLS = [
      "k":{"type":"integer","default":5},
      "namespace":{"type":"string","description":"Optional: restrict to one namespace."}},
    "required":["query"]}},
- {"name":"upsert","description":"Create-or-update a memory by semantic KEY (idempotent). If (namespace,key) exists it is superseded (history kept) and replaced; else created. Use for stable values an agent overwrites over time: a config value, a current decision, a user preference.",
+ {"name":"upsert","description":"Create-or-update a memory by semantic KEY (idempotent). Refused for canon. If (namespace,key) exists it is superseded (history kept) and replaced; else created. Use for stable values an agent overwrites over time: a config value, a current decision, a user preference.",
   "inputSchema":{"type":"object","properties":{
      "text":{"type":"string","description":"The new value."},
      "namespace":{"type":"string","default":"facts"},
@@ -108,7 +108,7 @@ TOOLS = [
   "inputSchema":{"type":"object","additionalProperties":False,"properties":{**_CONTEXT_SNAPSHOT_PROPERTIES}}},
  {"name":"memory_pointer","description":"Pass-by-reference: get a lightweight {namespace,key,version} pointer to a memory value instead of its content (A2A courier-tax fix). Dereference with recall/find.",
   "inputSchema":{"type":"object","properties":{"namespace":{"type":"string","default":"facts"},"key":{"type":"string"}},"required":["key"]}},
- {"name":"memory_write_checked","description":"Optimistic-concurrency write by key: succeeds only if current version equals expected_version, else returns a conflict. Prevents lost updates when multiple agents write the same key.",
+ {"name":"memory_write_checked","description":"Optimistic-concurrency write by key (refused for canon): succeeds only if current version equals expected_version, else returns a conflict. Prevents lost updates when multiple agents write the same key.",
   "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"namespace":{"type":"string","default":"facts"},"key":{"type":"string"},"expected_version":{"type":"integer"}},"required":["text","key","expected_version"]}},
  {"name":"devils_advocate","description":"Challenge a claim or proposed action against your own memory + canon BEFORE acting: flags contradictions, superseded facts, missing evidence, canon conflicts, overconfidence, dishonest omissions, irreversible actions. Returns a verdict (STOP/RECONSIDER/PROCEED WITH CAUTION/PROCEED). Call before consequential moves.",
   "inputSchema":{"type":"object","properties":{"claim":{"type":"string"},"action":{"type":"boolean","default":False},"namespace":{"type":"string"}},"required":["claim"]}},
@@ -266,14 +266,17 @@ class Server:
     def call(self, name, args):
         self.turns += 1
         if name == "remember":
-            rid = self.m.remember(args["text"], namespace=args.get("namespace","notes"), tags=args.get("tags"))
-            return f"stored #{rid} in [{args.get('namespace','notes')}]"
+            namespace = args.get("namespace", "notes")
+            rid, stored = remember_from_agent(self.m, args["text"], namespace=namespace, tags=args.get("tags"))
+            return f"stored #{rid} in [{stored}]" + (
+                "" if stored == namespace else ". Not in force: only the owner changes canon, with cos canon.")
         if name == "recall":
             hits = self.m.recall(args["query"], k=int(args.get("k",5)), namespace=args.get("namespace"))
             return json.dumps([h.to_dict() for h in hits], ensure_ascii=False, indent=2)
         if name == "context":
             return self.m.context(args["query"], k=int(args.get("k",6))) or "(no relevant memory)"
         if name == "upsert":
+            require_agent_overwrite(args.get("namespace", "facts"))
             rid = self.m.upsert(args["text"], namespace=args.get("namespace","facts"), key=args["key"], tags=args.get("tags"))
             return f"upserted #{rid} in [{args.get('namespace','facts')}] key={args['key']}"
         if name == "find":
@@ -399,6 +402,7 @@ class Server:
             return json.dumps(ptr, ensure_ascii=False) if ptr else "null"
         if name == "memory_write_checked":
             from .memory import Conflict
+            require_agent_overwrite(args.get("namespace", "facts"))
             try:
                 rid = self.m.write_checked(args["text"], namespace=args.get("namespace", "facts"),
                                            key=args["key"], expected_version=int(args["expected_version"]))

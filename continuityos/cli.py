@@ -330,6 +330,11 @@ def main(argv=None):
             if a.text: print("canon #%d" % c.add_canon(a.text))
             else:
                 for r in c.canon(): print("- "+r["text"])
+                from .continuity import CANON_PROPOSALS
+                from .memory import one_item
+                for r in m.store.all_with_vecs(namespace=CANON_PROPOSALS):
+                    print("proposed by an agent, not in force: [#%d] %s" % (r["id"], one_item(r["text"])),
+                          file=sys.stderr)
         elif a.cmd == "frontier":
             if a.kind and a.item: print("set %s -> %s (#%d)" % (a.kind,a.item,c.set_frontier(a.kind,a.item)))
             else: print(json.dumps(c.frontiers(),ensure_ascii=False,indent=2))

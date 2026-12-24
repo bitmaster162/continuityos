@@ -29,14 +29,15 @@ def _bullets(items: List[str]) -> str:
 def _gather(memory, *, project: Optional[str] = None,
             subject: Optional[str] = None) -> Tuple[List[str], List[str], Dict[str, str]]:
     from .continuity import Continuity
+    from .memory import one_item
     c = Continuity(memory=memory, project=project, subject=subject)
     with memory.store.read_snapshot():
         memory.store.con.execute("SELECT id FROM items LIMIT 1").fetchone()
         observed_at = time.time()
         canon = [r["text"] for r in c.canon(now=observed_at)]
-        rules = [r["text"] for r in c._dump("rules", current_only=True,
-                                             include_global=True, now=observed_at)]
-        frontiers = c.frontiers(now=observed_at)
+        rules = [one_item(r["text"]) for r in c._dump("rules", current_only=True,
+                                                       include_global=True, now=observed_at)]
+        frontiers = {one_item(kind): one_item(text) for kind, text in c.frontiers(now=observed_at).items()}
     return canon, rules, frontiers
 
 

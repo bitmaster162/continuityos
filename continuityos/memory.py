@@ -9,7 +9,7 @@
 meaning. Returns ranked MemoryItem list.
 """
 from __future__ import annotations
-import json, time, math
+import json, math, re, time
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any, Callable
 from .store import Store, unpack_vec
@@ -45,6 +45,15 @@ MECW = {
 
 class Conflict(Exception):
     """Raised by write_checked() on an optimistic-concurrency version mismatch."""
+
+
+def one_item(text: Any) -> str:
+    """Keep a record inside its own list item when it is rendered.
+
+    Agents write most records. A line break in one of them could otherwise start a section
+    or an entry that reads like canon.
+    """
+    return "\n  | ".join(str(text).splitlines())
 
 
 @dataclass
@@ -363,9 +372,11 @@ class Memory:
             state = h.meta.get("review_status", "RECORDED_NOT_VERIFIED")
             if h.meta.get("accepted") is False or h.meta.get("admission_status") == "CANDIDATE":
                 state = "UNREVIEWED_CANDIDATE"
-            annotation = f"mem:{h.id} {h.namespace}; {state}"
-            line = (f"- [{annotation}] {h.text}" if compact
-                    else f"- [{annotation}] {h.text}  ({h.why})")
+            # Agents choose the namespace, and it stands next to the state of the record.
+            namespace = re.sub(r"[^\w.:/-]+", "_", h.namespace)
+            annotation = f"mem:{h.id} {namespace}; {state}"
+            line = (f"- [{annotation}] {one_item(h.text)}" if compact
+                    else f"- [{annotation}] {one_item(h.text)}  ({h.why})")
             if budget is not None:
                 t = self.estimate_tokens(line)
                 if used + t > budget:

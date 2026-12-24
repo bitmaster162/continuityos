@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ._http_reject import drain_rejected_body
+from ._http_reject import LoopbackOnlyMixin, drain_rejected_body
 
 import argparse
 import json
@@ -124,7 +124,7 @@ def _is_loopback_host(host: str) -> bool:
 def _make_handler(fixture: Path):
     data = load_dataset(fixture)
 
-    class Handler(BaseHTTPRequestHandler):
+    class Handler(LoopbackOnlyMixin, BaseHTTPRequestHandler):
         server_version = "ContinuityOSCompanyTwinP2A/1"
 
         def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:

@@ -1,7 +1,7 @@
 """Read-only local Control Center for the Sovereign Twin R21H baseline."""
 from __future__ import annotations
 
-from ._http_reject import drain_rejected_body
+from ._http_reject import LoopbackOnlyMixin, drain_rejected_body
 
 import argparse
 import hashlib
@@ -516,7 +516,7 @@ def _json_bytes(payload: dict) -> bytes:
 
 
 def _make_handler(config: ControlCenterConfig):
-    class ControlCenterHandler(BaseHTTPRequestHandler):
+    class ControlCenterHandler(LoopbackOnlyMixin, BaseHTTPRequestHandler):
         server_version = "ContinuityOS-ControlCenter/1"
 
         def _headers(self, status: int, content_type: str, length: int) -> None:

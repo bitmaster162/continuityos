@@ -44,11 +44,31 @@ the controlled CLI/hook instead of silently reverting to defaults.
 - Intercept arbitrary tools merely because the package or MCP server is installed. `continuity run`
   is a controlled runner; the Claude hook enforces only when installed and matched; MCP
   `preflight_action` is advisory. Direct shell/SDK calls remain outside the boundary.
+- Approve anything on its own in Claude Code. `ALLOW` there means "no objection"; the host's own
+  permission rules still decide. A crash inside the hook denies the call.
 - Catch novel obfuscation guaranteed. It is a deterministic classifier, not an oracle.
   `exec` mode is argv-only and refuses shell operators; `shell` mode runs them but is
   classified more strictly. Prefer `exec`.
 
 The brokered path adds a second, typed effect classification over exact argv. Known external mutation classes and unknown executables escalate independently of shell-risk regexes. This prevents syntactically ordinary commands such as package installs, remote merges, HTTP writes, and infrastructure apply from inheriting a plain `ALLOW`. Arbitrary side effects hidden inside an already admitted program remain outside semantic proof; use narrow capability-owned adapters and mandatory host mediation for stronger guarantees.
+
+A plain `ALLOW` is reserved for proven reads. The program must be a bare name or live in a system
+directory, and a shell string must be one literal command. Options of curl, wget, kubectl, helm and
+`gh api` must be on a list of harmless ones; for git and the other gh commands, the options that write
+a file, run a program or name another host are recognized. Some things stay outside this proof:
+
+- **PATH.** A bare name is resolved by the operating system. Whoever can write to a directory in PATH
+  can answer for `git`. A program planted in the working directory is noticed on Windows, where that
+  directory comes first.
+- **Repository and user configuration.** `git diff` or `curl` still follow `.git/config` and `~/.curlrc`.
+  Both locations are protected paths, but a freshly unpacked untrusted repository brings its own.
+- **What a read carries.** A GET request can hand data over in its URL or headers, and a read shows its
+  output to the agent. Set `NETWORK_READ` to `REQUIRE_CONFIRMATION` in the policy where that matters.
+- **Secrets that Git or the environment holds.** Git prints what the repository has recorded. `git diff`,
+  `git show`, `git log -p` and `git cat-file` can show a committed `.env`: without a path, with
+  `--full-diff`, by an object hash, or in the history of a file that was renamed or deleted since.
+  `echo $NAME` prints an environment variable. Keep secrets out of both.
+- **Time.** Links and wildcards are resolved when the decision is made, not when the command runs.
 
 ## Validation-evidence boundary
 
@@ -88,7 +108,10 @@ Reversibility is a property you design upstream, not a button you press after.
   memory should not drive irreversible actions, and enforcement remains incomplete.
 - **Poisoning.** If an attacker can write to your memory store, they can influence recall.
   Treat write access to the DB as a privileged boundary; the gate reads canon, so canon
-  integrity matters.
+  integrity matters. Agents cannot change canon through MCP, HTTP or the bus: `remember` files
+  such a record under `canon-proposals`, `cos canon` shows it to the owner, and keyed overwrites
+  are refused. `rules` and frontiers stay writable for agents and are exported by `cos rules`,
+  so review them.
 
 ## Privacy
 

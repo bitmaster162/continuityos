@@ -239,7 +239,7 @@ curl -s "localhost:8077/recall?q=license&k=3"
 curl -s -XPOST localhost:8077/remember -d '{"text":"hello","namespace":"notes"}'
 ```
 
-The default bind is local-only (`127.0.0.1`). Browser-origin access is denied by default and wildcard CORS is not emitted. Explicit browser origins require both `CONTINUITYOS_ALLOWED_ORIGINS` and a bearer token. Remote bind is intentionally opt-in and also requires a token:
+The default bind is local-only (`127.0.0.1`). Without a token the API answers only requests addressed to `localhost`, `127.x.x.x` or `[::1]`; a client that uses another name, such as `host.docker.internal` or a tunnel, needs `CONTINUITYOS_TOKEN`. Browser-origin access is denied by default and wildcard CORS is not emitted. Explicit browser origins require both `CONTINUITYOS_ALLOWED_ORIGINS` and a bearer token. Remote bind is intentionally opt-in and also requires a token:
 
 ```bash
 export CONTINUITYOS_ALLOW_REMOTE=1
@@ -254,10 +254,12 @@ curl -H "Authorization: Bearer $CONTINUITYOS_TOKEN" "localhost:8077/health"
 ## Docker
 
 ```bash
+python -c "import secrets; open('.env','a').write('CONTINUITYOS_TOKEN='+secrets.token_urlsafe(32)+'\n')"
 docker compose up -d
+curl -H "Authorization: Bearer <token from .env>" localhost:8077/health
 ```
 
-The compose path exposes the HTTP API on port `8077` and persists memory in `./cos-data`.
+The compose path exposes the HTTP API on `127.0.0.1:8077` and persists memory in `./cos-data`. It needs the token above and does not start without it.
 
 ---
 
@@ -310,7 +312,8 @@ On the brokered execution path, exact argv is also classified into server-derive
 
 ```bash
 continuity run shell -- rm -rf /     # blocked by the controlled path
-continuity run shell -- npm test     # allowed by the controlled path when policy permits
+continuity run shell -- git status   # allowed: a proven read
+continuity run shell -- npm test     # asks first: project code can do anything
 ```
 
 ContinuityBench v0 is a **30-case, hand-labeled regression corpus**, not a security-boundary certification. The current verified run is summarized in [BUILD_GATE_STATUS.md](BUILD_GATE_STATUS.md), and CI fails if the corpus regresses. The bundled MCP adapter supplies its local continuity context; third-party adapters must explicitly provide and validate their own context.
