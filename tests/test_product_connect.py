@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -53,6 +54,56 @@ def test_verification_fails_when_the_written_entry_cannot_start(tmp_path, monkey
     monkeypatch.setattr(connect, "_python", lambda: missing)
     result = connect._verify_mcp(str(tmp_path / "memory.db"))
     assert result["command"][0] == missing and not result["verified"]
+
+
+def test_entry_carries_the_embedder_and_keeps_other_variables(tmp_path, monkeypatch, capsys):
+    config, db = tmp_path / "mcp.json", tmp_path / "memory.db"
+    db.write_bytes(b"")
+    monkeypatch.setattr(connect.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(connect, "_verify_mcp", _pass_verify)
+    command = ["cursor", "--db", str(db), "--config", str(config)]
+
+    def env():
+        return json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["continuityos"].get("env")
+
+    def connected():
+        capsys.readouterr()
+        assert connect.main([*command, "--status", "--json"]) == 0
+        return json.loads(capsys.readouterr().out)["clients"][0]["connected"]
+
+    monkeypatch.delenv("CONTINUITYOS_EMBEDDER", raising=False)
+    assert connect.main([*command, "--yes"]) == 0 and env() is None
+    value = json.loads(config.read_text(encoding="utf-8"))
+    value["mcpServers"]["continuityos"]["env"] = {"HTTPS_PROXY": "http://proxy"}
+    config.write_text(json.dumps(value), encoding="utf-8")
+    assert connected()
+
+    monkeypatch.setenv("CONTINUITYOS_EMBEDDER", "fast")
+    assert not connected()
+    assert connect.main([*command, "--yes"]) == 0
+    assert env() == {"HTTPS_PROXY": "http://proxy", "CONTINUITYOS_EMBEDDER": "fast"} and connected()
+
+    monkeypatch.delenv("CONTINUITYOS_EMBEDDER")
+    assert connect.main([*command, "--yes"]) == 0
+    assert env() == {"HTTPS_PROXY": "http://proxy"}
+
+
+def test_verification_does_not_lend_the_variables_of_this_shell(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(command, **options):
+        seen.update(options["env"])
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    monkeypatch.setattr(connect.subprocess, "run", run)
+    monkeypatch.setenv("CONTINUITYOS_DB", "other.db")
+    monkeypatch.setenv("CONTINUITYOS_EMBEDDER", "hash")
+    connect._verify_mcp(str(tmp_path / "memory.db"))
+    assert "PATH" in {name.upper() for name in seen}
+    assert not {"CONTINUITYOS_DB", "CONTINUITYOS_EMBEDDER"} & set(seen)
+    monkeypatch.setenv("CONTINUITYOS_EMBEDDER", "fast")
+    connect._verify_mcp(str(tmp_path / "memory.db"))
+    assert seen["CONTINUITYOS_EMBEDDER"] == "fast"
 
 
 def test_verification_runs_the_written_entry(tmp_path, monkeypatch):

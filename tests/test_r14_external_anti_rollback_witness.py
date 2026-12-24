@@ -1,6 +1,7 @@
 """R14 external anti-rollback witness acceptance and red-team tests."""
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import os
@@ -420,6 +421,7 @@ def test_offline_migration_refuses_a_lost_registry(tmp_path, monkeypatch, trace)
     else:
         GateBroker(registry_path, ledger_path, witness_path=witness_path)
         os.unlink(witness_path)
+    gc.collect()  # Windows cannot delete a file that a forgotten connection still holds
     os.unlink(registry_path)
     with pytest.raises(WitnessError, match="registry is missing"):
         migrate(ledger_path, registry_path, witness_path)

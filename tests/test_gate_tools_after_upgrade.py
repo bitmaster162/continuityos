@@ -1,7 +1,9 @@
 """The MCP gate tools on a home where the hook, the CLI or 0.10.3 already wrote a ledger."""
 from __future__ import annotations
 
+import gc
 import json
+import os
 import sys
 
 import pytest
@@ -55,13 +57,30 @@ def test_ledger_of_the_hook_keeps_advice_and_holds_execution_until_migrated(star
     assert sorted(path.name for path in start.state.glob("g*.*")) == ["governance.witness.json.lock"]
 
     assert witness_migrate.main([]) == 0
-    assert witness_migrate.main([]) == 0  # a second run confirms the same state
-    assert capsys.readouterr().out.count("migrated state_id=") == 2
-
     assert json.loads(server.call("preflight_exec", request))["decision"] == "ALLOW"
     assert advice(server, tmp_path)["decision"] == "ALLOW"
     with Ledger(ledger_path) as ledger:
         assert ledger.verify() == {"ok": True, "verified": 4}
+        ledger.append("test", {"written": "by the hook"})
+    assert witness_migrate.main([]) == 0  # a later run only confirms the state
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.split()[1] == second.split()[1] and "events=5" in second
+
+
+def test_folder_behind_a_link_keeps_advice(start, tmp_path):
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    try:
+        start.state.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not allow symbolic links")
+    server = start()
+    for _twice in range(2):
+        assert advice(server, tmp_path)["decision"] == "ALLOW"
+    held = json.loads(server.call("preflight_exec", {
+        "request_id": "one", "argv": ["ls"], "cwd": str(tmp_path)}))
+    assert held["state"] == "HELD" and "symlink" in held["reasons"][0]
+    assert os.listdir(real) == ["ledger.db"]
 
 
 @pytest.mark.parametrize("case", ["lost witness", "explicit witness", "registry"])
@@ -69,6 +88,7 @@ def test_other_ledgers_without_a_witness_give_no_advice(start, tmp_path, case):
     options = {}
     if case == "lost witness":
         start()._gate_broker()
+        gc.collect()  # Windows cannot delete a file that a forgotten connection still holds
         for name in ("governance.witness.json", "gate_broker.db"):
             (start.state / name).unlink()
     else:
