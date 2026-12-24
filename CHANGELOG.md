@@ -1,4 +1,9 @@
-## Unreleased — Gate and local surface hardening (2026-12-24)
+## [0.10.4] — 2026-12-24
+
+Upgrade steps and an overview of everything since 0.10.3 are in
+[RELEASE_NOTES_0.10.4.md](RELEASE_NOTES_0.10.4.md).
+
+### Gate and local surface hardening (2026-12-24)
 
 Gate:
 
@@ -37,7 +42,7 @@ Memory and local servers:
 - Docker Compose requires `CONTINUITYOS_TOKEN`; without it the container could never start. Add a
   `.dockerignore` that keeps the token, the database and the Git history out of the image.
 
-## Unreleased — Continuity trust repair (2026-11-28)
+### Continuity trust repair (2026-11-28)
 
 - Keep token/context budgeting local unless provider disclosure is explicitly requested.
 - Preserve message authorship, timestamps and exact spans during extraction; emit unreviewed candidates without invented confidence and deduplicate by exact source binding.
