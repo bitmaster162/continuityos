@@ -1,73 +1,87 @@
 """The MCP gate tools on a home where the hook, the CLI or 0.10.3 already wrote a ledger."""
 from __future__ import annotations
 
-import os
-import subprocess
+import json
 import sys
 
 import pytest
 
+from continuityos.gate import witness_migrate
 from continuityos.gate.broker import GateBroker
 from continuityos.gate.ledger import Ledger
 from continuityos.gate.witness import WitnessError
 from continuityos.mcp_server import Server
-from test_mcp_gate_broker import ROOT, product  # noqa: F401 - pytest fixture
+from continuityos.memory import Memory
 
 
-def test_ledger_of_the_hook_keeps_advice_and_holds_execution_until_migrated(product):  # noqa: F811
-    start, home, _db, policy_path = product
-    state = home / ".continuityos"
-    with Ledger(str(state / "ledger.db")) as ledger:
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Start MCP servers on one home; ``start.state`` is its .continuityos folder."""
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.delenv("CONTINUITYOS_EMBEDDER", raising=False)
+    monkeypatch.setenv("CONTINUITYOS_SILENCE_EMBED_WARN", "1")
+    db, policy = tmp_path / "memory.db", tmp_path / "policy.json"
+    Memory(str(db)).store.con.close()
+    policy.write_text(json.dumps({"effect_decision": {"DYNAMIC_CODE": "ALLOW", "UNKNOWN_EXEC": "ALLOW"}}))
+    servers = []
+
+    def start(**options):
+        servers.append(Server(str(db), str(policy), **options))
+        return servers[-1]
+
+    start.state = tmp_path / ".continuityos"
+    yield start
+    for server in servers:
+        server.m.store.con.close()
+
+
+def advice(server, cwd):
+    return json.loads(server.call("preflight_action", {
+        "tool": "exec", "command": "ls", "args": ["ls"], "paths": [], "cwd": str(cwd)}))
+
+
+def test_ledger_of_the_hook_keeps_advice_and_holds_execution_until_migrated(start, tmp_path, capsys):
+    ledger_path = str(start.state / "ledger.db")
+    with Ledger(ledger_path) as ledger:
         ledger.append("preflight", {"action": {"tool": "shell", "command": "ls"}, "decision": "ALLOW"})
-    advice = {"tool": "exec", "command": "ls", "args": ["ls"], "paths": [], "cwd": str(home)}
-    request = {"request_id": "one", "argv": [sys.executable, "-c", "print(1)"],
-               "cwd": str(policy_path.parent), "paths": []}
-    client = start()
+    request = {"request_id": "one", "argv": [sys.executable, "-c", "print(1)"], "cwd": str(tmp_path)}
+    server = start()
 
-    result, decision = client.call("preflight_action", advice)
-    assert not result.get("isError") and decision["decision"] == "ALLOW"
-    _, held = client.call("preflight_exec", request)
+    assert advice(server, tmp_path)["decision"] == "ALLOW"
+    held = json.loads(server.call("preflight_exec", request))
     assert held["state"] == "HELD"
     assert "python -m continuityos.gate.witness_migrate" in held["reasons"][0]
-    assert sorted(path.name for path in state.glob("g*.*")) == ["governance.witness.json.lock"]
+    assert sorted(path.name for path in start.state.glob("g*.*")) == ["governance.witness.json.lock"]
 
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "PYTHONPATH": str(ROOT)}
-    for _again in range(2):  # a second run confirms the same state
-        done = subprocess.run([sys.executable, "-m", "continuityos.gate.witness_migrate"],
-                              cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60)
-        assert done.returncode == 0, done.stdout + done.stderr
+    assert witness_migrate.main([]) == 0
+    assert witness_migrate.main([]) == 0  # a second run confirms the same state
+    assert capsys.readouterr().out.count("migrated state_id=") == 2
 
-    _, ready = client.call("preflight_exec", request)
-    assert ready["decision"] == "ALLOW"
-    result, decision = client.call("preflight_action", advice)
-    assert not result.get("isError") and decision["decision"] == "ALLOW"
-    with Ledger(str(state / "ledger.db")) as ledger:
+    assert json.loads(server.call("preflight_exec", request))["decision"] == "ALLOW"
+    assert advice(server, tmp_path)["decision"] == "ALLOW"
+    with Ledger(ledger_path) as ledger:
         assert ledger.verify() == {"ok": True, "verified": 4}
 
 
 @pytest.mark.parametrize("case", ["lost witness", "explicit witness", "registry"])
-def test_other_ledgers_without_a_witness_give_no_advice(product, monkeypatch, case):  # noqa: F811
-    _start, home, db, policy_path = product
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    state = home / ".continuityos"
+def test_other_ledgers_without_a_witness_give_no_advice(start, tmp_path, case):
     options = {}
     if case == "lost witness":
-        first = Server(str(db), str(policy_path))
-        first._gate_broker()
-        first.m.store.con.close()
+        start()._gate_broker()
         for name in ("governance.witness.json", "gate_broker.db"):
-            (state / name).unlink()
+            (start.state / name).unlink()
     else:
-        with Ledger(str(state / "ledger.db")) as ledger:
+        with Ledger(str(start.state / "ledger.db")) as ledger:
             ledger.append("test", {})
         if case == "registry":
-            GateBroker(str(state / "gate_broker.db"), str(state / "ledger.db"))
+            GateBroker(str(start.state / "gate_broker.db"), str(start.state / "ledger.db"))
         else:
-            options["governance_witness_path"] = str(policy_path.parent / "outside" / "witness.json")
-    server = Server(str(db), str(policy_path), **options)
-    try:
-        with pytest.raises(WitnessError):
-            server.call("preflight_action", {"command": "ls", "cwd": str(home)})
-    finally:
-        server.m.store.con.close()
+            options["governance_witness_path"] = str(tmp_path / "outside" / "witness.json")
+    with pytest.raises(WitnessError):
+        advice(start(**options), tmp_path)
+
+
+def test_migration_reports_what_it_cannot_accept(start, capsys):
+    assert witness_migrate.main([]) == 2
+    assert "not migrated: offline migration requires an existing ledger" in capsys.readouterr().out
