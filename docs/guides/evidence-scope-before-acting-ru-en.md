@@ -1,0 +1,83 @@
+# ContinuityOS · Сначала уточните, что именно доказано / Establish what the evidence actually covers
+
+## Русский
+
+Это учебная карточка для проверки одного утверждения перед продолжением проекта. Все примеры вымышлены; они не описывают возможности ContinuityOS или другого продукта, не показывают результатов реальных тестов и не дают разрешения на действия.
+
+### Пять вопросов к доказательству
+
+1. Какое именно утверждение проверяем: о каком компоненте, версии и условиях идёт речь?
+2. Когда получено наблюдение? Прошлое наблюдение сохраняет ценность, но не доказывает текущий статус.
+3. Что действительно наблюдалось: текст заявления производителя, первичный результат или независимая повторная проверка?
+4. Совпадает ли область доказательства с утверждением, включая обязательные дополнения и исключения?
+5. Есть ли отдельное текущее разрешение на действие? Совпадение хеша документа подтверждает именно содержимое, а не полномочия автора или исполнителя.
+
+### Один вымышленный пример
+
+В учебной системе версия 2.0 основного модуля проверена на работе без сети вчера. Для расширения X результата нет. Автор документа заявляет о прохождении четырёх примеров; независимый повтор не проводился. Хеш документа совпадает.
+
+Ответьте до сверки: доказана ли работа расширения X? Можно ли считать весь продукт проверенным сегодня? Являются ли четыре примера независимым результатом? Разрешает ли совпавший хеш активировать расширение?
+
+<details>
+<summary>Сверка после первой самостоятельной записи</summary>
+
+- Для основного модуля 2.0 есть историческое наблюдение в заданных условиях; для X доказательство отсутствует.
+- Текущий статус всего продукта неизвестен: вчерашнее наблюдение нельзя переносить на сегодня или другую редакцию.
+- Четыре примера — заявление источника; независимый результат не подтверждён.
+- Хеш не даёт разрешения на активацию. Ничего не выполняйте по одному документу.
+
+</details>
+
+### Карточка решения
+
+Утверждение / компонент / версия: ___  
+Условия и исключения: ___  
+Источник и проверяемый фрагмент: ___  
+Дата и время наблюдения: ___  
+Тип свидетельства: заявление / первичное наблюдение / независимая проверка / неизвестно  
+Какие обязательные свидетельства отсутствуют: ___  
+Разрешение на конкретное действие: ___  
+Вывод в пределах проверенного: подтверждено / неизвестно / противоречие; действие остаётся HOLD до отдельного разрешения.
+
+Не превращайте неизвестное в отрицание: если результат расширения X отсутствует, это не доказанный отказ X. Одна учебная проверка не устанавливает качество продукта или устойчивость обучения.
+
+## English
+
+This is a practice card for checking one claim before continuing a project. All examples are fictional; they do not describe the capabilities of ContinuityOS or any other product, show actual test outcomes or authorize actions.
+
+### Five questions about evidence
+
+1. What precise claim are we checking: which component, version and conditions?
+2. When was the observation made? Historical evidence retains value but does not establish present status.
+3. What was actually observed: a maker's assertion, a primary result or independent reproduction?
+4. Does the evidence's scope match the claim, including required extensions and exceptions?
+5. Is there separate current authority for an action? A matching document digest verifies the content, not the authority of its author or the person acting on it.
+
+### One fictional example
+
+In a practice system, version 2.0 of the core module was checked offline yesterday. There is no result for extension X. The document's author reports four passing examples; no independent reproduction was performed. The document digest matches.
+
+Answer before opening the key: is offline operation of extension X established? Is the whole product verified today? Are the four examples an independent result? Does the matching digest authorize activating the extension?
+
+<details>
+<summary>Check after your first independent record</summary>
+
+- For core module 2.0 there is a historical observation under the stated conditions; evidence for X is absent.
+- The current status of the whole product is unknown: yesterday's observation cannot establish today's status or another edition.
+- Four examples are a claim from the source; independent reproduction is unverified.
+- The digest does not authorize activation. Do not perform an action on the basis of that document alone.
+
+</details>
+
+### Decision card
+
+Claim / component / version: ___  
+Conditions and exceptions: ___  
+Source and checkable passage: ___  
+Observation date and time: ___  
+Evidence type: assertion / primary observation / independent check / unknown  
+Missing required evidence: ___  
+Authority for the specific action: ___  
+Scoped conclusion: supported / unknown / contested; keep action on HOLD until separately authorized.
+
+Do not turn unknown into a negative conclusion: absent evidence for extension X does not establish failure of X. One practice check does not establish product quality or lasting learning.
