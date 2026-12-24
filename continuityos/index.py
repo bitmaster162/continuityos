@@ -31,7 +31,8 @@ def _validate_dimensions(query_vec: List[float], rows: List[dict]) -> int:
     if len(dims) != 1 or dims[0] != qdim:
         raise ValueError(
             f"vector dimension mismatch: query={qdim}, candidates={dims}; "
-            "re-embed memory into one compatible vector space before semantic ranking"
+            "re-embed memory into one compatible vector space before semantic ranking "
+            "(cos reembed)"
         )
     return qdim
 

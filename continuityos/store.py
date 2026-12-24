@@ -22,6 +22,10 @@ def unpack_vec(b: bytes) -> List[float]:
     return list(struct.unpack("<%df" % (len(b) // 4), b))
 
 
+class VectorMismatch(ValueError):
+    """The stored vectors cannot be compared with those of the selected embedder."""
+
+
 class StoreOutcomeUnknown(RuntimeError):
     """The caller must inspect durable state through a fresh connection; no retry."""
 
@@ -101,6 +105,34 @@ class Store:
         except sqlite3.OperationalError:
             self.fts = False  # FTS5 not compiled in -> fall back to LIKE
         c.commit()
+
+    def check_vector_size(self, dimension: int) -> None:
+        """Refuse an embedder whose vectors differ in size from the stored ones.
+
+        Reads lengths only: no text, namespace or vector contents.
+        """
+        cursor = self.con.execute(
+            "SELECT MIN(length(vec)), MAX(length(vec)), "
+            "COALESCE(SUM(CASE WHEN typeof(vec) <> 'blob' "
+            "OR length(vec) = 0 OR length(vec) % 4 <> 0 "
+            "THEN 1 ELSE 0 END), 0) FROM items WHERE vec IS NOT NULL"
+        )
+        try:
+            smallest, largest, malformed = cursor.fetchone()
+        finally:
+            cursor.close()
+        if malformed:
+            raise VectorMismatch("EMBEDDER_VECTOR_DATA_INVALID: non-empty float32 BLOB required")
+        if smallest is None or smallest == largest == dimension * 4:
+            return
+        stored = str(smallest // 4)
+        if smallest != largest:
+            stored += f"..{largest // 4} (mixed)"
+        raise VectorMismatch(
+            f"EMBEDDER_DIMENSION_MISMATCH store={stored} selected={dimension}; "
+            "set CONTINUITYOS_EMBEDDER to the original compatible backend, or make a "
+            "converted copy with cos reembed --out <new file>"
+        )
 
     def _assert_usable(self):
         if self._suspended:
