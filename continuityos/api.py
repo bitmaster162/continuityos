@@ -248,6 +248,7 @@ def run(db: str, host: str = "127.0.0.1", port: int = 8077):
     if origins and not token:
         raise RuntimeError("browser-origin HTTP API access requires CONTINUITYOS_TOKEN")
     mem = Memory(db)
+    mem.store.check_vector_size(len(mem.embed("continuityos: vector size")))
     print(f"ContinuityOS API on http://{host}:{port}")
     ThreadingHTTPServer(
         (host, port), make_handler(mem, token=token, allowed_origins=origins)
