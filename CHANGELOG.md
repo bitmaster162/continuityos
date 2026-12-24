@@ -3,6 +3,18 @@
 Upgrade steps and an overview of everything since 0.10.3 are in
 [RELEASE_NOTES_0.10.4.md](RELEASE_NOTES_0.10.4.md).
 
+### Upgrade from 0.10.3 (2026-12-24)
+
+- `preflight_action` over MCP failed on every ledger that the hook, the CLI or 0.10.3 had written, because no
+  anti-rollback witness covered it. The advice works there again; `preflight_exec` and `execute_preflight`
+  stay on hold until the owner runs `python -m continuityos.gate.witness_migrate`. The migration now accepts
+  a ledger without a broker registry and with executions of 0.10.3, and takes `~/.continuityos` by default.
+- `cos` and the HTTP API refuse to add or compare vectors of another size, as the MCP server did already.
+  `cos reembed --out <file>` writes a converted copy of the memory and leaves the original as it is.
+- `cos ledger` accepts its default path and relative paths again.
+- `cos connect` writes the Python of the active virtual environment and verifies exactly the entry it wrote.
+- Commands that only read open a memory from before 0.9 and say so when there is no memory.
+
 ### Gate and local surface hardening (2026-12-24)
 
 Gate:
