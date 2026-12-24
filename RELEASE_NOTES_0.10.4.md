@@ -13,34 +13,40 @@ differently. The memory database, the ledger and `policy.json` of 0.10.3 stay in
    { "type": "command", "command": "python -I -m continuityos.gate.claude_hook", "onFailure": "block" }
    ```
 
-   `onFailure` needs Claude Code 2.1.295 or later. `-I` cannot see packages from `pip install --user`.
-   Use `-P` instead there, which needs Python 3.11 or later.
+   `python` must be the one that has the package; write its full path if in doubt. `-I` cannot see packages
+   from `pip install --user`: use `-P` there, which needs Python 3.11 or later. `onFailure` needs Claude
+   Code 2.1.295 or later.
 
 2. **Gate.** 0.10.3 allowed every command without a known danger sign. Now only proven reads pass without
    a question. Local changes such as `git commit` and `mkdir`, `git push`, package installs, network
    writes, cloud commands, project code such as `npm test` and unknown programs ask first. `ssh`, changes
    with `kubectl`, `helm` or `terraform` and recognised cloud changes are blocked with `HOLD`.
 
-   Unattended runs have nobody to ask. Allow the effects they need in `~/.continuityos/policy.json` and set
-   `CONTINUITYOS_HOOK_AUTO_APPROVE=1` for the run. This example allows project code and unknown programs:
+   Unattended runs have nobody to ask. Allow what they need in your policy file, which is
+   `~/.continuityos/policy.json` if you have none, and set `CONTINUITYOS_HOOK_AUTO_APPROVE=1` for the run.
+   This example allows local work such as `npm test`, `git commit` and `git pull`. Package installs,
+   `git push`, deletes and shell redirects still ask:
 
    ```json
-   { "effect_decision": { "DYNAMIC_CODE": "ALLOW", "UNKNOWN_EXEC": "ALLOW" } }
+   {
+     "effect_decision": { "LOCAL_MUTATION": "ALLOW", "DYNAMIC_CODE": "ALLOW", "UNKNOWN_EXEC": "ALLOW" },
+     "missing_paths_decision": "ALLOW"
+   }
    ```
 
-3. **Memory written with FastEmbed.** 0.10.3 used FastEmbed whenever it was installed. Now the built-in
-   embedder is the default, and vectors of different sizes are not mixed: `cos`, the MCP server and the
-   HTTP API stop with `EMBEDDER_DIMENSION_MISMATCH`. Stop the MCP server and other clients and convert the
-   memory once:
+3. **Memory written with FastEmbed.** The MCP server of 0.10.3 used FastEmbed whenever it was installed,
+   `cos` did not. Now both start with the built-in embedder, and vectors of different sizes are not mixed:
+   `cos`, the MCP server and the HTTP API stop with `EMBEDDER_DIMENSION_MISMATCH`, and the hook denies every
+   call if such a memory holds canon or rules. Convert the memory once:
 
-   ```bash
-   cos reembed --out ~/.continuityos/memory.new.db
-   ```
+   - Stop the MCP server and other clients, Claude Code included.
+   - Run `cos reembed --out ~/.continuityos/memory.new.db`. The original is not changed.
+   - Move `memory.db` to another folder, together with `memory.db-wal` and `memory.db-shm` if they exist.
+     Then rename `memory.new.db` to `memory.db`. Your clients and the hook find it under the old name.
 
-   The original is not changed. Use the new file through `--db` or `CONTINUITYOS_DB`. To keep FastEmbed
-   instead, set `CONTINUITYOS_EMBEDDER=fast` for `cos` and the MCP server. The hook, `continuity` and the
-   HTTP API know only the built-in embedder: on a FastEmbed memory with canon or rules the hook denies
-   every call.
+   To keep FastEmbed, set `CONTINUITYOS_EMBEDDER=fast` for `cos reembed` and all later `cos` commands, and
+   run `cos connect <client> --yes` again with it: the client entry then carries the variable. The hook,
+   `continuity` and the HTTP API know only the built-in embedder.
 
 4. **MCP tools.** `forget` is no longer offered: deleting is the owner's decision. A canon record sent with
    `remember` is kept as a proposal, and `upsert` and `memory_write_checked` refuse canon. The owner puts a
@@ -65,13 +71,15 @@ differently. The memory database, the ledger and `policy.json` of 0.10.3 stay in
   with a digest.
 - **Import:** `--extract` keeps author, time and exact text spans, and marks results as unreviewed.
 - **Backup:** `cos backup` writes a snapshot of the memory database. Stop the MCP server first: a database
-  with changes in its write-ahead log is refused.
+  with changes in its write-ahead log is refused. A killed server can leave such a log; the next `cos`
+  command that writes clears it.
 - **Privacy:** token and cost estimates stay local unless a call explicitly allows the provider.
 
 ## Fixed
 
 - `cos connect` inside a virtual environment on Linux and macOS wrote the system Python, which does not
   have the package. Run `cos connect <client> --yes` again if your client could not start the server.
+  Variables that you added to the entry stay.
 
 The package also contains experimental modules (Sovereign Twin with its Control Center, Company Twin,
 Person Twin, TPM and multi-host approval stores). They are not part of the supported core and grant no

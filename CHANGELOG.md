@@ -9,11 +9,14 @@ Upgrade steps and an overview of everything since 0.10.3 are in
   anti-rollback witness covered it. The advice works there again; `preflight_exec` and `execute_preflight`
   stay on hold until the owner runs `python -m continuityos.gate.witness_migrate`. The migration now accepts
   a ledger without a broker registry and with executions of 0.10.3, and takes `~/.continuityos` by default.
+  The advice also works when that folder is a link.
 - `cos` and the HTTP API refuse to add or compare vectors of another size, as the MCP server did already.
   `cos reembed --out <file>` writes a converted copy of the memory and leaves the original as it is.
 - `cos ledger` accepts its default path and relative paths again.
-- `cos connect` writes the Python of the active virtual environment and verifies exactly the entry it wrote.
-- Commands that only read open a memory from before 0.9 and say so when there is no memory.
+- `cos connect` writes the Python of the active virtual environment and the FastEmbed choice, keeps other
+  variables of the entry, and starts the server for its check without the variables of the shell.
+- `cos recall`, `cos handoff` and other reading commands open a memory from before 0.9 and say so when there
+  is no memory. `cos boot` still needs one of them to run first on such an old memory.
 
 ### Gate and local surface hardening (2026-12-24)
 

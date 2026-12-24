@@ -160,6 +160,24 @@ def test_reembed_never_overwrites_a_file(tmp_path, capsys):
     assert capsys.readouterr().out.count("COS_REEMBED_HOLD: FileExistsError") == 2
 
 
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_reembed_refuses_the_log_of_an_earlier_file(tmp_path, capsys, suffix):
+    db, copy = tmp_path / "memory.db", tmp_path / "copy.db"
+    fill(db)
+    (tmp_path / ("copy.db" + suffix)).write_bytes(b"left by a killed server")
+    assert cli.main(["--db", str(db), "reembed", "--out", str(copy)]) == 2
+    assert "copy.db" + suffix in capsys.readouterr().out
+    assert not copy.exists()
+
+
+def test_reembed_refuses_a_database_that_is_not_a_memory(tmp_path, capsys):
+    db, copy = tmp_path / "ledger.db", tmp_path / "copy.db"
+    sqlite3.connect(str(db)).execute("CREATE TABLE events(id)").connection.close()
+    assert cli.main(["--db", str(db), "reembed", "--out", str(copy)]) == 2
+    assert "is not a memory" in capsys.readouterr().out
+    assert [path.name for path in tmp_path.iterdir()] == ["ledger.db"]
+
+
 def test_reembed_does_not_replace_a_missing_embedder(tmp_path, monkeypatch, capsys):
     def unavailable():
         raise ImportError("no fastembed here")
