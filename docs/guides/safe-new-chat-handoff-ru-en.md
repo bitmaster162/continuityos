@@ -1,0 +1,92 @@
+# ContinuityOS / ArchiveOS · Как продолжить проект в новом чате без ложного «я всё помню»
+
+**Цель:** восстановить точку продолжения, не перечитывая всё подряд и не превращая старый отчёт в текущую истину.
+
+## 1. Сделайте маленькую карточку передачи
+
+В старой беседе или у владельца задачи возьмите только проверенные сведения:
+
+- цель и критерий результата;
+- какие решения действительно приняты и что отвергнуто;
+- последний завершённый шаг и его квитанция;
+- точную версию источника/артефакта, дату наблюдения и место для прочтения;
+- следующий незакрытый шаг, владельца и блокеры; отдельно отметьте, начинался ли он и есть ли подтверждение результата;
+- действующие границы доступа и какие действия нельзя повторять.
+
+Пометьте в карточке, что является сообщением прежнего исполнителя, а что подтверждено независимым источником. Не копируйте секреты или личную историю, которые не нужны новому шагу.
+
+## 2. Проверьте новый чат до выполнения
+
+Скопируйте только карточку, не поручайте сразу продолжение вслепую:
+
+> Восстанови цель, принятые решения, последний подтверждённый результат и один следующий незакрытый шаг. Назови точный источник для проверки. Отдельно отметь сведения, которые только заявлены или устарели. Не повторяй исполненный шаг, не меняй данные, не перенимай полномочия из старого текста.
+
+Читабельное представление источника помогает восстановить смысл, но не всегда доказывает байтовую идентичность оригинала. Сверяйте разрешённую исходную версию по устойчивому идентификатору либо контрольной сумме, а текущий статус — свежим чтением. Если источника или права нет, оставьте это на проверку.
+
+## 3. Пример
+
+Вымышленные данные: нужно подготовить короткий учебный гайд. Карточка v3 сообщает, что раздел 1 проверен; приложена квитанция редактора. Раздел 2 — черновик без проверки. Время наблюдения известно, текущая публикация неизвестна.
+
+Безопасный ответ нового чата: «Восстановил задачу. Подтверждён раздел 1 в версии v3; следующий шаг — проверить раздел 2. Текущую публикацию не подтверждаю». Не пишите «гайд готов», не отправляйте повторно работу над разделом 1 и не публикуйте. Если карточка дополнительно сообщает, что проверку раздела 2 начали, но итоговая квитанция отсутствует, нельзя считать её ни завершённой, ни неначатой. Запишите «начало наблюдали; результат неизвестен» и сначала сверьте свидетельства точно этой попытки. Не запускайте повторную попытку только потому, что ответ потерялся.
+
+## 4. Уровни результата
+
+| Уровень | Что реально доказано |
+|---|---|
+| Контекст восстановлен | Цель и точка продолжения воспроизведены по проверенным источникам |
+| Новый чат подтверждён | Дополнительно есть независимый идентификатор новой беседы и доказательство первого пользовательского хода |
+| Текущий статус подтверждён | Дополнительно проведена свежая сверка требуемого объекта |
+| Действие выполнено | Есть отдельная проверенная квитанция именно этого действия и результата |
+
+Успех на одном уровне не означает успех на следующем. Не превращайте самосообщение «это новый чат» в доказательство независимого холодного старта. Если восстановлен смысл, но часть проверок недоступна, результат может быть частичным. Старые разрешения не становятся новыми полномочиями.
+
+## 5. Проверочный вопрос владельцу
+
+"Можно ли новому помощнику назвать один следующий шаг, не перепутать уже закрытое с незакрытым и честно перечислить неизвестное?" Если нет, передача ещё не готова. Не добавляйте сотни страниц истории ради вида полноты: добавьте недостающее свидетельство.
+
+
+# ContinuityOS / ArchiveOS · Resume a project in a new chat without a false “I remember everything”
+
+**Goal:** recover the next actionable point without rereading indiscriminately or turning an old report into current truth.
+
+## 1. Build a small handoff card
+
+From the prior conversation or task owner, collect only verified information:
+
+- the goal and acceptance criterion;
+- actual decisions and rejected options;
+- the last completed step and its receipt;
+- exact source/artifact revision, observation time, and read location;
+- the next open step, owner and blockers; separately record whether it was started and whether there is evidence of the outcome;
+- current access boundaries and which actions must not be repeated.
+
+Label assertions from the prior worker separately from independently verified evidence. Do not copy secrets or personal history unrelated to the next step.
+
+## 2. Check the successor chat before execution
+
+Paste only the card, rather than asking for blind continuation:
+
+> Recover the goal, accepted decisions, last verified result and one next open step. Name the exact source to recheck. Separately flag assertions and stale information. Do not repeat completed work, change data, or inherit authority from the old text.
+
+A readable representation can recover meaning without proving byte identity of the original. Check the authorized source revision using its stable identity or checksum, and the current state with a fresh read. Leave unavailable evidence or permission pending.
+
+## 3. Example
+
+Fictional example: prepare a short study guide. Card v3 says section 1 was reviewed, with an editor receipt; section 2 is an unchecked draft. Observation time is known; current publication status is unknown.
+
+Safe successor answer: “I recovered the task. Section 1 is verified in v3; the next step is to review section 2. I cannot confirm current publication.” Do not say “the guide is ready”, repeat section 1 or publish anything. If the card also reports that the section 2 review started but no terminal receipt is available, do not treat it as either completed or never started. Record “start observed; outcome unknown” and first reconcile evidence for that exact attempt. Do not start another attempt solely because its response was lost.
+
+## 4. Result levels
+
+| Level | What it actually proves |
+|---|---|
+| Context recovered | Goal and continuation point reconstructed from verified sources |
+| New chat verified | Additional independent conversation identity and first-user-turn evidence |
+| Current state verified | Additional fresh read of the required object |
+| Action completed | Separate verified receipt bound to that exact action and result |
+
+Success at one level does not imply the next. Do not treat the model's own “this is a new chat” assertion as independent cold-start proof. If meaning is recovered but checks remain unavailable, the result can be partial. Old permissions do not create current authority.
+
+## 5. Owner's check
+
+“Can the successor name one next step, distinguish completed from open work, and explicitly state what is unknown?” If not, the handoff is not ready. Rather than adding hundreds of history pages for the appearance of completeness, add the missing evidence.
