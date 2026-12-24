@@ -41,6 +41,7 @@ Core memory:
   remember | find | recall | namespaces | extract
   default embedder: local HashingEmbedder (no model/network path)
   opt in to FastEmbed: CONTINUITYOS_EMBEDDER=fast
+  reembed --out <file>     copy the memory with vectors of the selected embedder
 
 Continuity:
   canon | frontier | loop | checkpoint | doctor | handoff | close | rules | scan

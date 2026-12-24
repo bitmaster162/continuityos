@@ -66,6 +66,19 @@ def test_tamper_detected():
         assert not check.verify()["ok"]
 
 
+def test_cos_ledger_accepts_the_default_and_a_relative_path(tmp_path, monkeypatch, capsys):
+    from continuityos import cli
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CONTINUITYOS_DB", str(tmp_path / "memory.db"))
+    with Ledger(str(tmp_path / "fleet_ledger.db")) as ledger:
+        ledger.append("gate", {"decision": "DENY"})
+    assert cli.main(["ledger", "verify"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "verified": 1}
+    assert cli.main(["ledger", "export", "--path", os.path.join("sub", "other.db")]) == 0
+    assert json.loads(capsys.readouterr().out) == {"events": []}
+    assert (tmp_path / "sub" / "other.db").is_file()
+
+
 def test_export_contains_self_sufficient_full_hash_chain(tmp_path):
     path = str(tmp_path / "export.db")
     with Ledger(path) as ledger:

@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import sys
+
+import pytest
 
 from continuityos import connect
 from continuityos import current_entrypoints
@@ -28,6 +31,41 @@ def _fail_verify(db_path: str, timeout: float = 5.0):
         "stderr": "synthetic failure",
         "command": ["python", "-m", "continuityos.mcp_server", "--db", db_path],
     }
+
+
+def test_entry_names_the_python_of_a_virtual_environment(tmp_path, monkeypatch):
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(sys.executable)
+    except OSError:
+        pytest.skip("this system does not allow symbolic links")
+    monkeypatch.setattr(sys, "executable", str(link))
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "venv"))
+    assert connect._server("memory.db")["command"] == os.path.normcase(str(link))
+    monkeypatch.setattr(sys, "prefix", "/usr")
+    assert connect._server("memory.db")["command"] == os.path.normcase(os.path.realpath(link))
+
+
+def test_verification_fails_when_the_written_entry_cannot_start(tmp_path, monkeypatch):
+    missing = str(tmp_path / "no-such-python")
+    monkeypatch.setattr(connect, "_python", lambda: missing)
+    result = connect._verify_mcp(str(tmp_path / "memory.db"))
+    assert result["command"][0] == missing and not result["verified"]
+
+
+def test_verification_runs_the_written_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONTINUITYOS_SILENCE_EMBED_WARN", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    root = str(Path(connect.__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", root)
+    db = str(tmp_path / "memory.db")
+    entry = connect._server(db)
+    result = connect._verify_mcp(db, timeout=60)
+    assert result["command"] == [entry["command"], *entry["args"]]
+    assert result["verified"], result
 
 
 def test_dry_run_writes_nothing(tmp_path, capsys):
