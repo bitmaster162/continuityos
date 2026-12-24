@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import ssl
 import pytest
 
 import continuityos.canonical_payload_consumer as c
+
+HOST = "memory.example"
 
 
 def meta(**changes):
@@ -73,8 +76,8 @@ def project_collection(**changes):
 def binding_doc(**changes):
     value = {
         "schema": c.BINDING_SCHEMA,
-        "origin": c.ORIGIN,
-        "auth": {"scheme": c.AUTH_SCHEME, "username": c.USERNAME},
+        "origin": "https://" + HOST,
+        "auth": {"scheme": c.AUTH_SCHEME, "username": "reader"},
         "stable_source_id": c.STABLE_SOURCE_ID,
         "role": c.ROLE,
         "resolution_disposition": c.DISPOSITION,
@@ -124,7 +127,7 @@ class QueueFactory:
         self.requests = []
 
     def __call__(self, host, port, *, timeout, context):
-        assert host == c.HOST and port == c.PORT and timeout == c.TIMEOUT_SECONDS
+        assert host == HOST and port == c.PORT and timeout == c.TIMEOUT_SECONDS
         if self.error:
             raise self.error
         factory = self
@@ -196,12 +199,26 @@ def test_A04_password_missing_hold_zero_network(tmp_path):
 
 
 def test_A05_origin_auth_identity_mismatch_hold_zero_network(tmp_path):
-    for doc in (binding_doc(origin="https://example.invalid"), binding_doc(auth={"scheme": "Basic", "username": "other"})):
+    origins = [None, 1, "", "memory.example", "http://memory.example", "https://memory", "https://Memory.example",
+               "https://memory.example/", "https://memory.example:8443", "https://user@memory.example",
+               "https://memory.example?x", "https://memory.example\n"]
+    accounts = [None, {}, {"scheme": "Digest", "username": "reader"}, {"scheme": "Basic"},
+                *({"scheme": "Basic", "username": name} for name in (None, "", "a:b", "a b", "a\n", "x" * 65))]
+    for doc in [binding_doc(origin=o) for o in origins] + [binding_doc(auth=a) for a in accounts]:
         path, sha = write_binding(tmp_path, doc)
         with pytest.raises(c.ConsumerHold) as exc:
             c.load_config(enabled_env(path, sha))
         assert exc.value.status == "HOLD_BINDING_IDENTITY_MISMATCH"
         path.unlink()
+
+
+def test_A05b_request_goes_to_the_server_and_account_of_the_binding(tmp_path):
+    path, sha = write_binding(tmp_path)
+    factory = QueueFactory(health_responses())
+    client = c.CanonicalPayloadConsumer(c.load_config(enabled_env(path, sha, password="pw")), connection_factory=factory)
+    client.health()  # the factory checks the host
+    sent = factory.requests[0][2]["Authorization"]
+    assert base64.b64decode(sent.removeprefix("Basic ")) == b"reader:pw"
 
 
 def test_A06_tls_certificate_failure_hold_no_downgrade_and_receipt_marks_network():
