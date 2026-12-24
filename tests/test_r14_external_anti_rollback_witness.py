@@ -373,6 +373,95 @@ def test_offline_migration_rejects_orphan_attempt_claim(tmp_path):
     assert not os.path.exists(witness_path)
 
 
+def _execution_of_0_10_3(ledger, command):
+    """The events of one `continuity run`: releases up to 0.10.3 claimed nothing."""
+    action = {"tool": "shell", "command": command, "args": [command], "paths": [],
+              "cwd": "/work", "agent": "cli-run", "meta": {}}
+    preflight = ledger.append("preflight", {"action": action, "decision": "ALLOW"})
+    body = {"action": action, "preflight_hash": preflight, "execution_attempted": True,
+            "rollback_receipt": {"required": False, "status": "not_required"}}
+    started = ledger.append("execution_started", {**body, "executed": False, "mode": "shell"})
+    ledger.append("execution_completed", {
+        **body, "executed": True, "exit_code": 0, "execution_started_hash": started})
+
+
+def _state(tmp_path):
+    return [str(tmp_path / name) for name in ("ledger.db", "registry.db", "witness.json")]
+
+
+def test_offline_migration_of_a_ledger_that_never_had_a_broker(tmp_path, monkeypatch):
+    monkeypatch.setattr(GateBroker, "_load_adapter", _allow)
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    with Ledger(ledger_path) as ledger:
+        _execution_of_0_10_3(ledger, "ls")
+        _execution_of_0_10_3(ledger, "git status")
+        events = ledger.export(100)
+    with pytest.raises(WitnessError, match="witness_migrate"):
+        GateBroker(registry_path, ledger_path, witness_path=witness_path)
+    assert not os.path.exists(registry_path)
+
+    result = migrate(ledger_path, registry_path, witness_path)
+
+    assert result["event_count"] == len(events) == 6
+    broker = GateBroker(registry_path, ledger_path, witness_path=witness_path)
+    with broker._ledger() as ledger:
+        assert ledger.export(100) == events
+    _preflight(broker, tmp_path, "first-request")
+    assert broker.execute_preflight("first-request")["state"] == "TERMINAL"
+    assert (tmp_path / "effect.txt").read_text() == "x"
+
+
+@pytest.mark.parametrize("trace", ["request", "state_id"])
+def test_offline_migration_refuses_a_lost_registry(tmp_path, monkeypatch, trace):
+    monkeypatch.setattr(GateBroker, "_load_adapter", _allow)
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    if trace == "request":
+        _preflight(GateBroker(registry_path, ledger_path), tmp_path)
+    else:
+        GateBroker(registry_path, ledger_path, witness_path=witness_path)
+        os.unlink(witness_path)
+    os.unlink(registry_path)
+    with pytest.raises(WitnessError, match="registry is missing"):
+        migrate(ledger_path, registry_path, witness_path)
+    assert not os.path.exists(registry_path) and not os.path.exists(witness_path)
+
+
+def test_failed_offline_migration_leaves_no_state_behind(tmp_path):
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    with Ledger(ledger_path) as ledger:
+        _execution_of_0_10_3(ledger, "ls")
+        ledger.con.execute("UPDATE events SET payload='{}' WHERE id=1")
+        ledger.con.commit()
+    with pytest.raises(WitnessError, match="hash chain"):
+        migrate(ledger_path, registry_path, witness_path)
+    assert not os.path.exists(registry_path) and not os.path.exists(witness_path)
+
+
+def test_an_unreferenced_start_of_a_claimed_execution_is_refused(tmp_path):
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    action = {"tool": "shell", "command": "ls", "args": ["ls"], "paths": [],
+              "cwd": "/work", "agent": "cli-run", "meta": {}}
+    with Ledger(ledger_path) as ledger:
+        preflight = ledger.append(
+            "preflight", {"action": action, "decision": "ALLOW", "rollback_plan": {}})
+        ledger.claim_execution_attempt(
+            preflight_hash=preflight, binding_sha256="2" * 64, expected_action=action,
+            expected_rollback_plan={}, expected_decision="ALLOW")
+        ledger.append("execution_started", {"action": action, "preflight_hash": preflight})
+    with pytest.raises(WitnessError, match="execution lifecycle"):
+        migrate(ledger_path, registry_path, witness_path)
+
+
+def test_unclaimed_executions_still_fail_beside_broker_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(GateBroker, "_load_adapter", _allow)
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    _preflight(GateBroker(registry_path, ledger_path), tmp_path)
+    with Ledger(ledger_path) as ledger:
+        _execution_of_0_10_3(ledger, "ls")
+    with pytest.raises(WitnessError, match="execution lifecycle"):
+        migrate(ledger_path, registry_path, witness_path)
+
+
 def test_db_commit_witness_write_failure_recovers_forward(
     authority_broker, monkeypatch
 ):
