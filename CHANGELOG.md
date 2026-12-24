@@ -15,6 +15,7 @@ Upgrade steps and an overview of everything since 0.10.3 are in
 - `cos ledger` accepts its default path and relative paths again.
 - `cos connect` writes the Python of the active virtual environment and the FastEmbed choice, keeps other
   variables of the entry, and starts the server for its check without the variables of the shell.
+- `continuity-canon` takes the server and the account from its binding file.
 - `cos recall`, `cos handoff` and other reading commands open a memory from before 0.9 and say so when there
   is no memory. `cos boot` still needs one of them to run first on such an old memory.
 
