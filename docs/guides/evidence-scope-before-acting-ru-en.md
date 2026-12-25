@@ -28,6 +28,10 @@
 
 </details>
 
+### Сигнал мониторинга не равен инциденту
+
+В учебных 1000 интервалах сбой независимо подтверждён в десяти; монитор обнаружил девять из них и ошибочно сигнализировал в 99 из остальных 990. Полнота обнаружения 9/10 = 90%, доля ложных сигналов среди нормальных интервалов 99/990 = 10%, а доля верных среди всех сигналов (precision) 9/108 ≈ 8,3%. Если в другом вымышленном наборе из 1000 интервалов сбой подтверждён в ста, при тех же долях будет 90 верных и 90 ложных сигналов: precision = 50%. [Определения метрик](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). Сначала зафиксируйте интервал наблюдения, сигнал системы, независимую метку факта и её неизвестные значения; несколько интервалов одного инцидента связывайте отдельным ID, не считая их новыми инцидентами. Без независимых меток точность мониторинга и частота реальных сбоев неизвестны: число тревог остаётся числом тревог. Эти числа иллюстрируют зависимость от доли реальных случаев, не работу реальной системы и не основание менять пороги.
+
 ### Карточка решения
 
 Утверждение / компонент / версия: ___  
@@ -68,6 +72,10 @@ Answer before opening the key: is offline operation of extension X established? 
 - The digest does not authorize activation. Do not perform an action on the basis of that document alone.
 
 </details>
+
+### A monitoring signal is not an incident
+
+In a fictional set of 1,000 observation intervals, a fault is independently confirmed in ten; the monitor detects nine and raises 99 false signals across the other 990. Recall is 9/10 = 90%, the false positive rate among normal intervals is 99/990 = 10%, and precision among all signals is 9/108 ≈ 8.3%. In another fictional set of 1,000 intervals with 100 fault-positive intervals, the same rates yield 90 true and 90 false signals: precision = 50%. [Metric definitions](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). First record observation interval, system signal, independent truth label and unknown labels separately; link multiple intervals of one incident by a separate ID rather than count them as new incidents. Without independent labels, monitor precision and actual fault frequency remain unknown: an alert count is only an alert count. These figures illustrate dependence on the underlying event frequency, not actual system performance or grounds for changing thresholds.
 
 ### Decision card
 
