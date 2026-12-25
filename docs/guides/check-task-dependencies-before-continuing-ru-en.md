@@ -33,6 +33,8 @@
 
 Повторяющаяся работа может быть нормальной, если явно разделены разные проходы и их результаты. Не путайте это с циклом обязательных предпосылок, которые должны быть выполнены в одном и том же проходе.
 
+Если B ссылается на X, а карточки X нет, отметьте отсутствующую предпосылку до сортировки. Например, Python TopologicalSorter автоматически добавляет неизвестный узел-предшественник без собственных зависимостей: это не подтверждает существование задачи X и не разрешает B. Если в циклическом плане есть независимый шаг D без предпосылок, выделите его как кандидата к отдельной проверке, а не блокируйте весь план; сам факт готовности узла не подтверждает результат или полномочия. [Документация graphlib](https://docs.python.org/3.14/library/graphlib.html#graphlib.TopologicalSorter.add).
+
 ### Короткая карточка проверки
 
 Редакция плана: ___  
@@ -76,6 +78,8 @@ Write your answers, reasons and unknowns without changing the cards.
 </details>
 
 Repeated work can be valid when separate passes and their outputs are explicit. Do not confuse that with a cycle of mandatory prerequisites that must all be satisfied in one pass.
+
+If B names X as a prerequisite but no X card exists, flag the missing prerequisite before sorting. Python's TopologicalSorter, for example, inserts an unknown predecessor as a node with no prerequisites; that does not prove X exists or authorize B. If the cyclic plan also contains an independent step D with no prerequisites, surface D for separate checks rather than holding the whole plan. A ready node still does not establish a result or permission. [graphlib documentation](https://docs.python.org/3.14/library/graphlib.html#graphlib.TopologicalSorter.add).
 
 ### Compact review card
 
