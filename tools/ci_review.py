@@ -342,7 +342,15 @@ def exact_index(args: argparse.Namespace) -> int:
         "status": "PASS" if not findings else "FAIL",
     }
     _write_json(Path(args.scan_output), scan)
-    print(json.dumps(scan, ensure_ascii=False, sort_keys=True))
+    # Console logs are public. Keep paths and match details in the scan
+    # receipt, even if new fields are added to its schema in the future.
+    summary = {
+        "scanned_entries": len(entries),
+        "allowlisted_fixture_count": len(allowlisted_fixtures),
+        "finding_count": len(findings),
+        "status": "PASS" if not findings else "FAIL",
+    }
+    print(json.dumps(summary, sort_keys=True))
     return 1 if findings else 0
 
 
