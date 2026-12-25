@@ -366,6 +366,29 @@ def test_a_running_command_does_not_hold_up_other_clients(authority_broker, tmp_
     assert answer.startswith("TERMINAL execution attempt is ATTEMPT_STARTED: another client runs it"), answer
 
 
+def test_two_threads_of_one_broker_do_not_block_each_other(authority_broker, tmp_path):
+    """One thread runs a command, the other prepares the next one."""
+    (tmp_path / "sleep.py").write_text("import time; time.sleep(1.5)\n", encoding="utf-8")
+    (tmp_path / "client.py").write_text(
+        _CLIENT +
+        "import threading\n"
+        "from continuityos.gate.policy import default_policy\n"
+        "policy = default_policy()\n"
+        "policy['effect_decision'] = dict.fromkeys(policy['effect_decision'], 'ALLOW')\n"
+        "policy['missing_paths_decision'] = 'ALLOW'\n"
+        "broker._policy_snapshot = policy\n"
+        "first = broker.preflight_exec('long', [sys.executable, os.path.join(folder, 'sleep.py')], folder)\n"
+        "states = [first['decision']]\n"
+        "run = threading.Thread(target=lambda: states.append(broker.execute_preflight('long')['state']))\n"
+        "run.start()\n"
+        "time.sleep(0.5)\n"
+        "states.append(broker.preflight_exec('next', ['git', 'status'], folder)['state'])\n"
+        "run.join()\n"
+        "sys.exit(0 if states == ['ALLOW', 'PREFLIGHTED', 'TERMINAL'] else str(states))\n", encoding="utf-8")
+    subprocess.run([sys.executable, str(tmp_path / "client.py"), str(tmp_path), _package_folder()],
+                   check=True, timeout=60)
+
+
 def test_a_command_may_use_the_gate_tools_itself(authority_broker, tmp_path):
     (tmp_path / "client.py").write_text(
         _CLIENT + "sys.exit(broker.preflight_exec('inner', ['git', 'status'], folder)['state'] != 'PREFLIGHTED')\n",
