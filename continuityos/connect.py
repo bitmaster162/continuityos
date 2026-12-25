@@ -147,7 +147,8 @@ def _patch_config(original: Mapping[str, Any], server: Mapping[str, Any]) -> dic
     # The command and its arguments are ours. The rest of a local entry belongs to the user;
     # of an entry with a URL nothing fits a local command.
     previous = section.get(SERVER_NAME)
-    entry = previous if isinstance(previous, dict) and "command" in previous else {}
+    local = isinstance(previous, dict) and previous.get("command") and "url" not in previous
+    entry = previous if local else {}
     env = entry.pop("env", None)
     env = {key: value for key, value in env.items() if key != EMBEDDER_ENV} if isinstance(env, dict) else {}
     env.update(server.get("env", {}))

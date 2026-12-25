@@ -16,7 +16,8 @@ from typing import Any, Dict, List, Optional
 from .continuity import _current_record, _matches_scope, _scope_value, _unreviewed_record
 from .memory import Memory
 
-_PROHIBITION = re.compile(r"\b(?:never|not|cannot|don't|avoid|нельзя|не|запрещ\w*)\b", re.IGNORECASE)
+_PROHIBITION = re.compile(r"\b(?:never|not|cannot|\w+n['’]t|avoid|forbidden|prohibited|нельзя|не|запрещ\w*)\b",
+                          re.IGNORECASE)
 # Almost any two texts share something. A rule below this score has nothing to do with the action.
 _CONFLICT_SCORE = 0.15
 

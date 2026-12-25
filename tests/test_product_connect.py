@@ -98,7 +98,8 @@ def test_entry_keeps_the_other_fields_of_the_user():
     assert patched["mcpServers"]["other"] == {"url": "https://other.example"} and patched["theme"] == "dark"
     assert json.dumps(config) == before
     remote = {"type": "http", "url": "https://memory.example/mcp", "headers": {"X": "1"}, "env": {"A": "1"}}
-    assert connect._patch_config({"mcpServers": {"continuityos": remote}}, server)["mcpServers"]["continuityos"] == server
+    for entry in (remote, {**remote, "command": None}, {**remote, "command": "old"}):
+        assert connect._patch_config({"mcpServers": {"continuityos": entry}}, server)["mcpServers"]["continuityos"] == server
 
 
 def test_verification_does_not_lend_the_variables_of_this_shell(tmp_path, monkeypatch):

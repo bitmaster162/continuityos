@@ -96,6 +96,10 @@ def test_prohibitive_rules_stop_what_they_are_about_and_nothing_else(tmp_path):
     assert conflicts("git push origin main") == ["Never push without review"]
     assert "Do not delete user files" in conflicts("delete old user files")
     assert conflicts("trade now") == ["You cannot trade on Friday"]
+    c.add_canon("Don’t rename the archive")
+    c.add_canon("Changes to billing are forbidden")
+    assert conflicts("rename archive") == ["Don’t rename the archive"]
+    assert conflicts("update billing") == ["Changes to billing are forbidden"]
     assert "Нельзя запускать сервер без решения" in conflicts("запускать сервер")
 
 def test_real_rollback_restores_file(tmp_path, monkeypatch):
