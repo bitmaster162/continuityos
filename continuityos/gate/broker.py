@@ -56,7 +56,6 @@ class GateBroker:
             self.witness = WitnessAuthority(
                 witness_path, self.ledger_path, self.registry_path
             )
-            self.witness.bootstrap()
         self.monotonic_anchor = monotonic_anchor
         if self.monotonic_anchor is not None and self.witness is None:
             raise ValueError("R15 monotonic anchor requires the R14 witness authority")
@@ -69,14 +68,24 @@ class GateBroker:
             os.path.dirname(os.path.abspath(self.registry_path)) or ".",
             exist_ok=True,
         )
+        self._lock = threading.RLock()
+        # Servers that start at the same moment in a new home take turns.
+        with self.witness.locked() if self.witness is not None else contextlib.nullcontext():
+            if self.witness is not None:
+                self.witness.bootstrap()
+            self._prepare_registry()
+            if self.witness is not None:
+                with self._ledger() as ledger:
+                    self._require_monotonic_runtime(ledger)
+
+    def _prepare_registry(self):
         registry_existed = os.path.exists(self.registry_path)
-        with sqlite3.connect(self.registry_path, timeout=30) as con:
+        with contextlib.closing(sqlite3.connect(self.registry_path, timeout=30)) as con:
             con.execute("PRAGMA busy_timeout=30000")
             con.execute("PRAGMA synchronous=FULL")
             con.execute(REGISTRY_TABLE)
             if self.witness is not None:
-                with self.witness.locked():  # another process may be replacing the file
-                    doc = self.witness.read()
+                doc = self.witness.read()
                 con.execute("""CREATE TABLE IF NOT EXISTS governance_metadata(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     state_id TEXT NOT NULL)""")
@@ -103,10 +112,6 @@ class GateBroker:
                     BEFORE DELETE ON governance_metadata BEGIN
                     SELECT RAISE(ABORT, 'governance state_id is immutable'); END""")
             con.commit()
-        self._lock = threading.RLock()
-        if self.witness is not None:
-            with self._ledger() as ledger:
-                self._require_monotonic_runtime(ledger)
 
     def _ledger(self):
         if self.witness is None:
@@ -630,7 +635,8 @@ class GateBroker:
                         )
                     return self._held(
                         request_id, request_key,
-                        [f"execution attempt is {attempt['phase']}"], preflight_hash,
+                        [f"execution attempt is {attempt['phase']}: another client runs it, or its "
+                         "server stopped before the end; it is not run again"], preflight_hash,
                     )
 
                 result = {
@@ -745,17 +751,21 @@ class GateBroker:
     def execute_preflight(self, request_id):
         if self.witness is None:
             return self._execute_preflight(request_id)
-        with self.witness.locked():
-            try:
+        try:
+            with self.witness.locked():
                 self._validate_registry_state()
                 with self._ledger() as ledger:
                     self._require_monotonic_runtime(ledger)
-                return self._execute_preflight(request_id)
-            except Exception as exc:
-                return self._held(
-                    request_id, self._key(request_id) if isinstance(request_id, str) else None,
-                    [f"witness validation error: {type(exc).__name__}: {exc}"],
-                )
+                if self.monotonic_anchor is not None:
+                    return self._execute_preflight(request_id)
+            # The claim in the ledger makes sure that a command runs once. Under the lock it
+            # would stop every other client, and wait forever for a gate tool that it calls.
+            return self._execute_preflight(request_id)
+        except Exception as exc:
+            return self._held(
+                request_id, self._key(request_id) if isinstance(request_id, str) else None,
+                [f"witness validation error: {type(exc).__name__}: {exc}"],
+            )
 
     @staticmethod
     def _read_sink(sink):

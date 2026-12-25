@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 
 from continuityos.gate.broker import REGISTRY_TABLE, GateBroker
-from continuityos.gate.ledger import Ledger
+from continuityos.gate.ledger import GENESIS, Ledger
 from continuityos.gate.witness import (
     WitnessAuthority, WitnessError, _canonical, _document, _is_state_id,
     durable_atomic_write,
@@ -164,17 +164,16 @@ def _finished(authority):
         return {"state_id": doc["state_id"], "witness_path": authority.path, **frontier}
 
 
-def _require_exact_witness_frontier(authority, ledger):
+def _require_witnessed_event(authority, ledger):
+    """The witness must name an event of this ledger. Later events may follow it: the hook
+    appends without the witness lock."""
     doc = authority.read()
-    frontier = ledger.frontier()
-    if (
-        doc["event_count"] != frontier["event_count"]
-        or doc["event_hash"] != frontier["event_hash"]
-    ):
-        raise WitnessError(
-            "existing migration witness does not equal current ledger frontier"
-        )
-    return doc, frontier
+    row = doc["event_count"] and ledger.con.execute(
+        "SELECT hash FROM events ORDER BY id LIMIT 1 OFFSET ?", (doc["event_count"] - 1,)
+    ).fetchone()
+    if (row[0] if row else GENESIS) != doc["event_hash"]:
+        raise WitnessError("existing migration witness does not match the ledger")
+    return doc
 
 
 def migrate(ledger_path, registry_path, witness_path):
@@ -233,8 +232,7 @@ def migrate(ledger_path, registry_path, witness_path):
         ledger_id = _metadata(ledger.con)
         registry_id = _metadata(registry)
         if os.path.exists(witness_path):
-            doc, frontier = _require_exact_witness_frontier(authority, ledger)
-            state_id = doc["state_id"]
+            state_id = _require_witnessed_event(authority, ledger)["state_id"]
             for existing in (ledger_id, registry_id):
                 if existing is not None and existing != state_id:
                     raise WitnessError(
@@ -249,8 +247,7 @@ def migrate(ledger_path, registry_path, witness_path):
                     state_id, frontier["event_count"], frontier["event_hash"]
                 )),
             )
-            doc, checked = _require_exact_witness_frontier(authority, ledger)
-            if checked != frontier or doc["state_id"] != state_id:
+            if _require_witnessed_event(authority, ledger) != _document(state_id, *frontier.values()):
                 raise WitnessError("migration witness verification failed")
 
         # The witness is authoritative before either database metadata commit.
@@ -263,13 +260,11 @@ def migrate(ledger_path, registry_path, witness_path):
 
         if _metadata(ledger.con) != state_id or _metadata(registry) != state_id:
             raise WitnessError("migration metadata completion failed")
-        doc, frontier = _require_exact_witness_frontier(authority, ledger)
-        if ledger.state_id() != doc["state_id"]:
-            raise WitnessError("migrated ledger state_id does not match witness")
+        doc = authority.reconcile_ledger(ledger)  # verifies the whole chain once more
         return {
             "state_id": state_id,
-            "event_count": frontier["event_count"],
-            "event_hash": frontier["event_hash"],
+            "event_count": doc["event_count"],
+            "event_hash": doc["event_hash"],
             "witness_path": witness_path,
         }
 
