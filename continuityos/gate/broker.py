@@ -75,7 +75,8 @@ class GateBroker:
             con.execute("PRAGMA synchronous=FULL")
             con.execute(REGISTRY_TABLE)
             if self.witness is not None:
-                doc = self.witness.read()
+                with self.witness.locked():  # another process may be replacing the file
+                    doc = self.witness.read()
                 con.execute("""CREATE TABLE IF NOT EXISTS governance_metadata(
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     state_id TEXT NOT NULL)""")

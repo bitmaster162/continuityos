@@ -79,6 +79,25 @@ def test_canon_context_escalates():
     assert r["decision"] in ("REQUIRE_CONFIRMATION", "DENY")
     assert any("canon" in x for x in r["reasons"])
 
+def test_prohibitive_rules_stop_what_they_are_about_and_nothing_else(tmp_path):
+    from continuityos import Continuity
+    c = Continuity(db=str(tmp_path / "c.db"))
+    for rule in ("Never push without review", "Do not delete user files", "You cannot trade on Friday",
+                 "Не удалять файлы безвозвратно", "Нельзя запускать сервер без решения", "Запрещено хранить ключи в чате"):
+        c.add_canon(rule)
+
+    def conflicts(command):
+        reasons = preflight(ActionSpec(tool="shell", command=command, cwd=str(tmp_path)), context=c)["reasons"]
+        return [r.split("canon: ")[1] for r in reasons if "canon" in r]
+
+    for command in ("git status", "git log --oneline", "git add -A", "git pull", "npm test", "npm run build", "pytest -q",
+                    "python main.py", "mkdir -p out/reports", "cat README.md", "docker build -t app .", "make lint"):
+        assert conflicts(command) == [], command
+    assert conflicts("git push origin main") == ["Never push without review"]
+    assert "Do not delete user files" in conflicts("delete old user files")
+    assert conflicts("trade now") == ["You cannot trade on Friday"]
+    assert "Нельзя запускать сервер без решения" in conflicts("запускать сервер")
+
 def test_real_rollback_restores_file(tmp_path, monkeypatch):
     import continuityos.gate.rollback as rollback
     monkeypatch.setattr(rollback, "SNAP_ROOT", str(tmp_path / "snapshots"))
