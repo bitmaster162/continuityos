@@ -10,7 +10,7 @@
 2. Когда получено наблюдение? Прошлое наблюдение сохраняет ценность, но не доказывает текущий статус.
 3. Что действительно наблюдалось: текст заявления производителя, первичный результат или независимая повторная проверка?
 4. Совпадает ли область доказательства с утверждением, включая обязательные дополнения и исключения?
-5. Есть ли отдельное текущее разрешение на действие? Совпадение хеша документа подтверждает именно содержимое, а не полномочия автора или исполнителя.
+5. Есть ли отдельное текущее разрешение на действие? Совпадение хеша подтверждает соответствие байтов ожидаемому значению, но если файл и этот хеш пришли из одного непроверенного источника, происхождение файла не установлено. Для проверки происхождения используйте заранее доверенную опись или подпись, сверенную с ожидаемой личностью подписанта. Для программных артефактов SLSA отдельно проверяет подпись сведений о сборке, соответствие хеша конкретному артефакту и ожидаемый источник ([SLSA 1.2](https://slsa.dev/spec/v1.2/verifying-artifacts)). Ни один из этих шагов не даёт текущего разрешения на действие.
 
 ### Один вымышленный пример
 
@@ -51,7 +51,7 @@ This is a practice card for checking one claim before continuing a project. All 
 2. When was the observation made? Historical evidence retains value but does not establish present status.
 3. What was actually observed: a maker's assertion, a primary result or independent reproduction?
 4. Does the evidence's scope match the claim, including required extensions and exceptions?
-5. Is there separate current authority for an action? A matching document digest verifies the content, not the authority of its author or the person acting on it.
+5. Is there separate current authority for an action? A matching digest ties bytes to an expected value; if the file and digest arrive from the same unverified source, its origin is not established. To verify origin, use a previously trusted manifest or a signature checked against the expected signer. For software artifacts, SLSA separately checks the build attestation signature, the artifact digest and expected source ([SLSA 1.2](https://slsa.dev/spec/v1.2/verifying-artifacts)). None of these checks grants current authority for an action.
 
 ### One fictional example
 
