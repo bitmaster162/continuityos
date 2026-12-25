@@ -627,6 +627,10 @@ class WitnessAuthority:
             )
 
     def validate_ledger(self, ledger):
+        with ledger.snapshot():
+            return self._validate_snapshot(ledger)
+
+    def _validate_snapshot(self, ledger):
         doc = self.read()
         state_id = ledger.state_id()
         if state_id != doc["state_id"]:

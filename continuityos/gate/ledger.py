@@ -27,7 +27,10 @@ class Ledger:
         self.path = str(ledger_path)
         self.witness = witness
         existed = os.path.exists(self.path)
-        witness_doc = witness.read() if witness is not None else None
+        witness_doc = None
+        if witness is not None:
+            with witness.locked():  # another process may be replacing the file
+                witness_doc = witness.read()
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self.con = sqlite3.connect(self.path, timeout=30.0)
         self.con.execute("PRAGMA busy_timeout=30000")
@@ -85,12 +88,27 @@ class Ledger:
             return None
         return row[0] if row else None
 
+    @contextlib.contextmanager
+    def snapshot(self):
+        """Let several reads see one state.
+
+        The hook and the CLI append without the witness lock, so the ledger can grow
+        between two reads even while that lock is held.
+        """
+        if self.con.in_transaction:
+            yield
+            return
+        self.con.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.con.rollback()
+
     def frontier(self):
-        row = self.con.execute(
-            "SELECT hash FROM events ORDER BY id DESC LIMIT 1"
+        count, event_hash = self.con.execute(  # one statement, so both belong together
+            "SELECT COUNT(*), (SELECT hash FROM events ORDER BY id DESC LIMIT 1) FROM events"
         ).fetchone()
-        count = self.con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        return {"event_count": count, "event_hash": row[0] if row else GENESIS}
+        return {"event_count": count, "event_hash": event_hash if count else GENESIS}
 
     @contextlib.contextmanager
     def _witness_guard(self):
