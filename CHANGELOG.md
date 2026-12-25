@@ -1,7 +1,18 @@
-## [0.10.4] — 2026-12-24
+## [0.10.4] — 2026-12-25
 
 Upgrade steps and an overview of everything since 0.10.3 are in
 [RELEASE_NOTES_0.10.4.md](RELEASE_NOTES_0.10.4.md).
+
+### Rules and several clients (2026-12-25)
+
+- A rule in `canon` or `rules` conflicts with a command again only when it is about the command, as in
+  0.10.3. Since 2026-11-29 nearly every command conflicted with every prohibitive rule, `git status`
+  included. Rules with `cannot` count as prohibitive again.
+- The hook and the CLI append to the ledger without the witness lock. An append between two reads of the
+  broker held the request, or wrote a witness that did not match the ledger, and then the execution tools
+  stayed on hold for good. The broker now reads the ledger in one snapshot, and the witness only under its
+  lock.
+- `cos connect` keeps every field that the user added to its entry, not only the variables.
 
 ### Upgrade from 0.10.3 (2026-12-24)
 

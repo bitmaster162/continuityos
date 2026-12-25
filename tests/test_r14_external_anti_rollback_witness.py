@@ -255,6 +255,74 @@ def test_witness_mode_concurrency_has_one_effect(authority_broker, tmp_path):
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
+@pytest.mark.parametrize("position", [*range(8), None])
+def test_appends_without_the_witness_lock_do_not_break_the_witness(authority_broker, tmp_path, position):
+    """The hook and the CLI write to the same ledger, between any two reads, and know nothing of the witness."""
+    witness, reads = authority_broker.witness, []
+    with Ledger(authority_broker.ledger_path) as hook, authority_broker._ledger() as ledger:
+
+        def append_before(statement):
+            if statement.startswith("SELECT"):
+                if position in (None, len(reads)):
+                    hook.append("preflight", {"n": len(reads)})
+                reads.append(statement)
+
+        ledger.con.set_trace_callback(append_before)
+        with witness.locked():
+            document = witness.advance(ledger)
+        frontier = ledger.frontier()
+        ledger.con.set_trace_callback(None)
+        hashes = [GENESIS] + [row["hash"] for row in ledger.con.execute("SELECT hash FROM events ORDER BY id")]
+        for state in (document, frontier):
+            assert state["event_hash"] == hashes[state["event_count"]]
+    assert _preflight(authority_broker, tmp_path, "after")["state"] == "PREFLIGHTED"
+
+
+def test_the_witness_is_read_under_its_lock(authority_broker, tmp_path, monkeypatch):
+    """Another process replaces the file; a reader in between would see two files."""
+    depths, read = [], WitnessAuthority.read
+
+    def spy(self):
+        depths.append(getattr(self._state.local, "depth", 0))
+        return read(self)
+
+    monkeypatch.setattr(WitnessAuthority, "read", spy)
+    again = GateBroker(registry_path=authority_broker.registry_path, ledger_path=authority_broker.ledger_path,
+                       witness_path=authority_broker.witness.path)
+    assert _preflight(again, tmp_path)["state"] == "PREFLIGHTED"
+    assert again.execute_preflight("r14")["state"] == "TERMINAL"
+    assert depths and min(depths) > 0
+
+
+def test_brokers_of_several_processes_work_beside_a_hook(tmp_path):
+    paths = [str(tmp_path / name) for name in ("registry.db", "ledger.db", "witness.json")]
+    GateBroker(registry_path=paths[0], ledger_path=paths[1], witness_path=paths[2])
+    client = (
+        "import json, sys\n"
+        "from continuityos.gate.broker import GateBroker\n"
+        "held = []\n"
+        "for n in range(10):\n"
+        "    broker = GateBroker(registry_path=sys.argv[1], ledger_path=sys.argv[2], witness_path=sys.argv[3])\n"
+        "    result = broker.preflight_exec(f'{sys.argv[5]}-{n}', ['git', 'status'], sys.argv[4])\n"
+        "    held += [] if result['state'] == 'PREFLIGHTED' else [result['reasons']]\n"
+        "print(json.dumps(held))\n"
+    )
+    hook = (
+        "import sys\n"
+        "from continuityos.gate.ledger import Ledger\n"
+        "for n in range(150):\n"
+        "    with Ledger(sys.argv[2]) as ledger:\n"
+        "        ledger.append('preflight', {'n': n})\n"
+        "print([])\n"
+    )
+    children = [
+        subprocess.Popen([sys.executable, "-c", code, *paths, str(tmp_path), str(number)],
+                         stdout=subprocess.PIPE, text=True, cwd=os.getcwd())
+        for number, code in enumerate((client, client, client, hook))
+    ]
+    assert [json.loads(child.communicate(timeout=240)[0]) for child in children] == [[], [], [], []]
+
+
 def test_explicit_offline_r13_migration(tmp_path):
     ledger_path = str(tmp_path / "legacy-ledger.db")
     registry_path = str(tmp_path / "legacy-registry.db")
