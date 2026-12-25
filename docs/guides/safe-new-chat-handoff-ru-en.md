@@ -23,6 +23,8 @@
 
 Читабельное представление источника помогает восстановить смысл, но не всегда доказывает байтовую идентичность оригинала. Сверяйте разрешённую исходную версию по устойчивому идентификатору либо контрольной сумме, а текущий статус — свежим чтением. Если источника или права нет, оставьте это на проверку.
 
+**Если перенесли старую беседу в проект.** Это не просто новая папка: в ChatGPT перенесённая беседа наследует инструкции проекта и контекст его файлов ([справка OpenAI](https://help.openai.com/en/articles/10169521-projects-in-chatgpt)). Перед переносом проверьте аудиторию проекта и допустимость прежней переписки для неё. После переноса зафиксируйте точный ID беседы, проект, новую доступную редакцию инструкций и источники, которые действительно нужны для следующего шага; заново сверьте границы действий. Запись о переносе подтверждает место беседы, а не новый независимый запуск, полный импорт или принятие решений новой средой. Если нужные источники, правила или аудитория неизвестны, остановите продолжение. Для непереносимой беседы подготовьте отдельную карточку передачи, не выдавая новый чат за тот же источник.
+
 ## 3. Пример
 
 Вымышленные данные: нужно подготовить короткий учебный гайд. Карточка v3 сообщает, что раздел 1 проверен; приложена квитанция редактора. Раздел 2 — черновик без проверки. Время наблюдения известно, текущая публикация неизвестна.
@@ -69,6 +71,8 @@ Paste only the card, rather than asking for blind continuation:
 > Recover the goal, accepted decisions, last verified result and one next open step. Name the exact source to recheck. Separately flag assertions and stale information. Do not repeat completed work, change data, or inherit authority from the old text.
 
 A readable representation can recover meaning without proving byte identity of the original. Check the authorized source revision using its stable identity or checksum, and the current state with a fresh read. Leave unavailable evidence or permission pending.
+
+**When moving an existing conversation into a project.** This is not just a folder change: ChatGPT states that a moved chat inherits the project's instructions and file context ([OpenAI documentation](https://help.openai.com/en/articles/10169521-projects-in-chatgpt)). Before moving, check the project's audience and whether the original conversation is appropriate for it. Afterwards record the exact conversation ID, destination project, applicable instruction edition and sources actually needed for the next step; recheck action boundaries. A move receipt establishes placement, not an independent new run, complete import or approval by a new environment. Hold continuation when needed sources, rules or audience are unknown. For a chat that cannot be moved, prepare a separate handoff card instead of presenting a new conversation as the same source.
 
 ## 3. Example
 
