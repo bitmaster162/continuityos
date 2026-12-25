@@ -55,6 +55,8 @@
 Разрешение на конкретное действие: ___  
 Вывод в пределах проверенного: подтверждено / неизвестно / противоречие; действие остаётся HOLD до отдельного разрешения.
 
+**Контрольный пример: версия совпала, объект — нет.** В учебной описи модуль A и модуль B оба имеют редакцию 2.0, но разные устойчивые идентификаторы. Квитанция PASS привязана только к A/2.0 и заданным условиям. Для A допустим подтверждённый результат ровно этой проверки; для B статус UNKNOWN/HOLD, а не PASS и не FAIL. Сверяйте идентификатор объекта, редакцию, среду, условия и квитанцию вместе; одинаковое обозначение версии не переносит результат или разрешение на другой объект. Пример не подтверждает текущее исполнение и не разрешает действие.
+
 Не превращайте неизвестное в отрицание: если результат расширения X отсутствует, это не доказанный отказ X. Одна учебная проверка не устанавливает качество продукта или устойчивость обучения.
 
 ## English
@@ -111,5 +113,7 @@ Evidence type: assertion / primary observation / independent check / unknown
 Missing required evidence: ___  
 Authority for the specific action: ___  
 Scoped conclusion: supported / unknown / contested; keep action on HOLD until separately authorized.
+
+**Boundary test: same version, different object.** In a fictional inventory, modules A and B both have edition 2.0 but distinct stable object IDs. The PASS receipt is bound only to A/2.0 under stated conditions. A has a supported result for that exact check; B remains UNKNOWN/HOLD, not PASS or FAIL. Match object identity, edition, environment, conditions and receipt together; a shared version label does not transfer a result or authorization to another object. This example establishes no current execution and grants no authority to act.
 
 Do not turn unknown into a negative conclusion: absent evidence for extension X does not establish failure of X. One practice check does not establish product quality or lasting learning.
