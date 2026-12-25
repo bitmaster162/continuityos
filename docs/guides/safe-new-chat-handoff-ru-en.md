@@ -15,6 +15,8 @@
 
 Пометьте в карточке, что является сообщением прежнего исполнителя, а что подтверждено независимым источником. Не копируйте секреты или личную историю, которые не нужны новому шагу.
 
+**Карточка ссылки вместо длинной истории.** Для одного проверяемого утверждения укажите вопрос, точный ID сообщения/объекта, редакцию и вид представления, контрольную сумму исходных байтов, разрешённое место и область чтения. Не вставляйте весь исходник в карточку. Если нужен диапазон, укажите его единицу и границы; число символов, байтов UTF-8 и токенов модели не взаимозаменяемо. По [RFC 3629, §3](https://www.rfc-editor.org/rfc/rfc3629.html#section-3) кодовая точка UTF-8 может занимать от одного до четырёх байтов: в учебных строках `A`, `é` и `🙂` по одной кодовой точке, но 1, 2 и 4 байта. Число токенов определяют отдельно для конкретного токенизатора и полного запроса ([документация токенизатора](https://huggingface.co/docs/transformers/main/en/main_classes/tokenizer)); оно не устанавливается простым подсчётом символов. Если точная редакция недоступна, хеш не совпал или чтение оказалось усечённым, отмечайте HOLD/частичное чтение, не восстанавливайте пропущенное из пересказа. Карточка не расширяет доступ или право действовать.
+
 ## 2. Проверьте новый чат до выполнения
 
 Скопируйте только карточку, не поручайте сразу продолжение вслепую:
@@ -67,6 +69,8 @@ From the prior conversation or task owner, collect only verified information:
 - current access boundaries and which actions must not be repeated.
 
 Label assertions from the prior worker separately from independently verified evidence. Do not copy secrets or personal history unrelated to the next step.
+
+**A source ticket instead of a long history.** For one checkable claim, record the question, exact message/object ID, edition and representation, original-byte digest, and authorized read location and scope. Do not embed the entire source in the handoff card. For a span, specify its unit and boundaries; code-point count, UTF-8 byte length and model-token count are not interchangeable. [RFC 3629, §3](https://www.rfc-editor.org/rfc/rfc3629.html#section-3) describes one- to four-byte code-point encodings: fictional strings `A`, `é` and `🙂` each contain one code point but occupy 1, 2 and 4 bytes. Count tokens separately for the specific tokenizer and complete request ([tokenizer documentation](https://huggingface.co/docs/transformers/main/en/main_classes/tokenizer)); character count does not establish that count. If the exact edition is inaccessible, the digest differs, or readback is truncated, keep HOLD/partial readback rather than reconstruct missing content from a summary. The ticket grants no additional access or action authority.
 
 ## 2. Check the successor chat before execution
 
