@@ -36,6 +36,10 @@
 
 В вымышленном CI версии 2.0 обязательный тест A прошёл, а тест B пропущен по условию. GitHub Actions может считать пропущенное задание успешной проверкой даже при обязательности этой проверки ([документация GitHub](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)). Не выводите 2/2 из двух зелёных индикаторов: здесь доказан 1 PASS, 1 SKIPPED, полный набор не подтверждён. Сверьте точный запуск, версию и ожидаемые ID тестов с фактическими результатами; записывайте SKIPPED/ERROR/INCONCLUSIVE/UNKNOWN отдельно, а FAIL — при установленном несоответствии. Для заявления «все обязательные тесты прошли» только полный набор наблюдавшихся PASS достаточен в заявленных условиях; недостающий результат оставляет вывод HOLD, не доказывая отказ продукта. Разрешение на выпуск проверяется отдельно.
 
+### Одинаковый симптом не устанавливает одну причину
+
+В трёх вымышленных запусках помощник не показал ожидаемое время работы 09:00. В A нужный фрагмент отсутствует в зафиксированной выдаче поиска: первое наблюдаемое расхождение на этой границе, причина пропуска неизвестна. В B поиск вернул нужный фрагмент, но черновик не сохранён: источник расхождения после поиска не локализован. В C и выдача, и сохранённый черновик содержат 09:00, но показанный ответ не содержит: проверяйте границу представления, не объявляя конкретный механизм сбоя установленным. Запишите точный запуск, версию, ожидаемое и наблюдаемое на каждой доступной границе, кандидатов причин и отдельные подтверждающие или опровергающие свидетельства. [Google SRE, Effective Troubleshooting](https://sre.google/sre-book/effective-troubleshooting/) описывает последовательную проверку гипотез и контролируемые различающие тесты. Если допустимой безопасной проверки нет или результат не различает гипотезы, причина UNKNOWN. Учебная локализация не подтверждает причину реального сбоя и не разрешает менять систему.
+
 ### Карточка решения
 
 Утверждение / компонент / версия: ___  
@@ -84,6 +88,10 @@ In a fictional set of 1,000 observation intervals, a fault is independently conf
 ### A successful check does not establish that its test ran
 
 In fictional CI for version 2.0, required test A passes while test B is skipped by a condition. GitHub Actions may record a skipped job as a successful check even if that check is required ([GitHub documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)). Do not infer 2/2 from two green indicators: here there is evidence of 1 PASS and 1 SKIPPED; the full set is unverified. Match the exact run, version and expected test IDs to observed results; keep SKIPPED/ERROR/INCONCLUSIVE/UNKNOWN separate, and record FAIL when a mismatch is established. For the claim 'all required tests passed', only the complete set of observed PASS outcomes suffices within the stated conditions; a missing outcome keeps the conclusion on HOLD, without establishing product failure. Release authority is checked separately.
+
+### The same symptom does not establish the same cause
+
+In three fictional runs an assistant fails to show the expected opening time, 09:00. In A the recorded retrieval output lacks the required passage: the first observed divergence is at that boundary; why it is missing remains unknown. In B retrieval includes the passage but the draft was not retained: the post-retrieval divergence is not localized. In C both retrieval and the retained draft contain 09:00, but the displayed answer does not: investigate the presentation boundary without claiming a specific failure mechanism is established. Record the exact run, version, expected and observed results at each accessible boundary, candidate causes and separate supporting or disconfirming evidence. [Google SRE, Effective Troubleshooting](https://sre.google/sre-book/effective-troubleshooting/) describes iterative hypothesis testing and controlled discriminating tests. If no authorized safe check exists or a result cannot distinguish hypotheses, the cause remains UNKNOWN. Practice localization neither establishes the cause of a real incident nor authorizes system changes.
 
 ### Decision card
 
