@@ -58,11 +58,10 @@ def _script(tmp_path):
     return script
 
 
-def _preflight(broker, tmp_path, request_id="r14"):
-    script = _script(tmp_path)
-    result = broker.preflight_exec(
-        request_id, [sys.executable, str(script)], str(tmp_path), []
-    )
+def _preflight(broker, tmp_path, request_id="r14", argv=None):
+    argv = argv or [sys.executable, str(_script(tmp_path))]
+    result = broker.preflight_exec(request_id, argv, str(tmp_path), [])
+    # The temporary folder may lie inside the home folder, which is protected.
     assert result["decision"] in ("ALLOW", "REQUIRE_CONFIRMATION"), result
     if result["decision"] == "REQUIRE_CONFIRMATION":
         with broker._ledger() as ledger:
@@ -354,8 +353,7 @@ def test_a_running_command_does_not_hold_up_other_clients(authority_broker, tmp_
         "short = broker.execute_preflight('short')['state']\n"
         "with open(os.path.join(folder, 'new.txt'), 'w') as out: out.write(short + ' ' + same)\n"
         "os.replace(os.path.join(folder, 'new.txt'), os.path.join(folder, 'answer.txt'))\n", encoding="utf-8")
-    argv = [sys.executable, str(tmp_path / "waits.py")]
-    assert authority_broker.preflight_exec("long", argv, str(tmp_path))["decision"] == "ALLOW"
+    _preflight(authority_broker, tmp_path, "long", [sys.executable, str(tmp_path / "waits.py")])
     client = subprocess.Popen([sys.executable, str(tmp_path / "client.py"), str(tmp_path), _package_folder()])
     try:
         result = authority_broker.execute_preflight("long")
@@ -376,6 +374,7 @@ def test_two_threads_of_one_broker_do_not_block_each_other(authority_broker, tmp
         "policy = default_policy()\n"
         "policy['effect_decision'] = dict.fromkeys(policy['effect_decision'], 'ALLOW')\n"
         "policy['missing_paths_decision'] = 'ALLOW'\n"
+        "policy['protected_paths'] = []\n"
         "broker._policy_snapshot = policy\n"
         "first = broker.preflight_exec('long', [sys.executable, os.path.join(folder, 'sleep.py')], folder)\n"
         "states = [first['decision']]\n"
@@ -397,7 +396,7 @@ def test_a_command_may_use_the_gate_tools_itself(authority_broker, tmp_path):
         "import subprocess, sys\n"
         "sys.exit(subprocess.run([sys.executable, *sys.argv[1:]], timeout=30).returncode)\n", encoding="utf-8")
     argv = [sys.executable, str(tmp_path / "agent.py"), str(tmp_path / "client.py"), str(tmp_path), _package_folder()]
-    assert authority_broker.preflight_exec("outer", argv, str(tmp_path))["decision"] == "ALLOW"
+    _preflight(authority_broker, tmp_path, "outer", argv)
     result = authority_broker.execute_preflight("outer")
     assert (result["state"], result["exit_code"]) == ("TERMINAL", 0), result
 
