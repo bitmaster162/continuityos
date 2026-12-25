@@ -69,6 +69,10 @@ class GateBroker:
             exist_ok=True,
         )
         self._lock = threading.RLock()
+        # A command needs the witness lock again when it ends. Another thread may hold that lock
+        # and wait for self._lock, so such a command must not keep self._lock while it runs.
+        free = self.witness is not None and self.monotonic_anchor is None
+        self._execution_lock = threading.RLock() if free else self._lock
         # Servers that start at the same moment in a new home take turns.
         with self.witness.locked() if self.witness is not None else contextlib.nullcontext():
             if self.witness is not None:
@@ -575,7 +579,7 @@ class GateBroker:
         if not isinstance(request_id, str) or not (1 <= len(request_id) <= 256):
             return self._held(request_id, None, ["bad request_id"])
         request_key = self._key(request_id)
-        with self._lock:
+        with self._execution_lock:
             try:
                 with sqlite3.connect(self.registry_path, timeout=30) as con:
                     mapping = self._registry_mapping(con, request_key)

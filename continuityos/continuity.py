@@ -340,7 +340,7 @@ class Continuity:
         out.append("\n## Canon (non-negotiable)")
         out += [f"- [mem:{row['id']}] {row['text']}" for row in payload["canon"]] or ["- (none)"]
         out.append("\n## Frontiers")
-        out += [f"- {_frontier_kind(row)}: {one_item(row['text'])} [mem:{row['id']}]"
+        out += [f"- {one_item(_frontier_kind(row))}: {one_item(row['text'])} [mem:{row['id']}]"
                 for row in payload["frontiers"]] or ["- (none)"]
         out.append("\n## Open loops")
         out += [f"- [#{row['id']}] {one_item(row['text'])}" for row in payload["open_loops"]] or ["- (none)"]
