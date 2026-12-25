@@ -56,8 +56,9 @@ def test_hook_applies_a_rule_only_to_commands_it_is_about(tmp_path):
 
     quiet = _run_hook(json.dumps(call("git status")), home)
     assert (quiet.returncode, quiet.stdout) == (0, "")
-    decision, _, reason = _hook(call("git push"), home)
-    assert decision == "ask" and "conflicts with your canon: Never push without review" in reason
+    for command in ("git push", "cd app && npm install && docker push app"):  # the second has more than three reasons
+        decision, _, reason = _hook(call(command), home)
+        assert decision == "ask" and "conflicts with your canon: Never push without review" in reason
 
 def test_hook_protected_write(tmp_path):
     d, _, _ = _hook({"tool_name": "Write", "tool_input": {"file_path": ".env"}}, tmp_path)
