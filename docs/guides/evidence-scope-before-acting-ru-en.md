@@ -32,6 +32,10 @@
 
 В учебных 1000 интервалах сбой независимо подтверждён в десяти; монитор обнаружил девять из них и ошибочно сигнализировал в 99 из остальных 990. Полнота обнаружения 9/10 = 90%, доля ложных сигналов среди нормальных интервалов 99/990 = 10%, а доля верных среди всех сигналов (precision) 9/108 ≈ 8,3%. Если в другом вымышленном наборе из 1000 интервалов сбой подтверждён в ста, при тех же долях будет 90 верных и 90 ложных сигналов: precision = 50%. [Определения метрик](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). Сначала зафиксируйте интервал наблюдения, сигнал системы, независимую метку факта и её неизвестные значения; несколько интервалов одного инцидента связывайте отдельным ID, не считая их новыми инцидентами. Без независимых меток точность мониторинга и частота реальных сбоев неизвестны: число тревог остаётся числом тревог. Эти числа иллюстрируют зависимость от доли реальных случаев, не работу реальной системы и не основание менять пороги.
 
+### Успех проверки не означает, что тест выполнен
+
+В вымышленном CI версии 2.0 обязательный тест A прошёл, а тест B пропущен по условию. GitHub Actions может считать пропущенное задание успешной проверкой даже при обязательности этой проверки ([документация GitHub](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)). Не выводите 2/2 из двух зелёных индикаторов: здесь доказан 1 PASS, 1 SKIPPED, полный набор не подтверждён. Сверьте точный запуск, версию и ожидаемые ID тестов с фактическими результатами; записывайте SKIPPED/ERROR/INCONCLUSIVE/UNKNOWN отдельно, а FAIL — при установленном несоответствии. Для заявления «все обязательные тесты прошли» только полный набор наблюдавшихся PASS достаточен в заявленных условиях; недостающий результат оставляет вывод HOLD, не доказывая отказ продукта. Разрешение на выпуск проверяется отдельно.
+
 ### Карточка решения
 
 Утверждение / компонент / версия: ___  
@@ -76,6 +80,10 @@ Answer before opening the key: is offline operation of extension X established? 
 ### A monitoring signal is not an incident
 
 In a fictional set of 1,000 observation intervals, a fault is independently confirmed in ten; the monitor detects nine and raises 99 false signals across the other 990. Recall is 9/10 = 90%, the false positive rate among normal intervals is 99/990 = 10%, and precision among all signals is 9/108 ≈ 8.3%. In another fictional set of 1,000 intervals with 100 fault-positive intervals, the same rates yield 90 true and 90 false signals: precision = 50%. [Metric definitions](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). First record observation interval, system signal, independent truth label and unknown labels separately; link multiple intervals of one incident by a separate ID rather than count them as new incidents. Without independent labels, monitor precision and actual fault frequency remain unknown: an alert count is only an alert count. These figures illustrate dependence on the underlying event frequency, not actual system performance or grounds for changing thresholds.
+
+### A successful check does not establish that its test ran
+
+In fictional CI for version 2.0, required test A passes while test B is skipped by a condition. GitHub Actions may record a skipped job as a successful check even if that check is required ([GitHub documentation](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)). Do not infer 2/2 from two green indicators: here there is evidence of 1 PASS and 1 SKIPPED; the full set is unverified. Match the exact run, version and expected test IDs to observed results; keep SKIPPED/ERROR/INCONCLUSIVE/UNKNOWN separate, and record FAIL when a mismatch is established. For the claim 'all required tests passed', only the complete set of observed PASS outcomes suffices within the stated conditions; a missing outcome keeps the conclusion on HOLD, without establishing product failure. Release authority is checked separately.
 
 ### Decision card
 
