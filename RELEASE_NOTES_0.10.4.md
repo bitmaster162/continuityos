@@ -26,16 +26,20 @@ differently. The memory database, the ledger and `policy.json` of 0.10.3 stay in
    Unattended runs have nobody to ask. Allow what they need in your policy file, which is
    `~/.continuityos/policy.json` if you have none, and set `CONTINUITYOS_HOOK_AUTO_APPROVE=1` for the run.
    This example allows local work such as `npm test`, `git commit` and `git pull`. Package installs,
-   `git push`, deletes and shell redirects still ask. `UNKNOWN_EXEC` also lets through programs that the
-   gate does not know, deploy and system tools included, so name in `forbid_patterns` what must never
-   run. A command that contains one of these texts is blocked:
+   `git push` and shell redirects still ask; deletes ask or are blocked. `UNKNOWN_EXEC` also lets through
+   programs that the gate does not know, deploy and system tools included, so name in `forbid_patterns`
+   what must never run. A command that contains one of these texts is blocked. `shell` covers the hook,
+   `exec` the MCP tools and `continuity run exec`:
 
    ```json
    {
      "effect_decision": { "LOCAL_MUTATION": "ALLOW", "DYNAMIC_CODE": "ALLOW", "UNKNOWN_EXEC": "ALLOW" },
      "missing_paths_decision": "ALLOW",
      "schema_decision": "DENY",
-     "tool_schemas": { "shell": { "forbid_patterns": ["deploy", "twine", "shutdown"] } }
+     "tool_schemas": {
+       "shell": { "forbid_patterns": ["deploy", "twine", "shutdown"] },
+       "exec": { "forbid_patterns": ["deploy", "twine", "shutdown"] }
+     }
    }
    ```
 
