@@ -42,6 +42,23 @@ def test_hook_asks_force_push(tmp_path):
     d, _, _ = _hook({"tool_name": "Bash", "tool_input": {"command": "git push -f"}}, tmp_path)
     assert d == "ask"
 
+def test_hook_applies_a_rule_only_to_commands_it_is_about(tmp_path):
+    home, project = tmp_path / "home", tmp_path / "project"
+    (home / ".continuityos").mkdir(parents=True)
+    project.mkdir()
+    memory = Memory(str(home / ".continuityos" / "memory.db"))
+    for rule in ("Never push without review", "Не удалять файлы безвозвратно"):
+        memory.remember(rule, namespace="canon")
+    memory.store.con.close()
+
+    def call(command):
+        return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(project)}
+
+    quiet = _run_hook(json.dumps(call("git status")), home)
+    assert (quiet.returncode, quiet.stdout) == (0, "")
+    decision, _, reason = _hook(call("git push"), home)
+    assert decision == "ask" and "conflicts with your canon: Never push without review" in reason
+
 def test_hook_protected_write(tmp_path):
     d, _, _ = _hook({"tool_name": "Write", "tool_input": {"file_path": ".env"}}, tmp_path)
     assert d == "ask"

@@ -144,11 +144,14 @@ def _patch_config(original: Mapping[str, Any], server: Mapping[str, Any]) -> dic
     if not isinstance(section, dict):
         raise ValueError("mcpServers must be a JSON object")
     section = copy.deepcopy(section)
+    # The command and its arguments are ours. The rest of a local entry belongs to the user;
+    # of an entry with a URL nothing fits a local command.
     previous = section.get(SERVER_NAME)
-    env = previous.get("env") if isinstance(previous, dict) else None
+    entry = previous if isinstance(previous, dict) and "command" in previous else {}
+    env = entry.pop("env", None)
     env = {key: value for key, value in env.items() if key != EMBEDDER_ENV} if isinstance(env, dict) else {}
     env.update(server.get("env", {}))
-    section[SERVER_NAME] = {**copy.deepcopy(dict(server)), **({"env": env} if env else {})}
+    section[SERVER_NAME] = {**entry, **copy.deepcopy(dict(server)), **({"env": env} if env else {})}
     result["mcpServers"] = section
     return result
 
