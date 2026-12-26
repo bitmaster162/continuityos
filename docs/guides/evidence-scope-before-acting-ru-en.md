@@ -52,6 +52,10 @@
 
 В вымышленном индексе редакция 1 содержит A: «поиск не проверен», B: «экспорт HOLD». В редакции 2 есть точная ссылка на A/ред. 1 и проверенная квитанция нового поискового теста; о B ничего не сказано. Сохраняйте историческую строку A, а в рабочей проекции показывайте новый результат именно этой проверки и ссылку на её редакцию. B остаётся HOLD. Если приложение к редакции 2 противоречит строке A без такой привязки, текущая проекция A остаётся CONFLICT/HOLD до разрешения противоречия. Не заменяйте все старые статусы только по новому номеру документа. При добавлении исправления фиксируйте ключ утверждения, прежнюю и новую редакции, точный фрагмент и квитанцию, область замены, время и действующее разрешение; не удаляйте исходную запись. [W3C PROV-O, wasRevisionOf](https://www.w3.org/TR/prov-o/#wasRevisionOf) описывает происхождение редакции, а не истинность или оперативный приоритет всех утверждений в ней. Учебная проекция не даёт разрешения на экспорт или изменение рабочего индекса.
 
+### Один ключ в разных снимках не означает одну квитанцию
+
+В вымышленном архиве квитанция связана со снимком A, ключом K и объектом X. В B тот же K ведёт к Y, а в C — снова к X, но это новое поколение. Для текущего входа классификация квитанции в последовательности A → B → C → A: CURRENT_INPUT_MATCH → UNBOUND → HISTORICAL_SOURCE → CURRENT_INPUT_MATCH. Возврат именно к исходному поколению восстанавливает логическую привязку, а не подтверждает текущие байты. Кеш только по K способен ошибочно вернуть первый статус во всех четырёх состояниях. Проверьте переходы на вымышленных данных, учитывая поколение, ключ, идентичность объекта и саму квитанцию при кешировании или сбрасывая кеш при смене контекста. [Python functools.lru_cache](https://docs.python.org/3/library/functools.html#functools.lru_cache) иллюстрирует кеширование вызовов по аргументам. Независимая проверка нативной системы и байтов остаётся отдельной; эта модель не доказывает реальный дефект, не разрешает изменение снимка или перепривязку.
+
 ### Карточка решения
 
 Утверждение / компонент / версия: ___  
@@ -118,6 +122,10 @@ A fictional handoff has three observations: a direct user preference “short an
 ### A newer document does not clear every older restriction
 
 Fictional index revision 1 records A: “retrieval not checked” and B: “export HOLD.” Revision 2 explicitly links to A/revision 1 and supplies a verified receipt for a new retrieval test; it says nothing about B. Preserve historical entry A and project the new result of that exact test with its revision link. B remains HOLD. If revision 2's appendix instead contradicts A without that binding, the current projection of A stays CONFLICT/HOLD until the conflict is resolved. Never replace every old status solely because a document has a newer revision number. An appended correction records the claim key, old and new revisions, exact passage and receipt, scope of supersession, time, and current authority; preserve the original entry. [W3C PROV-O, wasRevisionOf](https://www.w3.org/TR/prov-o/#wasRevisionOf) describes revision lineage rather than the truth or operational precedence of every claim in that revision. This fictional projection grants no export or live-index-change authority.
+
+### A key reused across snapshots does not identify one receipt
+
+In a fictional archive, a receipt binds snapshot A, key K and object X. In B the same K points to Y; in C it points to X again but belongs to a new generation. The receipt's input-binding classification along A → B → C → A is CURRENT_INPUT_MATCH → UNBOUND → HISTORICAL_SOURCE → CURRENT_INPUT_MATCH. Returning to the exact original generation restores the logical binding, not proof of current bytes. A cache keyed only by K can incorrectly return the first status in all four states. Exercise these transitions on fictional data, accounting for snapshot generation, key, object identity and receipt when caching, or clearing cached results when that context changes. [Python functools.lru_cache](https://docs.python.org/3/library/functools.html#functools.lru_cache) illustrates argument-based memoization. Native behavior and byte verification remain separate; this model neither establishes a real defect nor authorizes snapshot changes or rebinding.
 
 ### Decision card
 
