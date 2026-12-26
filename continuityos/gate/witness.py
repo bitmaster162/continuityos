@@ -623,10 +623,15 @@ class WitnessAuthority:
                 self.bootstrap_recovery = True
                 return doc
             raise WitnessError(
-                "incomplete governance state is not a safe GENESIS bootstrap fragment"
+                "incomplete governance state is not a safe GENESIS bootstrap fragment; with the "
+                "clients stopped, python -m continuityos.gate.witness_migrate completes it"
             )
 
     def validate_ledger(self, ledger):
+        with ledger.snapshot():
+            return self._validate_snapshot(ledger)
+
+    def _validate_snapshot(self, ledger):
         doc = self.read()
         state_id = ledger.state_id()
         if state_id != doc["state_id"]:

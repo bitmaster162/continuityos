@@ -26,10 +26,19 @@ class Ledger:
         )
         self.path = str(ledger_path)
         self.witness = witness
-        existed = os.path.exists(self.path)
-        witness_doc = witness.read() if witness is not None else None
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self.con = sqlite3.connect(self.path, timeout=30.0)
+        # Servers that start at the same moment in a new home take turns.
+        with witness.locked() if witness is not None else contextlib.nullcontext():
+            existed = os.path.exists(self.path)
+            witness_doc = witness.read() if witness is not None else None
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            self.con = sqlite3.connect(self.path, timeout=30.0)
+            try:
+                self._prepare(existed, witness_doc)
+            except BaseException:
+                self.con.close()  # an open transaction would lock the ledger for everybody
+                raise
+
+    def _prepare(self, existed, witness_doc):
         self.con.execute("PRAGMA busy_timeout=30000")
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=FULL")
@@ -50,7 +59,7 @@ class Ledger:
             terminal_error TEXT,
             created_ts REAL NOT NULL,
             updated_ts REAL NOT NULL)""")
-        if witness is not None:
+        if self.witness is not None:
             self.con.execute("""CREATE TABLE IF NOT EXISTS governance_metadata(
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 state_id TEXT NOT NULL)""")
@@ -58,8 +67,7 @@ class Ledger:
                 "SELECT state_id FROM governance_metadata WHERE singleton=1"
             ).fetchone()
             if row is None:
-                if existed and not getattr(witness, "bootstrap_recovery", False):
-                    self.con.close()
+                if existed and not getattr(self.witness, "bootstrap_recovery", False):
                     raise ValueError("existing ledger has no R14 state_id; offline migration required")
                 self.con.execute(
                     "INSERT INTO governance_metadata(singleton,state_id) VALUES(1,?)",
@@ -72,9 +80,8 @@ class Ledger:
                 BEFORE DELETE ON governance_metadata BEGIN
                 SELECT RAISE(ABORT, 'governance state_id is immutable'); END""")
         self.con.commit()
-        if witness is not None:
-            with witness.locked():
-                witness.reconcile_ledger(self)
+        if self.witness is not None:
+            self.witness.reconcile_ledger(self)
 
     def state_id(self):
         try:
@@ -85,12 +92,27 @@ class Ledger:
             return None
         return row[0] if row else None
 
+    @contextlib.contextmanager
+    def snapshot(self):
+        """Let several reads see one state.
+
+        The hook and the CLI append without the witness lock, so the ledger can grow
+        between two reads even while that lock is held.
+        """
+        if self.con.in_transaction:
+            yield
+            return
+        self.con.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.con.rollback()
+
     def frontier(self):
-        row = self.con.execute(
-            "SELECT hash FROM events ORDER BY id DESC LIMIT 1"
+        count, event_hash = self.con.execute(  # one statement, so both belong together
+            "SELECT COUNT(*), (SELECT hash FROM events ORDER BY id DESC LIMIT 1) FROM events"
         ).fetchone()
-        count = self.con.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        return {"event_count": count, "event_hash": row[0] if row else GENESIS}
+        return {"event_count": count, "event_hash": event_hash if count else GENESIS}
 
     @contextlib.contextmanager
     def _witness_guard(self):

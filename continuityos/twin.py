@@ -16,7 +16,10 @@ from typing import Any, Dict, List, Optional
 from .continuity import _current_record, _matches_scope, _scope_value, _unreviewed_record
 from .memory import Memory
 
-_PROHIBITION = re.compile(r"\b(?:never|not|don't|avoid|нельзя|не|запрещ\w*)\b", re.IGNORECASE)
+_PROHIBITION = re.compile(r"\b(?:never|not|cannot|\w+n['’]t|avoid|forbidden|prohibited|нельзя|не|запрещ\w*)\b",
+                          re.IGNORECASE)
+# Almost any two texts share something. A rule below this score has nothing to do with the action.
+_CONFLICT_SCORE = 0.15
 
 
 def _candidate(meta: Dict[str, Any]) -> bool:
@@ -160,7 +163,8 @@ class Twin:
         unreviewed = self._retrieve(proposed_action, ("canon", "rules"), k, scope,
                                      observed_at, candidates_only=True)
         hits = [{**item, "rule": item["text"], "relevance": item["score"]} for item in evidence]
-        flags = [item for item in hits if _PROHIBITION.search(item["rule"])]
+        flags = [item for item in hits
+                 if item["score"] > _CONFLICT_SCORE and _PROHIBITION.search(item["rule"])]
         if not hits:
             verdict_code = "INSUFFICIENT_ACCEPTED_EVIDENCE" if unreviewed else "INSUFFICIENT_EVIDENCE"
             verdict = "UNKNOWN — only unreviewed/excluded candidates were retrieved" if unreviewed else \

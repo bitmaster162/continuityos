@@ -1,6 +1,7 @@
 import tempfile, os
 os.environ["CONTINUITYOS_SILENCE_EMBED_WARN"] = "1"
 from continuityos.memory import Memory
+from continuityos.continuity import Continuity
 from continuityos.frontier import FrontierDesk
 
 def _d():
@@ -19,3 +20,10 @@ def test_far_domain_high_asym_tests_or_learns():
     dg = d.digest()
     assert dg["by_decision"]["TEST"] or dg["by_decision"]["LEARN"]
     assert dg["total"] == 1
+
+
+def test_handoff_does_not_call_a_signal_parked():
+    desk = _d()
+    desk.signal("ai-agents", "src", "a signal of the desk")
+    line = next(line for line in Continuity(memory=desk.m).handoff().splitlines() if "a signal of the desk" in line)
+    assert line.startswith("- frontier: ")
