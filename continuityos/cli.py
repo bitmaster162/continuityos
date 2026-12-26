@@ -1,5 +1,5 @@
 """ContinuityOS CLI.
-Memory:     cos remember | recall | namespaces | import | reembed
+Memory:     cos remember | recall | ask | namespaces | import | reembed
 Continuity: cos canon | frontier | loop | checkpoint | doctor | handoff | rules
 Twin:       cos predict | alignment
 RaaS:       cos usage (metering + plan quota)
@@ -142,6 +142,8 @@ def _main(argv=None):
     r = s.add_parser("remember"); r.add_argument("text"); r.add_argument("-n","--namespace",default="notes"); r.add_argument("-t","--tags",default=""); r.add_argument("-K","--key",default=None,help="semantic key: upsert (create-or-update) instead of append")
     fi = s.add_parser("find", help="Exact key lookup: current value under namespace/key (deterministic, not fuzzy)")
     fi.add_argument("namespace"); fi.add_argument("key")
+    from .ask import configure as configure_ask
+    configure_ask(s.add_parser("ask", help="Quote a supported local memory or return no_answer"))
     q = s.add_parser("recall"); q.add_argument("query"); q.add_argument("-k",type=int,default=5); q.add_argument("-n","--namespace",default=None)
     q.add_argument("--as-of",dest="as_of",default=None,help="ISO date/datetime: what was true THEN")
     q.add_argument("--current-only",action="store_true",help="hide superseded/expired facts")
@@ -237,6 +239,9 @@ def _main(argv=None):
         if a.close is None and (a.result or a.proof):
             ap.error("--result and --proof require --close")
 
+    if a.cmd == "ask":
+        from .ask import run
+        return run(a, ap)
     if a.cmd == "boot":
         from .boot import main as boot_main
         boot_args = []

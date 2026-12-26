@@ -5,8 +5,8 @@ Not a LoCoMo/LongMemEval leaderboard entry (those need real embeddings + an LLM
 judge). This measures what CoS is actually built to do well, on the DEFAULT
 zero-dep HashingEmbedder, so anyone can reproduce with `python bench/recall_bench.py`:
 
-  1. Recall@k   — keyword vs paraphrase queries (default embedder is weak on
-                  paraphrase by design; `pip install continuityos[fast]` fixes it).
+  1. Recall@k   — keyword vs paraphrase queries using the default embedder.
+                  See docs/local-search.md for a separate opt-in comparison.
   2. Knowledge-update / temporal correctness — after a fact is superseded, does
      `current_only` return the NEW value and `as_of=<old>` return the OLD one?
      (LoCoMo has NO knowledge-update questions; this is CoS's core wedge.)
@@ -204,7 +204,7 @@ def main():
     print("=" * 66)
     print(f"corpus: {total_mem} memories  |  build: {report['build_ms']} ms  |  db: SQLite (local)")
     print(f"recall@1/3/5  keyword    : {report['recall_keyword']['@1']:5}% / {report['recall_keyword']['@3']:5}% / {report['recall_keyword']['@5']:5}%")
-    print(f"recall@1/3/5  paraphrase : {report['recall_paraphrase']['@1']:5}% / {report['recall_paraphrase']['@3']:5}% / {report['recall_paraphrase']['@5']:5}%  (weak by design; [fast] embedder lifts this)")
+    print(f"recall@1/3/5  paraphrase : {report['recall_paraphrase']['@1']:5}% / {report['recall_paraphrase']['@3']:5}% / {report['recall_paraphrase']['@5']:5}%  (HashingEmbedder only)")
     print(f"knowledge-update (current_only picks NEW value) : {report['knowledge_update_current_pct']}%")
     print(f"temporal as-of  (as_of=<old> picks OLD value)   : {report['temporal_as_of_pct']}%")
     print(f"recall latency  p50/p95/mean : {report['recall_latency_ms']['p50']} / {report['recall_latency_ms']['p95']} / {report['recall_latency_ms']['mean']} ms")
