@@ -543,6 +543,11 @@ def main():
     except VectorMismatch as exc:
         # One line for the client's log. It goes to stderr: stdout belongs to the protocol.
         raise SystemExit(f"COS_MEMORY_HOLD: {exc}") from None
+    tools = TOOLS + ([OWNER_FORGET_TOOL] if srv._owner_forget_enabled else [])
+    return _serve(srv, tools)
+
+
+def _serve(srv, tools, *, server_name="continuityos"):
     # Read at most one bounded JSON-RPC frame and drain oversized lines.
     while True:
         line = sys.stdin.readline(MAX_STDIN_LINE_CHARS + 1)
@@ -561,16 +566,18 @@ def main():
             req = json.loads(line)
         except Exception:
             continue
+        if not isinstance(req, dict):
+            continue
         mid = req.get("id"); method = req.get("method")
         if method == "initialize":
             _send({"jsonrpc":"2.0","id":mid,"result":{
                 "protocolVersion":PROTOCOL,
                 "capabilities":{"tools":{}},
-                "serverInfo":{"name":"continuityos","version":__version__}}})
+                "serverInfo":{"name":server_name,"version":__version__}}})
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            _send({"jsonrpc":"2.0","id":mid,"result":{"tools":TOOLS + ([OWNER_FORGET_TOOL] if srv._owner_forget_enabled else [])}})
+            _send({"jsonrpc":"2.0","id":mid,"result":{"tools":tools}})
         elif method == "tools/call":
             p = req.get("params",{}) or {}
             try:

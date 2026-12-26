@@ -1,4 +1,4 @@
-"""Opt-in CPU inference from four pinned local data files. No model hub client."""
+"""Opt-in CPU inference from pinned local data files. No model hub client."""
 from __future__ import annotations
 
 import hashlib
@@ -20,8 +20,8 @@ _PINS = {
 }
 
 
-def _verified(root: Path, name: str) -> bytes:
-    size, expected = _PINS[name]
+def _verified(root: Path, name: str, pins=_PINS) -> bytes:
+    size, expected = pins[name]
     with (root / name).open("rb") as source:
         data = source.read(size + 1)
     if len(data) != size or hashlib.sha256(data).hexdigest() != expected:
@@ -30,9 +30,9 @@ def _verified(root: Path, name: str) -> bytes:
 
 
 class _Session:
-    def __init__(self, root: Path, name: str, weights: str):
-        tokenizer = _verified(root, f"{name}/tokenizer.json")
-        graph = _verified(root, f"{name}/onnx/{weights}")
+    def __init__(self, root: Path, name: str, weights: str, *, pins=_PINS):
+        tokenizer = _verified(root, f"{name}/tokenizer.json", pins)
+        graph = _verified(root, f"{name}/onnx/{weights}", pins)
         try:
             import numpy as np
             import onnxruntime as ort

@@ -17,6 +17,9 @@ from .memory import _review_excluded, _scope_matches, _valid
 from .store import Store
 
 
+_EXCLUDED = frozenset({"CANDIDATE", "QUARANTINED", "REJECTED", "UNREVIEWED", "PENDING"})
+
+
 @dataclass(frozen=True)
 class SearchHit:
     id: int
@@ -75,18 +78,30 @@ class LocalSearch:
                 if position >= self._max_rows:
                     raise ValueError("Namespace exceeds max_rows, refusing partial search")
                 meta = json.loads(row["meta"])
-                # Explicit withdrawal remains in force for historical lookups.
-                if str(meta.get("status", "")).upper() in {"DELETED", "REVOKED", "REJECTED"}:
+                if not isinstance(meta, dict):
+                    raise ValueError("Invalid memory metadata")
+                # Normalize review flags on input, without modifying the store.
+                flags = {key: str(meta.get(key, "")).strip().upper()
+                         for key in ("status", "review_status", "admission_status")}
+                meta.update(flags)
+                if (_review_excluded(meta) or meta.get("accepted", True) is not True
+                        or not _scope_matches(meta, scope)
+                        or any(value in _EXCLUDED for value in flags.values())
+                        or any(flags[k] in {"REVOKED", "DELETED"}
+                               for k in ("review_status", "admission_status"))):
                     continue
-                if (_review_excluded(meta) or not _scope_matches(meta, scope)
+                # A backdated replacement closes its predecessor at valid_from.
+                # Remember that boundary even when the correction has since
+                # expired or was withdrawn. Never send such text to a model.
+                if as_of is not None and _valid(
+                    {**meta, "valid_to": None}, row["created_at"], as_of, False, mtype, now
+                ):
+                    versions[row["id"]] = meta
+                if (flags["status"] in {"DELETED", "REVOKED"}
                         or not _valid(meta, row["created_at"], as_of, not history, mtype, now)):
                     continue
                 docs[row["id"]] = row["text"]
-                if as_of is not None:
-                    versions[row["id"]] = meta
-            # A backdated correction can overlap its predecessor until the
-            # correction was recorded. Only resolve mutually linked, eligible
-            # versions in the same scope. Preserve the underlying history.
+            # Only resolve reciprocal links in the same visible scope.
             for rid, meta in versions.items():
                 successor = meta.get("superseded_by")
                 if type(successor) is not int or successor <= rid or successor not in versions:
@@ -94,7 +109,7 @@ class LocalSearch:
                 other = versions[successor]
                 if (type(other.get("supersedes")) is int and other["supersedes"] == rid
                         and all(meta.get(k) == other.get(k) for k in ("project", "subject"))):
-                    del docs[rid]
+                    docs.pop(rid, None)
             keywords = {}
             if docs:
                 for row in store.keyword_search(query, namespace=namespace, limit=None):
@@ -104,10 +119,7 @@ class LocalSearch:
                             break
         return docs, keywords
 
-    def search(self, query: str, *, namespace: str, k: int = 5,
-               scope: dict[str, str] | None = None, mtype: str | None = None,
-               as_of: float | None = None, history: bool = False) -> list[SearchHit]:
-        """Rank at most five matches. Only an explicit history request includes old versions."""
+    def _eligible(self, query, namespace, k, scope, mtype, as_of, history):
         if type(k) is not int or not 1 <= k <= 5:
             raise ValueError("k must be between 1 and 5")
         if not isinstance(namespace, str) or not namespace.strip():
@@ -126,27 +138,38 @@ class LocalSearch:
         if as_of is not None and (type(as_of) not in (int, float) or not math.isfinite(as_of)):
             raise ValueError("Invalid timestamp")
 
-        docs, keywords = self._snapshot(query, namespace, as_of, history, scope, mtype)
-        for rid in self._vectors.keys() - docs.keys():
-            del self._vectors[rid]
+        return self._snapshot(query, namespace, as_of, history, scope, mtype)
+
+    @staticmethod
+    def _cosines(query, docs, encode, cache):
         if not docs:
-            return []
-        q = _unit(self._encode(query, query=True))
+            return {}
+        q = _unit(encode(query, query=True))
         scores = {}
         for rid, text in docs.items():
             digest = hashlib.sha256(text.encode("utf-8")).digest()
-            cached = self._vectors.get(rid)
+            cached = cache.get(rid)
             if cached is not None and cached[0] == digest:
                 v = cached[1]
             else:
-                v = _unit(self._encode(text, query=False))
+                v = _unit(encode(text, query=False))
             if len(q) != len(v):
                 raise ValueError("Local encoder dimension mismatch")
-            self._vectors[rid] = (digest, v)
-            similarity = sum(x * y for x, y in zip(q, v))
-            # A literal match can break a near tie without dominating cosine.
-            scores[rid] = similarity + 0.02 * keywords.get(rid, 0.0)
+            cache[rid] = (digest, v)
+            scores[rid] = sum(x * y for x, y in zip(q, v))
+        return scores
 
+    def search(self, query: str, *, namespace: str, k: int = 5,
+               scope: dict[str, str] | None = None, mtype: str | None = None,
+               as_of: float | None = None, history: bool = False) -> list[SearchHit]:
+        """Rank at most five matches. Only an explicit history request includes old versions."""
+        docs, keywords = self._eligible(query, namespace, k, scope, mtype, as_of, history)
+        for rid in self._vectors.keys() - docs.keys():
+            del self._vectors[rid]
+        scores = self._cosines(query, docs, self._encode, self._vectors)
+        for rid in scores:
+            # A literal match can break a near tie without dominating cosine.
+            scores[rid] += 0.02 * keywords.get(rid, 0.0)
         ids = sorted(docs, key=lambda rid: (-scores[rid], rid))[:5]
         logits = {}
         if self._pair is not None:

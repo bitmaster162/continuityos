@@ -5,6 +5,10 @@ words or a different language. It works on an existing ContinuityOS SQLite file.
 `Memory.recall`, stored vectors, the default CLI, MCP, and governance keep their
 existing ranking. Search results carry no authorization or acceptance.
 
+Use [cos ask](ask.md) if you need a single checked quote or an explicit
+no-answer result. It has its own pinned models and an optional fixed-scope
+MCP reader. A list of nearest neighbors alone cannot establish an answer.
+
 ## Filtering the existing MCP recall tool
 
 Use the following arguments to restrict standard MCP recall to current records

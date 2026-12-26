@@ -427,7 +427,7 @@ Full detail is in [THREAT_MODEL.md](THREAT_MODEL.md).
 - **The classifier is not an oracle.** It covers known shell/file/git patterns and typed paths where supplied; it does not understand arbitrary application logic or close every TOCTOU gap.
 - **Rollback is narrow and local-only.** The executor can snapshot supported explicit local file targets. Directories, symlinks, remote APIs, GitHub operations, messages, and remote transactions are not generally reversible through this module.
 - **The ledger is tamper-evident, not tamper-proof.** Concurrent appends are serialized, but there is no signature, separate writer identity, or external anchor by default.
-- **Default embeddings are intentionally lightweight.** `HashingEmbedder` is dependency-free and deterministic but semantically shallow. Installing extra dependencies alone leaves the default ranking unchanged. See [read-only local search](docs/local-search.md) to compare a multilingual model on the same records.
+- **Default embeddings are intentionally lightweight.** `HashingEmbedder` is dependency-free and deterministic but semantically shallow. Installing extra dependencies alone leaves the default ranking unchanged. See [read-only local search](docs/local-search.md) to compare a multilingual model on the same records. For a verbatim quote with a source ID or an explicit abstention, use [cos ask](docs/ask.md).
 - **Memory can go stale.** Use bi-temporal supersession/current-only retrieval for state-sensitive facts.
 - **Continuity requires discipline.** Skip checkpoints and doctor checks and the store can drift toward an unstructured log.
 - **Prompt-cache hygiene matters.** Dynamic values inside stable prefixes can defeat provider prompt caching.
