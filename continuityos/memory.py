@@ -94,6 +94,12 @@ def _valid(meta: Dict[str, Any], created_at: float, as_of: Optional[float],
     return valid_at and (as_of is not None or "superseded_by" not in meta)
 
 
+def _review_excluded(meta: Dict[str, Any]) -> bool:
+    return (meta.get("accepted") is False
+            or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
+            or meta.get("admission_status") in {"CANDIDATE", "QUARANTINED"})
+
+
 def _scope_matches(meta: Dict[str, Any], scope: Optional[Dict[str, Any]],
                    include_global: bool = False) -> bool:
     if scope is None:
@@ -112,7 +118,7 @@ class Memory:
             if not _os.environ.get("CONTINUITYOS_SILENCE_EMBED_WARN"):
                 import sys as _sys
                 print("[continuityos] using zero-dep HashingEmbedder (weak semantic recall). "
-                      "For real synonym/paraphrase matching: pip install 'continuityos[fast]'. "
+                      "Select an embedder explicitly. Installing extras alone leaves this default unchanged. "
                       "Silence: CONTINUITYOS_SILENCE_EMBED_WARN=1", file=_sys.stderr)
         self.embed = HashingEmbedder() if embedder is None else embedder
         if not callable(self.embed):
@@ -239,9 +245,7 @@ class Memory:
 
         def eligible(row):
             meta = json.loads(row["meta"])
-            if exclude_unreviewed and (meta.get("accepted") is False
-                    or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
-                    or meta.get("admission_status") in {"CANDIDATE", "QUARANTINED"}):
+            if exclude_unreviewed and _review_excluded(meta):
                 return False
             return (_valid(meta, row["created_at"], as_of, current_only, mtype, now)
                     and _scope_matches(meta, scope, include_global))
