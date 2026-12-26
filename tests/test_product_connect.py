@@ -88,6 +88,20 @@ def test_entry_carries_the_embedder_and_keeps_other_variables(tmp_path, monkeypa
     assert env() == {"HTTPS_PROXY": "http://proxy"}
 
 
+def test_entry_keeps_the_other_fields_of_the_user():
+    server = {"command": "python", "args": ["-m", "continuityos.mcp_server", "--db", "new.db"]}
+    mine = {"command": "old", "args": ["--policy", "x"], "type": "stdio", "timeout": 120, "alwaysAllow": ["recall"]}
+    config = {"mcpServers": {"continuityos": mine, "other": {"url": "https://other.example"}}, "theme": "dark"}
+    before = json.dumps(config)
+    patched = connect._patch_config(config, server)
+    assert patched["mcpServers"]["continuityos"] == {**server, "type": "stdio", "timeout": 120, "alwaysAllow": ["recall"]}
+    assert patched["mcpServers"]["other"] == {"url": "https://other.example"} and patched["theme"] == "dark"
+    assert json.dumps(config) == before
+    remote = {"type": "http", "url": "https://memory.example/mcp", "headers": {"X": "1"}, "env": {"A": "1"}}
+    for entry in (remote, {**remote, "command": None}, {**remote, "command": "old"}):
+        assert connect._patch_config({"mcpServers": {"continuityos": entry}}, server)["mcpServers"]["continuityos"] == server
+
+
 def test_verification_does_not_lend_the_variables_of_this_shell(tmp_path, monkeypatch):
     seen = {}
 

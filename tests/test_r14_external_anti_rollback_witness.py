@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from continuityos.gate import cli
+from continuityos.gate import cli, witness_migrate
 from continuityos.gate.broker import GateBroker
 from continuityos.gate.ledger import GENESIS, Ledger
 from continuityos.gate.policy import default_policy
@@ -58,11 +58,10 @@ def _script(tmp_path):
     return script
 
 
-def _preflight(broker, tmp_path, request_id="r14"):
-    script = _script(tmp_path)
-    result = broker.preflight_exec(
-        request_id, [sys.executable, str(script)], str(tmp_path), []
-    )
+def _preflight(broker, tmp_path, request_id="r14", argv=None):
+    argv = argv or [sys.executable, str(_script(tmp_path))]
+    result = broker.preflight_exec(request_id, argv, str(tmp_path), [])
+    # The temporary folder may lie inside the home folder, which is protected.
     assert result["decision"] in ("ALLOW", "REQUIRE_CONFIRMATION"), result
     if result["decision"] == "REQUIRE_CONFIRMATION":
         with broker._ledger() as ledger:
@@ -251,8 +250,184 @@ def test_witness_mode_concurrency_has_one_effect(authority_broker, tmp_path):
         results = list(pool.map(
             lambda b: b.execute_preflight("r14"), (broker, other)
         ))
-    assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    # The second client meets the running command or its finished result.
+    assert sorted(result["state"] for result in results) in (["CACHED", "TERMINAL"], ["HELD", "TERMINAL"])
     assert (tmp_path / "effect.txt").read_text() == "x"
+
+
+@pytest.mark.parametrize("position", [*range(8), None])
+def test_appends_without_the_witness_lock_do_not_break_the_witness(authority_broker, tmp_path, position):
+    """The hook and the CLI write to the same ledger, between any two reads, and know nothing of the witness."""
+    witness, reads = authority_broker.witness, []
+    with Ledger(authority_broker.ledger_path) as hook, authority_broker._ledger() as ledger:
+
+        def append_before(statement):
+            if statement.startswith("SELECT"):
+                if position in (None, len(reads)):
+                    hook.append("preflight", {"n": len(reads)})
+                reads.append(statement)
+
+        ledger.con.set_trace_callback(append_before)
+        with witness.locked():
+            document = witness.advance(ledger)
+        frontier = ledger.frontier()
+        ledger.con.set_trace_callback(None)
+        hashes = [GENESIS] + [row["hash"] for row in ledger.con.execute("SELECT hash FROM events ORDER BY id")]
+        for state in (document, frontier):
+            assert state["event_hash"] == hashes[state["event_count"]]
+    assert _preflight(authority_broker, tmp_path, "after")["state"] == "PREFLIGHTED"
+
+
+def test_the_witness_is_read_under_its_lock(authority_broker, tmp_path, monkeypatch):
+    """Another process replaces the file; a reader in between would see two files."""
+    depths, read = [], WitnessAuthority.read
+
+    def spy(self):
+        depths.append(getattr(self._state.local, "depth", 0))
+        return read(self)
+
+    monkeypatch.setattr(WitnessAuthority, "read", spy)
+    again = GateBroker(registry_path=authority_broker.registry_path, ledger_path=authority_broker.ledger_path,
+                       witness_path=authority_broker.witness.path)
+    assert _preflight(again, tmp_path)["state"] == "PREFLIGHTED"
+    assert again.execute_preflight("r14")["state"] == "TERMINAL"
+    assert depths and min(depths) > 0
+
+
+def test_a_new_home_is_set_up_by_one_server_at_a_time(tmp_path, monkeypatch):
+    held = []
+    for owner, name in ((GateBroker, "_prepare_registry"), (Ledger, "_prepare")):
+        def spy(self, *args, _prepare=getattr(owner, name)):
+            held.append(self.witness._state.local.depth > 0)
+            return _prepare(self, *args)
+        monkeypatch.setattr(owner, name, spy)
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    GateBroker(registry_path, ledger_path, witness_path=witness_path)
+    assert held == [True, True]
+
+
+def test_a_failed_start_does_not_keep_the_ledger_locked(authority_broker, monkeypatch):
+    def fail_inside_a_transaction(self, ledger):
+        ledger.con.execute("INSERT INTO events(kind) VALUES('unfinished')")
+        raise WitnessError("stop")
+
+    monkeypatch.setattr(WitnessAuthority, "reconcile_ledger", fail_inside_a_transaction)
+    with pytest.raises(WitnessError) as kept:  # a server keeps the error, and with it the failed object
+        authority_broker._ledger()
+    other = sqlite3.connect(authority_broker.ledger_path, timeout=0.2)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+    finally:
+        other.close()
+    assert "stop" in str(kept.value)
+
+
+_CLIENT = (  # another client on the same home: python client.py <folder> <package>
+    "import os, sys, time\n"
+    "folder = sys.argv[1]\n"
+    "sys.path.insert(0, sys.argv[2])\n"
+    "from continuityos.gate.broker import GateBroker\n"
+    "broker = GateBroker(os.path.join(folder, 'registry.db'), os.path.join(folder, 'ledger.db'),\n"
+    "                    witness_path=os.path.join(folder, 'outside', 'witness.json'))\n"
+)
+
+
+def _package_folder():
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__))))
+
+
+def test_a_running_command_does_not_hold_up_other_clients(authority_broker, tmp_path):
+    (tmp_path / "waits.py").write_text(
+        "import os, sys, time\n"
+        "open('started.txt', 'w').close()\n"
+        "end = time.time() + 30\n"
+        "while not os.path.exists('answer.txt'):\n"
+        "    if time.time() > end: sys.exit(3)\n"
+        "    time.sleep(0.05)\n", encoding="utf-8")
+    (tmp_path / "client.py").write_text(
+        _CLIENT +
+        "while not os.path.exists(os.path.join(folder, 'started.txt')): time.sleep(0.02)\n"
+        "same = broker.execute_preflight('long')['reasons'][0]\n"
+        "broker.preflight_exec('short', ['git', 'status'], folder)\n"
+        "short = broker.execute_preflight('short')['state']\n"
+        "with open(os.path.join(folder, 'new.txt'), 'w') as out: out.write(short + ' ' + same)\n"
+        "os.replace(os.path.join(folder, 'new.txt'), os.path.join(folder, 'answer.txt'))\n", encoding="utf-8")
+    _preflight(authority_broker, tmp_path, "long", [sys.executable, str(tmp_path / "waits.py")])
+    client = subprocess.Popen([sys.executable, str(tmp_path / "client.py"), str(tmp_path), _package_folder()])
+    try:
+        result = authority_broker.execute_preflight("long")
+    finally:
+        client.wait(timeout=60)
+    assert (result["state"], result["exit_code"]) == ("TERMINAL", 0)
+    answer = (tmp_path / "answer.txt").read_text()
+    assert answer.startswith("TERMINAL execution attempt is ATTEMPT_STARTED: another client runs it"), answer
+
+
+def test_two_threads_of_one_broker_do_not_block_each_other(authority_broker, tmp_path):
+    """One thread runs a command, the other prepares the next one."""
+    (tmp_path / "sleep.py").write_text("import time; time.sleep(1.5)\n", encoding="utf-8")
+    (tmp_path / "client.py").write_text(
+        _CLIENT +
+        "import threading\n"
+        "from continuityos.gate.policy import default_policy\n"
+        "policy = default_policy()\n"
+        "policy['effect_decision'] = dict.fromkeys(policy['effect_decision'], 'ALLOW')\n"
+        "policy['missing_paths_decision'] = 'ALLOW'\n"
+        "policy['protected_paths'] = []\n"
+        "broker._policy_snapshot = policy\n"
+        "first = broker.preflight_exec('long', [sys.executable, os.path.join(folder, 'sleep.py')], folder)\n"
+        "states = [first['decision']]\n"
+        "run = threading.Thread(target=lambda: states.append(broker.execute_preflight('long')['state']))\n"
+        "run.start()\n"
+        "time.sleep(0.5)\n"
+        "states.append(broker.preflight_exec('next', ['git', 'status'], folder)['state'])\n"
+        "run.join()\n"
+        "sys.exit(0 if states == ['ALLOW', 'PREFLIGHTED', 'TERMINAL'] else str(states))\n", encoding="utf-8")
+    subprocess.run([sys.executable, str(tmp_path / "client.py"), str(tmp_path), _package_folder()],
+                   check=True, timeout=60)
+
+
+def test_a_command_may_use_the_gate_tools_itself(authority_broker, tmp_path):
+    (tmp_path / "client.py").write_text(
+        _CLIENT + "sys.exit(broker.preflight_exec('inner', ['git', 'status'], folder)['state'] != 'PREFLIGHTED')\n",
+        encoding="utf-8")
+    (tmp_path / "agent.py").write_text(
+        "import subprocess, sys\n"
+        "sys.exit(subprocess.run([sys.executable, *sys.argv[1:]], timeout=30).returncode)\n", encoding="utf-8")
+    argv = [sys.executable, str(tmp_path / "agent.py"), str(tmp_path / "client.py"), str(tmp_path), _package_folder()]
+    _preflight(authority_broker, tmp_path, "outer", argv)
+    result = authority_broker.execute_preflight("outer")
+    assert (result["state"], result["exit_code"]) == ("TERMINAL", 0), result
+
+
+def test_brokers_of_several_processes_work_beside_a_hook(tmp_path):
+    paths = [str(tmp_path / name) for name in ("registry.db", "ledger.db", "witness.json")]
+    GateBroker(registry_path=paths[0], ledger_path=paths[1], witness_path=paths[2])
+    client = (
+        "import json, sys\n"
+        "from continuityos.gate.broker import GateBroker\n"
+        "held = []\n"
+        "for n in range(10):\n"
+        "    broker = GateBroker(registry_path=sys.argv[1], ledger_path=sys.argv[2], witness_path=sys.argv[3])\n"
+        "    result = broker.preflight_exec(f'{sys.argv[5]}-{n}', ['git', 'status'], sys.argv[4])\n"
+        "    held += [] if result['state'] == 'PREFLIGHTED' else [result['reasons']]\n"
+        "print(json.dumps(held))\n"
+    )
+    hook = (
+        "import sys\n"
+        "from continuityos.gate.ledger import Ledger\n"
+        "for n in range(150):\n"
+        "    with Ledger(sys.argv[2]) as ledger:\n"
+        "        ledger.append('preflight', {'n': n})\n"
+        "print([])\n"
+    )
+    children = [
+        subprocess.Popen([sys.executable, "-c", code, *paths, str(tmp_path), str(number)],
+                         stdout=subprocess.PIPE, text=True, cwd=os.getcwd())
+        for number, code in enumerate((client, client, client, hook))
+    ]
+    assert [json.loads(child.communicate(timeout=240)[0]) for child in children] == [[], [], [], []]
 
 
 def test_explicit_offline_r13_migration(tmp_path):
@@ -410,6 +585,57 @@ def test_offline_migration_of_a_ledger_that_never_had_a_broker(tmp_path, monkeyp
     _preflight(broker, tmp_path, "first-request")
     assert broker.execute_preflight("first-request")["state"] == "TERMINAL"
     assert (tmp_path / "effect.txt").read_text() == "x"
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_offline_migration_beside_a_hook_that_keeps_writing(tmp_path, monkeypatch, interrupted):
+    monkeypatch.setattr(GateBroker, "_load_adapter", _allow)
+    state = ledger_path, registry_path, witness_path = _state(tmp_path)
+    hook = Ledger(ledger_path)
+    for name in ("durable_atomic_write", "_commit_metadata"):
+        def step(*args, _step=getattr(witness_migrate, name), _name=name):
+            if interrupted and _name == "_commit_metadata":
+                raise OSError("killed")
+            hook.append("preflight", {"before": _name})
+            _step(*args)
+            hook.append("preflight", {"after": _name})
+        monkeypatch.setattr(witness_migrate, name, step)
+    try:
+        hook.append("preflight", {"n": 1})
+        if interrupted:
+            with pytest.raises(OSError):
+                migrate(*state)
+            monkeypatch.undo()
+            monkeypatch.setattr(GateBroker, "_load_adapter", _allow)
+            hook.append("preflight", {"n": 2})
+        result = migrate(*state)
+        assert (result["event_count"], result["event_hash"]) == tuple(hook.frontier().values())
+    finally:
+        hook.close()
+    broker = GateBroker(registry_path, ledger_path, witness_path=witness_path)
+    _preflight(broker, tmp_path)
+    assert broker.execute_preflight("r14")["state"] == "TERMINAL"
+
+
+def test_offline_migration_completes_a_first_start_that_was_killed(tmp_path):
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    WitnessAuthority(witness_path, ledger_path, registry_path).bootstrap()
+    with Ledger(ledger_path) as hook:
+        hook.append("preflight", {"n": 1})
+    with pytest.raises(WitnessError, match="witness_migrate"):
+        GateBroker(registry_path, ledger_path, witness_path=witness_path)
+    assert migrate(ledger_path, registry_path, witness_path)["event_count"] == 1
+    GateBroker(registry_path, ledger_path, witness_path=witness_path)
+
+
+@pytest.mark.parametrize("count, event_hash", [(1, "5" * 64), (3, "5" * 64)])
+def test_offline_migration_refuses_the_witness_of_another_ledger(tmp_path, count, event_hash):
+    ledger_path, registry_path, witness_path = _state(tmp_path)
+    with Ledger(ledger_path) as ledger:
+        ledger.append("preflight", {"n": 1})
+    (tmp_path / "witness.json").write_bytes(_canonical(_document("7" * 64, count, event_hash)))
+    with pytest.raises(WitnessError, match="does not match the ledger"):
+        migrate(ledger_path, registry_path, witness_path)
 
 
 @pytest.mark.parametrize("trace", ["request", "state_id"])

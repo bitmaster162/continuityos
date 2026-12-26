@@ -1,7 +1,28 @@
-## [0.10.4] — 2026-12-24
+## [0.10.4] — 2026-12-25
 
 Upgrade steps and an overview of everything since 0.10.3 are in
 [RELEASE_NOTES_0.10.4.md](RELEASE_NOTES_0.10.4.md).
+
+### Rules and several clients (2026-12-25)
+
+- A rule in `canon` or `rules` conflicts with a command again only when it is about the command, as in
+  0.10.3. Since 2026-11-29 nearly every command conflicted with every prohibitive rule, `git status`
+  included. Rules with `cannot` count as prohibitive again, and now also those with `forbidden`,
+  `prohibited`, `can't` and typographic apostrophes.
+- The hook and the CLI append to the ledger without the witness lock. An append between two reads of the
+  broker held the request, or wrote a witness that did not match the ledger, and then the execution tools
+  stayed on hold for good. The broker now reads the ledger in one snapshot, and the witness only under its
+  lock. `witness_migrate` accepts events that arrive while it runs, and completes a first start that was
+  killed.
+- Two servers that made their first gate call at the same moment in a new home could leave the ledger
+  locked: the hook then denied every command until one of them was stopped. They now take turns, and a
+  failed start closes its connection.
+- `execute_preflight` no longer holds the witness lock while the command runs, unless a hardware anchor (R15)
+  is configured. A long command does not keep other clients waiting, and a command may use the gate tools
+  itself. A client that asks for a request that another one is running gets `HELD` with that reason, and the
+  result when it asks again later.
+- The hook names a conflicting rule first. A signal of the frontier desk is no longer called `parked`.
+- `cos connect` keeps every field that the user added to its entry, not only the variables.
 
 ### Upgrade from 0.10.3 (2026-12-24)
 

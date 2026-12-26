@@ -48,6 +48,10 @@ def _current_record(meta: Dict[str, Any], created_at: float, now: float) -> bool
     return start is not None and start <= now and (end is None or now < end)
 
 
+def _frontier_kind(row: Dict[str, Any]) -> str:
+    return row["meta"].get("kind") or (row["tags"][0] if row["tags"] else "parked")
+
+
 def _unreviewed_record(meta: Dict[str, Any]) -> bool:
     return (meta.get("accepted") is False
             or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
@@ -175,7 +179,7 @@ class Continuity:
     def _latest_frontiers(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         latest: Dict[str, Dict[str, Any]] = {}
         for row in rows:
-            kind = row["meta"].get("kind") or (row["tags"][0] if row["tags"] else "parked")
+            kind = _frontier_kind(row)
             previous = latest.get(kind)
             if previous is None or (row["meta"].get("ts", 0), row["id"]) > (
                 previous["meta"].get("ts", 0), previous["id"],
@@ -187,8 +191,7 @@ class Continuity:
                   subject: Optional[str] = None, now: Optional[float] = None) -> Dict[str, Optional[str]]:
         rows = self._latest_frontiers(self._dump("frontier", current_only=True,
                                                   project=project, subject=subject, now=now))
-        return {row["meta"].get("kind") or (row["tags"][0] if row["tags"] else "parked"): row["text"]
-                for row in rows}
+        return {_frontier_kind(row): row["text"] for row in rows}
 
     def add_loop(self, text: str, tags: Optional[List[str]] = None, *,
                  project: Optional[str] = None, subject: Optional[str] = None) -> int:
@@ -337,7 +340,7 @@ class Continuity:
         out.append("\n## Canon (non-negotiable)")
         out += [f"- [mem:{row['id']}] {row['text']}" for row in payload["canon"]] or ["- (none)"]
         out.append("\n## Frontiers")
-        out += [f"- {row['meta'].get('kind', 'parked')}: {one_item(row['text'])} [mem:{row['id']}]"
+        out += [f"- {one_item(_frontier_kind(row))}: {one_item(row['text'])} [mem:{row['id']}]"
                 for row in payload["frontiers"]] or ["- (none)"]
         out.append("\n## Open loops")
         out += [f"- [#{row['id']}] {one_item(row['text'])}" for row in payload["open_loops"]] or ["- (none)"]

@@ -148,6 +148,9 @@ def main():
         # Any other exit code would let the tool call go ahead unassessed.
         return _emit("deny", f"ContinuityOS: no decision, {type(exc).__name__}: {str(exc)[:200]} (fail-closed)")
     perm = _MAP.get(decision, "ask")
+    # Three reasons fit. A rule of the owner tells more than the class of the command.
+    rules = [text for text in reasons if text.startswith("conflicts with your canon")][:1]
+    reasons = rules + [text for text in reasons if text not in rules]
     reason = f"ContinuityOS [{decision}]: " + "; ".join(reasons[:3])
     if perm:
         return _emit(perm, reason)
