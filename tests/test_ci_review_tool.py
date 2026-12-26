@@ -14,6 +14,48 @@ from tools import ci_review
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_index_console_only_reports_counts_while_receipt_keeps_details(
+    tmp_path, monkeypatch, capsys
+):
+    from argparse import Namespace
+
+    marker = "synthetic-private-path"
+    args = Namespace(manifest=tmp_path / "index.json", scan_output=tmp_path / "scan.json")
+    tracked = f"{marker}/readme.md"
+
+    def fake_git(root, *arguments, text=False):
+        if arguments == ("rev-parse", "--show-toplevel"):
+            return str(tmp_path)
+        if arguments == ("ls-files", "--stage", "-z"):
+            return f"100644 {'1' * 40} 0\t{tracked}\0".encode()
+        if arguments == ("cat-file", "blob", "1" * 40):
+            return b"ordinary text"
+        if arguments == ("rev-parse", "HEAD"):
+            return "2" * 40
+        raise AssertionError(arguments)
+
+    monkeypatch.setattr(ci_review, "_git", fake_git)
+    for filename, expected, status in ((".env", 1, "FAIL"), ("readme.md", 0, "PASS")):
+        tracked = f"{marker}/{filename}"
+        assert ci_review.exact_index(args) == expected
+        console = capsys.readouterr()
+        assert marker not in console.out + console.err
+        assert json.loads(console.out) == {
+            "scanned_entries": 1,
+            "allowlisted_fixture_count": 0,
+            "finding_count": expected,
+            "status": status,
+        }
+        receipt = json.loads(args.scan_output.read_text(encoding="utf-8"))
+        assert receipt["status"] == status
+        assert receipt["finding_count"] == expected
+        assert len(receipt["findings"]) == expected
+        if expected:
+            assert receipt["findings"] == [
+                {"path": tracked, "pattern": "tracked_dotenv", "offset": 0}
+            ]
+
+
 class _AsciiOnlyStream:
     encoding = "ascii"
 
