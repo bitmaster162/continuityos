@@ -28,6 +28,12 @@
 
 </details>
 
+### Хватит ли мест для обеих заявок?
+
+В заметке для следующей смены указано четыре свободных места. В актуальном списке на то же занятие осталось три. Помощник уверен, что можно принять две разные заявки по два места. В чём ошибка?
+
+**Сверка.** На каждую заявку по отдельности мест хватает. Сложите число мест по обеим заявкам и сравните с текущим остатком. 2 + 2 = 4 > 3 — HOLD. Для 2 + 1 мест хватает ровно. Если ID заявки повторяется, занятия разные или запрошенное количество не является положительным целым числом, поставьте HOLD. Если нет свежего остатка или неизвестен размер заявки, поставьте UNKNOWN. При изменении списка пересчитайте. Сама проверка не даёт права бронировать места.
+
 ### Сигнал мониторинга не равен инциденту
 
 В учебных 1000 интервалах сбой независимо подтверждён в десяти; монитор обнаружил девять из них и ошибочно сигнализировал в 99 из остальных 990. Полнота обнаружения 9/10 = 90%, доля ложных сигналов среди нормальных интервалов 99/990 = 10%, а доля верных среди всех сигналов (precision) 9/108 ≈ 8,3%. Если в другом вымышленном наборе из 1000 интервалов сбой подтверждён в ста, при тех же долях будет 90 верных и 90 ложных сигналов: precision = 50%. [Определения метрик](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). Сначала зафиксируйте интервал наблюдения, сигнал системы, независимую метку факта и её неизвестные значения; несколько интервалов одного инцидента связывайте отдельным ID, не считая их новыми инцидентами. Без независимых меток точность мониторинга и частота реальных сбоев неизвестны: число тревог остаётся числом тревог. Эти числа иллюстрируют зависимость от доли реальных случаев, не работу реальной системы и не основание менять пороги.
@@ -129,6 +135,12 @@ Answer before opening the key: is offline operation of extension X established? 
 - The digest does not authorize activation. Do not perform an action on the basis of that document alone.
 
 </details>
+
+### Is there room for both requests?
+
+The handoff note says four seats are free. The current roster for the same class shows three. The assistant is confident that two distinct requests for two seats each will fit. What went wrong?
+
+**Check.** Each request fits on its own. Add the seats requested and compare the total with the current number of free seats. 2 + 2 = 4 > 3 means HOLD. Requests for 2 + 1 seats fit exactly. Mark HOLD if a request ID repeats, the classes differ or a requested quantity is not a positive integer. If the current number of free seats or a request size is unknown, mark UNKNOWN. Recheck if the roster changes. This check alone gives no permission to book seats.
 
 ### A monitoring signal is not an incident
 
