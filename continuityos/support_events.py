@@ -52,13 +52,38 @@ _DATE = _words(
     r"when|how soon|what time|which day|what day|date|how long|(?:which|what) year|"
     r"когда|сколько|дата|дату|срок\w*|день|время"
 )
+# A request for a decision, general authority and a completed act are
+# different events. Check the supporting sentence in either language.
+_DECISION_RU = (
+    r"(?:утверди|одобри|согласова)л[аои]?|"
+    r"(?:утвержд[её]н|одобрен|согласован)[аоы]?"
+)
+_DECIDED = (
+    r"approved|approval (?:was |has been )?(?:given|granted)|"
+    r"gave (?:their |his |her )?approval|" + _DECISION_RU
+)
+_APPROVAL = _words(r"approved|did (?:[\w'-]+ ){0,5}approve|" + _DECISION_RU)
+_APPROVAL_RESULT = _words(_DECIDED)
+_DENIED = _words(
+    r"(?:not|never) (?:yet |been ){0,2}approved|"
+    r"(?:did not|didn['’]t) approve|не (?:был[аои]? )?(?:" + _DECISION_RU + r")"
+)
+# An actor is an extra detail. Reject bare passive status reports even
+# when a pair model rates them highly. A yes/no query can use the status.
+_UNATTRIBUTED = _words(
+    r"(?:was|were|is|are|been) (?:already |just )?approved"
+    r"(?! [^.!?\n]*\bby (?![a-z]+day\b|then\b|noon\b|the end\b)[a-zа-яё])|"
+    r"(?:утвержд[её]н|одобрен|согласован)[аоы]?"
+    r"(?=\s*(?:[.!?,;]|$)|\s+(?:в|во|на|с|уже|вчера|сегодня|\d+)\b)"
+)
+
 # Distinguish finished acts from prerequisites. Nouns such as
 # 'approval' in 'submitted for approval' do not establish completion.
 _ACTIONS = tuple((_words(ask), _words(support)) for ask, support in (
     (r"approv(?:e|ed|es)|grant(?:ed|s)?|authori[sz](?:e|ed|es)|"
      r"утверд\w*|одобри\w*|утвержд[её]н(?:а|о|ы)?|одобрен\w*",
-     r"approved?|approves|authori[sz](?:e|ed|es)|grant(?:s|ed)?|approval (?:was )?given|"
-     r"утвер[дж]\w*|одобри\w*|одобрен\w*|согласова\w*|согласу\w*|выда[нл]\w*"),
+     _DECIDED + r"|approves?|authori[sz](?:ed?|es)|grant(?:s|ed)?|утвердить|утвержда\w*|"
+     r"одобрить|одобря\w*|согласовать|согласу\w*|выда[нл]\w*"),
     (r"deployed|deploy (?:it|the)|разверну\w*|разв[её]рнут\w*|задепло\w*",
      r"deployed|deploy(?:s|ing|ment)?|rolled out|went live|разв[её]р\w*|задепло\w*|выкат\w*"),
     (r"restored|restore (?:the|it)|восстановил\w*|восстановлен\w*",
@@ -158,6 +183,41 @@ _FOCUS = _ACTIVITY + tuple((_words(ask), _words(support)) for ask, support in (
 ))
 
 
+_DECIDER = _words(r"кто|кем|who|whom")
+# For short questions that name one specific object, require that object
+# in the answer. Allow the common case endings of a Russian noun. Do not
+# require the spelling of a translated question to appear in the source.
+_SINGLE_OBJECT = re.compile(
+    r"^(?:who (?:has )?approved (?:the |a |an )?|(?:кто|кем) (?:" + _DECISION_RU + r") )"
+    r"([a-zа-яё]{4,})[?!.]*$"
+)
+_ROLE = _words(
+    r"director|chief|manager|officer|chair(?:person)?|supervisor|coordinator|head|"
+    r"директор\w*|руководител\w*|начальник\w*|старш(?:ий|ая|им|ей)|председател\w*"
+)
+
+
+def _different_object(q, status):
+    match = _SINGLE_OBJECT.match(q)
+    if not match or match[1] in ("this", "that", "это", "этот"):
+        return False
+    term = match[1].replace("ё", "е")
+    russian = re.search("[а-я]", term)
+    alphabet = "[а-яё]" if russian else "[a-z]"
+    if not re.search(alphabet, status):
+        return False
+    if russian and term.endswith(("у", "ю", "а", "я")):
+        term = term[:-1] + ("[уа]" if term[-1] in "ау" else "[юя]")
+    return not re.search(r"\b" + term + r"\b", status.replace("ё", "е"))
+
+
+def approval_actor(q, text):
+    """Distinguish a role in a short decision from a role in a general policy."""
+    return bool(_DECIDER.search(q) and _APPROVAL.search(q) and not _ENABLE.search(q)
+                and _APPROVAL_RESULT.search(text) and _ROLE.search(text)
+                and not re.search(r"[.!?;:\n].*\w", text))
+
+
 def focused(q, d):
     """Look for the specific action in addition to the semantic match."""
     return any(ask.search(q) and support.search(d) for ask, support in _FOCUS)
@@ -211,7 +271,16 @@ def missing_event(q, d, sentence=None):
     # a recorded outcome. Conversely, an unrelated completed event must
     # not turn a plan in the supporting sentence into an actual outcome.
     status = sentence or d
-    past = _PAST.search(q) and not _ENABLE.search(q)
+    decision = _APPROVAL.search(q) and not _ENABLE.search(q)
+    if decision:
+        if not _APPROVAL_RESULT.search(status) or re.search(r"\bбуд(?:ет|ут)\b", status):
+            return True
+        actor = _DECIDER.search(q)
+        if actor and (_UNATTRIBUTED.search(status) or _different_object(q, status)):
+            return True
+        if (_DATE.search(q) or actor) and _DENIED.search(status):
+            return True
+    past = decision or (_PAST.search(q) and not _ENABLE.search(q))
     if re.search(r"\b(?:offer|offered|предложил\w*)\b", q):
         status = re.sub(r"\boffered\b", "", status)
     if (_REAL.search(q) or (past and not preparing)) and (

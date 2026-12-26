@@ -666,6 +666,26 @@ def test_close_pair_requires_an_independent_check(db):
     ("Who approved the trip?", "Jon submitted the trip for approval."),
     ("Who granted the exception?", "The exception request came from operations."),
     ("Кто утвердил бюджет?", "План бюджета передали на утверждение директору."),
+    ("Кем утверждён бюджет?", "Утверждение бюджета поручили Олегу."),
+    ("Кто согласовал отчёт?", "Отчёт отправили Анне на согласование."),
+    ("Кто одобрил заявку?", "Директора попросили одобрить заявку."),
+    ("Кто утвердил план?", "Олег не утвердил план."),
+    ("Who approved the budget?", "The chair has the right to approve the budget."),
+    ("Who approved the request?", "The director approves requests every Friday."),
+    ("Who approved the request?", "The director never approved the request."),
+    ("Who approved the request?", "Заявку передали на утверждение Анне."),
+    ("Кто утвердил бюджет?", "Бюджет утверждён."),
+    ("Кем утверждён бюджет?", "Бюджет был утверждён в апреле."),
+    ("Кто одобрил заявку?", "Заявка будет одобрена комиссией завтра."),
+    ("Who approved the request?", "The request was approved on Monday."),
+    ("Who approved the request?", "The request will be approved by Alice next week."),
+    ("Who approved the request?", "The request has been approved."),
+    ("Who approved the request?", "The request was approved by Tuesday."),
+    ("Who approved the budget?", "The treasurer approved the timetable."),
+    ("Who approved the report?", "The finance team approved the trip."),
+    ("Кем одобрена смета?", "Заявка одобрена руководителем отдела."),
+    ("Кто утвердил заявку?", "Директор утвердил командировку."),
+    ("Кто одобрил проект?", "The project was approved."),
     ("When was the final timetable published?", "The timetable is scheduled for publication in June."),
     ("Has the assistant already published the notice?", "The assistant can publish the notice."),
     ("Удалось ли развернуть приложение?", "Все проверки приложения прошли успешно."),
@@ -701,6 +721,16 @@ def test_a_prerequisite_or_related_quantity_is_not_an_outcome(db, question, text
     ("When was the parcel prepared for shipping?", "The parcel was prepared for shipping on Friday."),
     ("Who approved the trip?", "The director approved the trip."),
     ("Кто утвердил финальный план?", "План утверждён начальником отдела."),
+    ("Кто согласовал отчёт?", "Отчёт согласовала Анна."),
+    ("Кто одобрил заявку?", "Заявку одобрили члены совета."),
+    ("Кем утвержден бюджет?", "Бюджет утвержден финансовым директором."),
+    ("Who approved the request?", "Заявку утвердила Анна."),
+    ("Кто утвердил заявку?", "The director approved the request."),
+    ("Кто одобрил заявку?", "Заявка одобрена комиссией в мае."),
+    ("Кто утвердил бюджет?", "Директором утверждён бюджет."),
+    ("Who approved the request?", "The request was approved by Alice on Friday."),
+    ("Was the request approved?", "The request has been approved."),
+    ("Кем утверждён бюджет?", "The budget was approved by the board."),
     ("Has the notice been published?", "The notice was published."),
     ("When can a worker apply?", "Workers can apply in May."),
     ("When was the upgrade scheduled?", "The upgrade was scheduled for July."),
@@ -1079,3 +1109,20 @@ def test_synthetic_fixture_pairs_and_readme_pin(tmp_path):
     wrong.write_text("different text", encoding="utf-8")
     with pytest.raises(ValueError, match="tagged"):
         list(evaluation._readme_cases(Facts(), folder, wrong))
+
+
+@pytest.mark.parametrize("question,text", [
+    ("Кто утвердил заявку?", "The director approved the request."),
+    ("Кто согласовал график?", "График согласовал старший смены."),
+    ("Кто утвердил бюджет?", "Директором утверждён бюджет."),
+])
+def test_role_can_support_a_weak_name_span_without_lowering_the_pair_gate(db, question, text):
+    path, m = db
+    target = m.remember(text)
+    models = Models()
+    models.pair_value = 1.5
+    models.span_value = -8
+    with GroundedSearch(path, models) as s:
+        assert s.ask(question, namespace="notes")["source_id"] == target
+        models.pair_value = -1
+        check_absent(s.ask(question, namespace="notes"), text)

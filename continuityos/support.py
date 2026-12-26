@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .support_events import focused, missing_event
+from .support_events import approval_actor, focused, missing_event
 
 
 _QUESTION = re.compile(
@@ -647,6 +647,12 @@ def reject_reason(query, hits, pair, span, relation, *, sentence=None):
             and span < 4 and competitors[1].pair is not None and competitors[1].pair >= -5
             and competitors[1].pair > pair - 1.5):
         return "ambiguous"
+    # A title in a completed decision can identify the actor without a
+    # strong name span. Require an independent match and no close rival.
+    if (best.cosine >= 0.65 and approval_actor(q, d)
+            and (pair >= 1 or (pair >= -2 and span >= 0 and _anchors(q, d) > 0))
+            and (len(competitors) == 1 or best.score - competitors[1].score >= 0.12)):
+        return None
     # A passage reader can miss a job title or an indirect object.
     # Require strong pair matching plus an explicit assignment of duty.
     if (person and pair >= 2 and best.cosine >= 0.65
