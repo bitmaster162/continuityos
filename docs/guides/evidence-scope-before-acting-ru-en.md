@@ -32,6 +32,16 @@
 
 В учебных 1000 интервалах сбой независимо подтверждён в десяти; монитор обнаружил девять из них и ошибочно сигнализировал в 99 из остальных 990. Полнота обнаружения 9/10 = 90%, доля ложных сигналов среди нормальных интервалов 99/990 = 10%, а доля верных среди всех сигналов (precision) 9/108 ≈ 8,3%. Если в другом вымышленном наборе из 1000 интервалов сбой подтверждён в ста, при тех же долях будет 90 верных и 90 ложных сигналов: precision = 50%. [Определения метрик](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). Сначала зафиксируйте интервал наблюдения, сигнал системы, независимую метку факта и её неизвестные значения; несколько интервалов одного инцидента связывайте отдельным ID, не считая их новыми инцидентами. Без независимых меток точность мониторинга и частота реальных сбоев неизвестны: число тревог остаётся числом тревог. Эти числа иллюстрируют зависимость от доли реальных случаев, не работу реальной системы и не основание менять пороги.
 
+### Откуда взялся показатель?
+
+Для каждого показателя укажите источник, его версию и способ получения значения. Если источник или версия неизвестны, отметьте происхождение как неизвестное и отложите вывод. Разберём одну попытку в учебном тренажёре.
+
+- **Исходный результат.** Балл, который выдала программа проверки, показывает только то, как эта версия программы оценила ответ.
+- **Из журнала событий.** Если одни и те же часы зафиксировали начало и конец попытки, разница между отметками показывает её длительность. Для оценки качества ответа этого недостаточно.
+- **Расчётный показатель.** Если среднее по оценкам рецензентов выдали за балл программы, отложите вывод до исправления подписи.
+- **Косвенный показатель.** Длительность попытки даёт лишь косвенное представление о знаниях. Чтобы проверить их, предложите новое задание и оцените ответ.
+- **Значение недоступно.** Если балл отсутствует, оставьте его неизвестным. Не подставляйте ноль или косвенный показатель.
+
 ### Успех проверки не означает, что тест выполнен
 
 В вымышленном CI версии 2.0 обязательный тест A прошёл, а тест B пропущен по условию. GitHub Actions может считать пропущенное задание успешной проверкой даже при обязательности этой проверки ([документация GitHub](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)). Не выводите 2/2 из двух зелёных индикаторов: здесь доказан 1 PASS, 1 SKIPPED, полный набор не подтверждён. Сверьте точный запуск, версию и ожидаемые ID тестов с фактическими результатами; записывайте SKIPPED/ERROR/INCONCLUSIVE/UNKNOWN отдельно, а FAIL — при установленном несоответствии. Для заявления «все обязательные тесты прошли» только полный набор наблюдавшихся PASS достаточен в заявленных условиях; недостающий результат оставляет вывод HOLD, не доказывая отказ продукта. Разрешение на выпуск проверяется отдельно.
@@ -116,6 +126,16 @@ Answer before opening the key: is offline operation of extension X established? 
 ### A monitoring signal is not an incident
 
 In a fictional set of 1,000 observation intervals, a fault is independently confirmed in ten; the monitor detects nine and raises 99 false signals across the other 990. Recall is 9/10 = 90%, the false positive rate among normal intervals is 99/990 = 10%, and precision among all signals is 9/108 ≈ 8.3%. In another fictional set of 1,000 intervals with 100 fault-positive intervals, the same rates yield 90 true and 90 false signals: precision = 50%. [Metric definitions](https://developers.google.com/machine-learning/crash-course/classification/accuracy-precision-recall). First record observation interval, system signal, independent truth label and unknown labels separately; link multiple intervals of one incident by a separate ID rather than count them as new incidents. Without independent labels, monitor precision and actual fault frequency remain unknown: an alert count is only an alert count. These figures illustrate dependence on the underlying event frequency, not actual system performance or grounds for changing thresholds.
+
+### Where did the metric come from?
+
+For each metric, record the source, its version and how you obtained the value. If the source or version is missing, mark the origin as unknown and defer the conclusion. Consider one attempt at a practice exercise.
+
+- **Native result.** A score from an automated grader shows only how that version of the grader assessed the answer.
+- **Extracted from the event log.** If the same clock recorded the start and end of the attempt, the difference gives its duration. Those timestamps alone cannot establish answer quality.
+- **Derived metric.** If someone labels the average of reviewers’ ratings as the automated grader’s score, defer the conclusion until the label is corrected.
+- **Proxy only.** Time spent on the exercise is at best an indirect indicator of mastery. To check understanding, give a new exercise and assess the answer.
+- **Unavailable.** If the score is missing, leave it unknown. Never substitute zero or a proxy.
 
 ### A successful check does not establish that its test ran
 
