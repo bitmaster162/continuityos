@@ -80,6 +80,13 @@
 
 В вымышленной марковской модели есть три состояния: A — ожидание источника, B — ожидание проверки, C — проверено. Строки матрицы переходов (в порядке A, B, C) равны `(0.4,0.4,0.2)`, `(0.3,0.3,0.4)`, `(0.1,0.1,0.8)`. Если объединить A и B в «ожидание», то вероятность следующего перехода в C составляет 0,2 из A и 0,4 из B: агрегированный статус теряет различие, необходимое для прогноза. Контрольный пример: замените вторую строку на `(0.2,0.6,0.2)`; суммы вероятностей перехода в блоки {A,B} и {C} теперь одинаковы для A и B: (0,8; 0,2). По [Kemeny и Snell, Finite Markov Chains, теорема 6.3.2](https://math.pku.edu.cn/teachers/yaoy/Fall2011/Kemeny-Snell_Chapter6.3-4.pdf#page=2) такое совпадение сумм для **каждого** целевого блока и всех состояний внутри каждого исходного блока необходимо и достаточно для сильной агрегируемости (strong lumpability) заданной конечной однородной цепи. Это математическая проверка на вымышленных вероятностях: применяя её к прогнозу, сначала обоснуйте марковскую модель и оцените переходы по независимым данным. Прохождение теста не доказывает равенство прав, содержания свидетельств, качества памяти или реальной работы системы; исходные состояния и ограничения сохраняйте.
 
+### Как проверить обновление помощника школьной газеты
+
+1. **Сверьте каждый тест.** Запишите версии модели, инструкции и набора тестов для обоих прогонов. Сверьте список заданий, их версии и критерии. Если задание пропущено или изменено, сравнение неполно. Раньше помощник верно указал дату встречи, но ошибся с местом. Теперь место указано верно, а дата ошибочна. В обоих случаях пройден один тест из двух. Новая ошибка в дате — регрессия.
+2. **Проверьте заметку о месте встречи.** Используйте только подтверждённую заметку текущего проекта в пределах срока действия. Когда срок истечёт, исключите её из рабочего контекста, сохранив в архиве для разрешённой проверки. Восстановление снимка не продлевает срок и не возвращает отозванные права.
+3. **Уточните права корректора.** Редактор вправе изменить статью. Корректор может только читать и комментировать. Получив поручение исправить дату, он может предложить правку в комментарии. Само поручение не расширяет его прав.
+4. **Сравните предложенные правки.** При одинаковых входных данных и настройках сравните хеши двух текстов в одной кодировке. Если хеши различаются, найдите и объясните причину. Изменился только перенос строки или сама дата? Даже если смысл сохранился, точного повтора текста нет.
+
 ### Карточка решения
 
 Утверждение / компонент / версия: ___  
@@ -174,6 +181,13 @@ In this exercise, match each decision by its exact ID to exactly one terminal re
 ### A shared status need not be a valid predictive state
 
 Consider a fictional Markov model with A = awaiting source, B = awaiting review, C = checked. Transition rows in state order A, B, C are `(0.4,0.4,0.2)`, `(0.3,0.3,0.4)`, `(0.1,0.1,0.8)`. Merging A and B as “pending” loses a predictive distinction: the next-step probability of C is 0.2 from A but 0.4 from B. Positive control: replace the second row with `(0.2,0.6,0.2)`; sums into blocks {A,B} and {C} are now (0.8, 0.2) for both A and B. [Kemeny and Snell, Finite Markov Chains, Theorem 6.3.2](https://math.pku.edu.cn/teachers/yaoy/Fall2011/Kemeny-Snell_Chapter6.3-4.pdf#page=2) establishes that equality of transition-probability sums into **every** destination block for all states within each origin block is necessary and sufficient for strong lumpability of the specified finite homogeneous chain. This is a mathematical check on fictional probabilities: before using it for prediction, justify the Markov model and estimate transitions from independent observations. Passing the test does not establish equivalence of permissions, evidence content, memory quality or actual system behavior; preserve the underlying states and restrictions.
+
+### How to check an update to a school newspaper assistant
+
+1. **Check each test.** Record the model, instruction and test suite versions for both runs. Match the cases, their versions and the scoring criteria. A missing or changed case makes the comparison incomplete. The assistant used to get the meeting date right and the venue wrong. Now it gets the venue right and the date wrong. Both runs passed one of two tests. The date error is a regression.
+2. **Check the venue note.** Use only a confirmed, unexpired note for the current project. When it expires, exclude it from the working context and retain it in the archive for authorized review. Restoring a snapshot neither extends the note’s validity nor reinstates revoked permissions.
+3. **Check the proofreader’s permissions.** The editor can edit the article. The proofreader can only read and comment. Asked to correct the date, the proofreader can suggest an edit in a comment. The assignment grants no additional permissions.
+4. **Compare the proposed edits.** Given identical inputs and settings, compare the hashes of the two texts using the same encoding. If the hashes differ, find and explain the cause. Did only a line break change, or did the date itself change? Even if the meaning stayed the same, the text did not repeat exactly.
 
 ### Decision card
 
