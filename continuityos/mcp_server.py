@@ -2,7 +2,7 @@
 
 Exposes durable memory to any MCP client (Claude Desktop, Claude Code, etc.):
   - remember(text, namespace?, tags?)   -> store a memory
-  - recall(query, k?, namespace?)        -> hybrid (structural+semantic) recall
+  - recall(query, k?, namespace?, current_only?, exclude_unreviewed?) -> hybrid recall
   - upsert(text, namespace?, key)        -> create-or-update by semantic key (idempotent)
   - find(namespace?, key)                -> exact key lookup (deterministic point-read)
   - forget(id, owner_capability)          -> disabled unless OWNER explicitly opts in
@@ -63,6 +63,10 @@ TOOLS = [
   "inputSchema":{"type":"object","properties":{
      "query":{"type":"string"},
      "k":{"type":"integer","default":5},
+     "current_only":{"type":"boolean","default":False,
+                     "description":"Hide superseded, expired and future facts. Omit to search all versions."},
+     "exclude_unreviewed":{"type":"boolean","default":False,
+                           "description":"Omit unaccepted, unreviewed, rejected, candidate and quarantined records."},
      "namespace":{"type":"string","description":"Optional: restrict to one namespace."}},
    "required":["query"]}},
  {"name":"upsert","description":"Create-or-update a memory by semantic KEY (idempotent). Refused for canon. If (namespace,key) exists it is superseded (history kept) and replaced; else created. Use for stable values an agent overwrites over time: a config value, a current decision, a user preference.",
@@ -251,7 +255,14 @@ class Server:
             return f"stored #{rid} in [{stored}]" + (
                 "" if stored == namespace else ". Not in force: only the owner changes canon, with cos canon.")
         if name == "recall":
-            hits = self.m.recall(args["query"], k=int(args.get("k",5)), namespace=args.get("namespace"))
+            filters = {}
+            for key in ("current_only", "exclude_unreviewed"):
+                if key in args:
+                    if type(args[key]) is not bool:
+                        raise ValueError(f"{key} must be a boolean")
+                    filters[key] = args[key]
+            hits = self.m.recall(args["query"], k=int(args.get("k",5)),
+                                 namespace=args.get("namespace"), **filters)
             return json.dumps([h.to_dict() for h in hits], ensure_ascii=False, indent=2)
         if name == "context":
             return self.m.context(args["query"], k=int(args.get("k",6))) or "(no relevant memory)"

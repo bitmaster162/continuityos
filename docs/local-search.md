@@ -5,6 +5,20 @@ words or a different language. It works on an existing ContinuityOS SQLite file.
 `Memory.recall`, stored vectors, the default CLI, MCP, and governance keep their
 existing ranking. Search results carry no authorization or acceptance.
 
+## Filtering the existing MCP recall tool
+
+Use the following arguments to restrict standard MCP recall to current records
+that pass the built-in review filter. Both flags are optional JSON booleans and
+default to false. Missing review metadata does not count as explicit rejection.
+
+```json
+{"query":"train schedule","namespace":"notes","current_only":true,"exclude_unreviewed":true}
+```
+
+These options affect eligibility only. MCP keeps its configured embedding model.
+For the regular CLI, `cos recall --current-only` selects current versions.
+The optional local reader below uses a separate index and does not configure MCP.
+
 ## Setup
 
 Use a dedicated Python environment. Install `python -m pip install ".[local-search]"`
