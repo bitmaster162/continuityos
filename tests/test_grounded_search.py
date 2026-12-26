@@ -87,6 +87,11 @@ def test_quotes_one_exact_source_and_does_not_write(db):
     ("What is the largest available size?", "Size 31 is available."),
     ("What is the email address of the lab?", "The lab replies by email."),
     ("What is the fee?", "The fee is unknown."),
+    ("What is the tracking number?", "The tracking number is pending."),
+    ("What is the tracking number?", "There is 1 letter in bin 9."),
+    ("Какой номер для отслеживания?", "Отправление на полке А1."),
+    ("Какой номер для отслеживания?", "Номер для отслеживания — А1--Б2."),
+    ("Какой номер для отслеживания?", "Номер для отслеживания — А1-Б-В2."),
     ("Where is the entrance?", "Where is the entrance?"),
 ])
 def test_high_similarity_cannot_supply_a_missing_detail(db, question, text):
@@ -790,6 +795,10 @@ def test_distinct_entities_and_opposing_actions_are_not_interchangeable(db, ques
     ("How long is the abstract?", "The abstract is 150 words."),
     ("Где работает консультант по будням?", "По будням консультант работает в холле."),
     ("Какой год указывается в описании?", "В описании указывается год выпуска."),
+    ("What is the tracking number?", "The tracking number is AB1XY6."),
+    ("What is the tracking number?", "The tracking number is 23."),
+    ("What is the tracking number?", "The tracking number is 1A_Ж-xy١T."),
+    ("Какой номер для отслеживания?", "Номер для отслеживания — А1-Р2."),
 ])
 def test_specific_details_match_the_requested_subject(db, question, text):
     path, m = db

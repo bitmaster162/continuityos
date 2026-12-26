@@ -130,7 +130,9 @@ _REQUIREMENTS = (
     (r"(?:exit (?:status|code)|код (?:завершения|возврата))\b",
      re.compile(r"\b(?:exit (?:code|status)|код (?:возврата|завершения)|exits? with)\b")),
     (r"(?:what is the tracking number|номер для отслеживания)\b",
-     re.compile(r"\b\w*\d\w*(?:-?\w*\d\w*)+\b")),
+     # Two digits in a word or across one hyphen. Only the digit atoms
+     # consume digits, so runs of word characters cannot overlap.
+     re.compile(r"\d[^\W\d]*(?:-[^\W\d]*)?\d")),
     (r"(?:how (?:do|can|to|should).{0,24}\bdisable|как (?:мне )?(?:отключить|выключить))\b",
      re.compile(r"\b(?:disable\w*|turn (?:\w+ )?off|deactivat\w*|отключ\w*|выключ\w*)\b")),
     (r"(?:which|what) (?:days?|night)\b|как\w* (?:числ\w*|день)\b|какие дни\b", _DAY),
