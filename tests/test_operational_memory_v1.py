@@ -311,6 +311,30 @@ def test_timestamps_use_fixed_utc_precision_for_ordering(tmp_path):
         assert row["recorded_at"] == "2026-08-01T20:00:00.120000Z"
 
 
+@pytest.mark.parametrize("fraction", ["1", "12", "123", "1234", "12345", "123456"])
+@pytest.mark.parametrize("local_time,zone", [
+    ("01T20:00:00", "Z"), ("01T20:00:00", "+00:00"),
+    ("02T03:00:00", "+07:00"), ("01T14:30:00", "-05:30"),
+])
+def test_event_time_preserves_fraction_and_utc_day(fraction, local_time, zone):
+    from continuityos.operational_memory import _normalize_time
+
+    value = f"2026-08-{local_time}.{fraction}{zone}"
+    expected = "2026-08-01T20:00:00." + fraction.ljust(6, "0") + "Z"
+    assert _normalize_time(value, field="recorded_at") == expected
+
+
+@pytest.mark.parametrize("invalid", [
+    "2026-08-01T20:00:00.1", "2026-08-32T20:00:00.1Z",
+    "2026-08-01T20:00:00.xZ", "2026-08-01T20:00:00.12+27:00",
+])
+def test_fractional_event_time_requires_a_valid_date_and_zone(invalid):
+    from continuityos.operational_memory import _normalize_time
+
+    with pytest.raises(ValueError, match="recorded_at"):
+        _normalize_time(invalid, field="recorded_at")
+
+
 def test_projection_is_byte_deterministic(tmp_path):
     with make_db(tmp_path) as db:
         db.append_event(
