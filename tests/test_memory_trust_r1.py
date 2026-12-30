@@ -111,9 +111,17 @@ def test_fts_failure_rolls_back_the_base_item(memory):
         with pytest.raises(sqlite3.DatabaseError):
             memory.remember("must not leave an orphan")
     finally:
-        memory.store.con.set_authorizer(None)
+        # Clearing the callback with None requires Python 3.11. The fixture
+        # closes this connection after the test. Its filter allows reads.
+        if sys.version_info >= (3, 11):
+            memory.store.con.set_authorizer(None)
     assert memory.count() == 0
     assert not memory.store.con.in_transaction
+    reopened = sqlite3.connect(memory.store.path)
+    try:
+        assert reopened.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+    finally:
+        reopened.close()
 
 
 def test_supersede_failure_preserves_old_current_and_no_new_item(memory, monkeypatch):

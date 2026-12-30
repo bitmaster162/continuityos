@@ -110,13 +110,17 @@ def test_phase1_execution_overrides_and_legacy_defaults(tmp_path, monkeypatch):
     explicit_cwd.mkdir()
     explicit_ledger = tmp_path / "explicit-ledger.db"
     explicit = _bound_result(explicit_ledger, argv, explicit_cwd)
+    # A replacement environment still needs SystemRoot for Windows Python 3.10.
+    explicit_env = {"PHASE1_VALUE": "explicit-value"}
+    if os.name == "nt":
+        explicit_env["SystemRoot"] = os.environ["SystemRoot"]
     outcome = {}
     with tempfile.TemporaryFile("w+b") as stdout, tempfile.TemporaryFile("w+b") as stderr:
         code = cli._execute_approved(
             explicit["action"]["command"], "exec", explicit,
             argv=argv, ledger_path=str(explicit_ledger),
             execution_cwd=str(explicit_cwd), stdout=stdout, stderr=stderr,
-            env={"PHASE1_VALUE": "explicit-value"}, outcome=outcome,
+            env=explicit_env, outcome=outcome,
         )
         stdout.seek(0)
         stderr.seek(0)
