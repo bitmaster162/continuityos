@@ -18,6 +18,11 @@ from __future__ import annotations
 from dataclasses import replace as _replace
 from threading import get_ident as _get_ident
 from typing import Any
+import json
+import re
+import unicodedata
+
+from .memory import _valid
 
 from . import sovereign_twin_runtime_r21g as _r21g
 from .person_twin_r21h_evidence import (
@@ -34,6 +39,36 @@ del _legacy_name, _legacy_value
 _r21g.perf_counter = lambda: perf_counter()
 _r21g.sleep = lambda seconds: sleep(seconds)
 _r21g.urlopen = lambda *args, **kwargs: urlopen(*args, **kwargs)
+
+def _normalize_continuation_text(text: str) -> str:
+    value = unicodedata.normalize("NFKC", str(text)).casefold()
+    value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
+    return " ".join(value.split())
+
+
+def _is_continuation_cue(text: str) -> bool:
+    value = _normalize_continuation_text(text)
+    if value in {
+        "го",
+        "продолжай",
+        "дальше",
+        "continue",
+        "continue current work",
+        "keep going",
+        "go on",
+    }:
+        return True
+    return value.startswith(
+        (
+            "го ",
+            "продолжай ",
+            "дальше ",
+            "continue ",
+            "keep going ",
+            "go on ",
+        )
+    )
+
 
 FAST_STARTUP_PREWARM_QUERY = (
     "Sovereign Twin startup prewarm only. Reply exactly FAST_PREWARM_OK."
@@ -92,9 +127,85 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
     def _person_deep_denied(self, *args: Any, **kwargs: Any) -> TwinAnswer:
         raise PersonTwinEvidenceError("PERSON_PROTECTED_DEEP_UNSUPPORTED")
 
+    def _continuation_exact_evidence(self, namespace: str, key: str, why: str):
+        hit = self.memory.find(namespace, key)
+        if hit is None:
+            return None
+        record = self.memory.store.get(hit.id)
+        if record is None or not _valid(hit.meta, record["created_at"], None, True, None):
+            return None
+        return TwinEvidence(
+            id=int(hit.id),
+            namespace=str(hit.namespace),
+            text=str(hit.text),
+            score=1.0,
+            why=why,
+        )
+
+    def _latest_current_session_evidence(self):
+        rows = self.memory.store.con.execute(
+            "select id,text,namespace,meta,created_at from items "
+            "where namespace='notes' and text LIKE '%class=CURRENT!_SESSION%' ESCAPE '!' "
+            "order by id desc"
+        )
+        for row in rows:
+            meta = json.loads(row["meta"])
+            if (meta.get("valid_to") is not None
+                    or not _valid(meta, row["created_at"], None, True, None)):
+                continue
+            if re.search(r"(?<!\w)class=CURRENT_SESSION(?!\w)", row["text"], re.I) is None:
+                continue
+            return TwinEvidence(
+                id=int(row["id"]),
+                namespace=str(row["namespace"]),
+                text=str(row["text"]),
+                score=1.0,
+                why="continuation-current-session",
+            )
+        return None
+
+    def _continuation_evidence(self, query: str) -> tuple[TwinEvidence, ...]:
+        """Use current R6 pins first. Fill free slots with the standard 0.10.4 search."""
+        pinned = (
+            self._continuation_exact_evidence(
+                "facts",
+                "preference:continuation_shorthand",
+                "continuation-exact-key",
+            ),
+            self._continuation_exact_evidence(
+                "guides",
+                "system:authority-generic-go",
+                "continuation-authority-exact-key",
+            ),
+            self._latest_current_session_evidence(),
+        )
+
+        out = []
+        seen = set()
+        for row in pinned:
+            if row is not None and row.id not in seen:
+                out.append(row)
+                seen.add(row.id)
+
+        if len(out) >= self.recall_k:
+            return tuple(out[: self.recall_k])
+
+        baseline = super().evidence(query)
+        for row in baseline:
+            if row.id not in seen:
+                out.append(row)
+                seen.add(row.id)
+            if len(out) >= self.recall_k:
+                break
+
+        return tuple(out[: self.recall_k])
+
     def evidence(self, query: str) -> tuple[TwinEvidence, ...]:
         adapter = getattr(self, "_person_evidence_adapter", None)
         if adapter is None:
+            if _is_continuation_cue(query) and self.recall_k > 0:
+                with self.memory.store.read_snapshot():
+                    return self._continuation_evidence(query)
             return super().evidence(query)
         with self._model_lock:
             active = self._person_request()
