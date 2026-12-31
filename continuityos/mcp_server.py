@@ -2,7 +2,7 @@
 
 Exposes durable memory to any MCP client (Claude Desktop, Claude Code, etc.):
   - remember(text, namespace?, tags?)   -> store a memory
-  - recall(query, k?, namespace?)        -> hybrid (structural+semantic) recall
+  - recall(query, k?, namespace?, current_only?, exclude_unreviewed?) -> hybrid recall
   - upsert(text, namespace?, key)        -> create-or-update by semantic key (idempotent)
   - find(namespace?, key)                -> exact key lookup (deterministic point-read)
   - forget(id, owner_capability)          -> disabled unless OWNER explicitly opts in
@@ -63,6 +63,10 @@ TOOLS = [
   "inputSchema":{"type":"object","properties":{
      "query":{"type":"string"},
      "k":{"type":"integer","default":5},
+     "current_only":{"type":"boolean","default":False,
+                     "description":"Hide superseded, expired and future facts. Omit to search all versions."},
+     "exclude_unreviewed":{"type":"boolean","default":False,
+                           "description":"Omit unaccepted, unreviewed, rejected, candidate and quarantined records."},
      "namespace":{"type":"string","description":"Optional: restrict to one namespace."}},
    "required":["query"]}},
  {"name":"upsert","description":"Create-or-update a memory by semantic KEY (idempotent). Refused for canon. If (namespace,key) exists it is superseded (history kept) and replaced; else created. Use for stable values an agent overwrites over time: a config value, a current decision, a user preference.",
@@ -251,7 +255,14 @@ class Server:
             return f"stored #{rid} in [{stored}]" + (
                 "" if stored == namespace else ". Not in force: only the owner changes canon, with cos canon.")
         if name == "recall":
-            hits = self.m.recall(args["query"], k=int(args.get("k",5)), namespace=args.get("namespace"))
+            filters = {}
+            for key in ("current_only", "exclude_unreviewed"):
+                if key in args:
+                    if type(args[key]) is not bool:
+                        raise ValueError(f"{key} must be a boolean")
+                    filters[key] = args[key]
+            hits = self.m.recall(args["query"], k=int(args.get("k",5)),
+                                 namespace=args.get("namespace"), **filters)
             return json.dumps([h.to_dict() for h in hits], ensure_ascii=False, indent=2)
         if name == "context":
             return self.m.context(args["query"], k=int(args.get("k",6))) or "(no relevant memory)"
@@ -532,6 +543,11 @@ def main():
     except VectorMismatch as exc:
         # One line for the client's log. It goes to stderr: stdout belongs to the protocol.
         raise SystemExit(f"COS_MEMORY_HOLD: {exc}") from None
+    tools = TOOLS + ([OWNER_FORGET_TOOL] if srv._owner_forget_enabled else [])
+    return _serve(srv, tools)
+
+
+def _serve(srv, tools, *, server_name="continuityos"):
     # Read at most one bounded JSON-RPC frame and drain oversized lines.
     while True:
         line = sys.stdin.readline(MAX_STDIN_LINE_CHARS + 1)
@@ -550,16 +566,18 @@ def main():
             req = json.loads(line)
         except Exception:
             continue
+        if not isinstance(req, dict):
+            continue
         mid = req.get("id"); method = req.get("method")
         if method == "initialize":
             _send({"jsonrpc":"2.0","id":mid,"result":{
                 "protocolVersion":PROTOCOL,
                 "capabilities":{"tools":{}},
-                "serverInfo":{"name":"continuityos","version":__version__}}})
+                "serverInfo":{"name":server_name,"version":__version__}}})
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            _send({"jsonrpc":"2.0","id":mid,"result":{"tools":TOOLS + ([OWNER_FORGET_TOOL] if srv._owner_forget_enabled else [])}})
+            _send({"jsonrpc":"2.0","id":mid,"result":{"tools":tools}})
         elif method == "tools/call":
             p = req.get("params",{}) or {}
             try:

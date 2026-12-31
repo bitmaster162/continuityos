@@ -30,6 +30,12 @@ is weak. Optional FastEmbed/model2vec/sentence-transformer configurations are su
 repository does not currently ship a checksum-bound result artifact for them, so no comparative
 gain is claimed here.
 
+## Optional local multilingual retrieval
+
+The [read-only search comparison](docs/local-search.md) runs the same synthetic facts through
+stock recall, local E5 and an optional pair scorer. The comparison includes per-case ranks,
+model file hashes and temporal exclusions. It does not change the default benchmark.
+
 ## LoCoMo status
 
 `bench/locomo_bench.py` is a harness only. The required

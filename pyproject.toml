@@ -27,6 +27,7 @@ classifiers = [
 
 [project.optional-dependencies]
 fast = ["fastembed>=0.3"]
+local-search = ["numpy>=1.26", "onnxruntime>=1.20", "tokenizers>=0.21"]
 st = ["sentence-transformers>=2.2"]
 m2v = ["model2vec>=0.3"]
 embeddings = ["fastembed>=0.3", "sentence-transformers>=2.2", "model2vec>=0.3"]

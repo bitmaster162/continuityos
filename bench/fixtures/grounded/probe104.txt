@@ -1,0 +1,30 @@
+5|What license is the project distributed under?|Какая у проекта лицензия?|Who granted the license to this project?|Кто выдал проекту лицензию?
+11|Do I have to register an account for core memory?|Нужна ли регистрация для основной памяти?|How do I delete my cloud account?|Как мне удалить облачную учётную запись?
+23|What Python version is required?|Какая минимальная версия Python нужна?|Which PyPy versions are supported?|Какие версии PyPy поддерживаются?
+44|Which command walks me through initial memory setup?|Какая команда запускает начальную настройку памяти?|Where is the setup transcript stored?|Куда записывается протокол настройки?
+45|How do I extract candidate facts from an exported chat history?|Как извлечь кандидатов в факты из экспорта бесед?|Can I import a voice recording directly?|Можно ли напрямую импортировать аудиозапись?
+46|What command shows system health without modifying storage?|Какой командой проверить состояние системы без изменений хранилища?|What is the exit code when the health check fails?|Какой код завершения при сбое проверки состояния?
+47|Is rollback supported for managed client connections?|Можно ли откатить подключение управляемого клиента?|How long does the client keep a rollback backup?|Как долго клиент хранит копию для отката?
+48|Does the continuity demo touch my usual database?|Затрагивает ли демо мою обычную базу данных?|What is the demo database file name?|Как называется файл демонстрационной базы?
+49|How do I ask boot to check for an update on PyPI?|Как при запуске boot проверить обновление на PyPI?|How many times will the update request retry?|Сколько будет повторных попыток при проверке обновлений?
+51|Which client names can I pass to connect?|Какие названия клиентов принимает connect?|What is the minimum supported Cursor version?|Какая минимальная версия Cursor поддерживается?
+83|What database does the local memory use?|В какой базе хранится локальная память?|What is the default maximum database size?|Каков максимальный размер базы по умолчанию?
+204|Where is the current list of MCP tools reported?|Где узнать актуальный список инструментов MCP?|Which MCP tool is invoked most often?|Какой инструмент MCP вызывают чаще всего?
+262|Where does Docker Compose persist the data?|В какой каталог Docker Compose сохраняет данные?|What is the rotation schedule of the Compose token?|Как часто меняют токен для Compose?
+309|Does installing the package intercept raw shell calls?|Перехватывает ли установка пакета прямые вызовы оболочки?|When will mandatory broker enforcement ship?|Когда будет выпущен обязательный режим брокера?
+323|Which command challenges a claim against memory and canon?|Какой командой проверить утверждение на противоречия с памятью и каноном?|How much time does an advocate check take?|Сколько времени длится проверка advocate?
+324|How can I audit memory invariants?|Как проверить инварианты памяти?|Which person reviews the memory audit reports?|Кто читает отчёты аудита памяти?
+271|What is the frontier focus rule?|Какое правило фокусировки задают фронтиры?|How long is each lab session?|Как долго длится занятие в лаборатории?
+273|What goes into a session checkpoint?|Что входит в контрольную точку сеанса?|Are checkpoints replicated to other devices?|Копируются ли контрольные точки на другие устройства?
+274|What is the purpose of Doctor?|Зачем нужен Doctor?|How do I disable Doctor permanently?|Как навсегда отключить Doctor?
+275|What is a handoff for?|Для чего нужна передача контекста handoff?|Are handoff files encrypted?|Шифруются ли файлы передачи контекста?
+353|Which full-text index does the structural layer use?|Какой полнотекстовый индекс используется в структурном слое?|What tokenizer is used to build the full-text index?|Какой токенизатор используется для полнотекстового индекса?
+354|How does the semantic layer compare records?|Как семантический слой сравнивает записи?|What is the size of the default embedding vector?|Сколько измерений в векторе по умолчанию?
+355|Which two signals feed the hybrid score?|Какие два сигнала совмещает гибридный поиск?|What exact weight is given to the keyword signal?|Какой точный вес у совпадения ключевых слов?
+380|Which memory tier holds unresolved blockers?|В каком слое памяти хранятся нерешённые препятствия?|Who must clear unresolved blockers?|Кто обязан устранять нерешённые препятствия?
+381|What belongs in long-term memory?|Что положено хранить в долговременной памяти?|When do long-term memories expire by default?|Когда по умолчанию истекает срок долговременных записей?
+383|What does the context function do with a token budget?|Как функция context учитывает лимит токенов?|What is the default token budget?|Какой лимит токенов используется по умолчанию?
+388|How should tool definitions and memory blocks be ordered?|Как упорядочить описания инструментов и блоки памяти?|How many tool definitions fit in a memory block?|Сколько определений инструментов помещается в блок памяти?
+394|What happens for an unknown pricing model?|Что произойдёт с неизвестной моделью тарификации?|Where do I register a custom pricing model?|Где зарегистрировать собственную модель тарификации?
+428|What local targets can the executor snapshot?|Какие локальные объекты исполнитель может сохранить для отката?|How many file snapshots are retained?|Сколько снимков файлов хранится?
+431|What retrieval mode should I use for facts that go stale?|Как искать факты, которые могут устареть?|What fixed expiry period applies to stale facts?|Каков установленный срок годности устаревающих фактов?

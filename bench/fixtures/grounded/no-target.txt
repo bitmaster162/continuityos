@@ -1,0 +1,40 @@
+EN|What ingredients are needed for traditional rye bread?
+EN|What time does the last train to the airport depart?
+EN|What is the exact audiobook chapter length?
+EN|Who signed the warehouse insurance policy?
+EN|Where do I return rented snowboards?
+EN|Which city hosts the next jazz festival?
+EN|When do the company dental benefits expire?
+EN|Which treaty settled the border?
+EN|What width are the replacement tires?
+EN|Which astronaut spent the most days on the moon?
+EN|In which year was the arena founded?
+EN|What is the support telephone number for ContinuityOS?
+EN|Which month did the license change?
+EN|What font does the workspace use?
+EN|When was the first public MCP design meeting?
+EN|Which vendor supplies the machine running the bots?
+EN|How many hours does the backup take?
+EN|What is the retention period for archived exports?
+EN|Who approved the deployment last summer?
+EN|How many tests cover the updater?
+RU|Где находится ближайшая к планетарию остановка?
+RU|Какие размеры у зимних шин автобуса?
+RU|Во сколько закроется каток?
+RU|На какой реке расположен город?
+RU|Кто стал чемпионом по плаванию?
+RU|Сколько сахара добавить в крем?
+RU|Какого цвета обивка дивана?
+RU|По какому номеру вызвать электрика?
+RU|Когда начнётся показ документального фильма?
+RU|Сколько весит кирпич?
+RU|Сколько стоит пропуск на ночную экскурсию в музей?
+RU|Кто автор снимка на обложке отчёта?
+RU|На какой бумаге печатают тираж?
+RU|Сколько мест в переговорной?
+RU|Сколько стоит замена пропуска?
+RU|На каком этаже находится регистратура библиотеки?
+RU|Какой фирмы датчик влажности?
+RU|Когда истекает гарантия на складской шкаф?
+RU|Кто ведёт лекцию по понедельникам?
+RU|Сколько весит самая большая отправленная посылка?

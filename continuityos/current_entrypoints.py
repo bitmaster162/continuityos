@@ -38,7 +38,7 @@ Start here:
   backup                   create a local quiescent memory snapshot; no restore
 
 Core memory:
-  remember | find | recall | namespaces | extract
+  remember | find | recall | ask | namespaces | extract
   default embedder: local HashingEmbedder (no model/network path)
   opt in to FastEmbed: CONTINUITYOS_EMBEDDER=fast
   reembed --out <file>     copy the memory with vectors of the selected embedder

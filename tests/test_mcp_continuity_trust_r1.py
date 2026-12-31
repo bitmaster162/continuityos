@@ -31,6 +31,35 @@ def _json(server, name, **arguments):
     return json.loads(server.call(name, arguments))
 
 
+def test_recall_current_and_review_flags_are_independent_and_opt_in(server):
+    tool = next(tool for tool in TOOLS if tool["name"] == "recall")
+    for name in ("current_only", "exclude_unreviewed"):
+        prop = tool["inputSchema"]["properties"][name]
+        assert prop["type"] == "boolean" and prop["default"] is False
+    old = server.m.remember("cobalt old", namespace="notes")
+    new = server.m.supersede(old, "cobalt current")
+    candidate = server.m.remember("cobalt draft", meta={"admission_status": "CANDIDATE"})
+    server.m.remember("cobalt other", namespace="other")
+    count = server.m.count()
+
+    def recall(**modes):
+        hits = _json(server, "recall", namespace="notes", query="cobalt", **modes)
+        return {r["id"] for r in hits}
+
+    assert recall() == recall(current_only=False, exclude_unreviewed=False) == {old, new, candidate}
+    assert recall(current_only=True) == {new, candidate}
+    assert recall(exclude_unreviewed=True) == {old, new}
+    assert recall(current_only=True, exclude_unreviewed=True, k=1) == {new}
+    assert server.m.count() == count
+
+
+@pytest.mark.parametrize("key", ["current_only", "exclude_unreviewed"])
+@pytest.mark.parametrize("invalid", ["false", "true", 0, 1, None, [], {}])
+def test_recall_does_not_coerce_invalid_filters(server, key, invalid):
+    with pytest.raises(ValueError, match=key):
+        server.call("recall", {"query": "cobalt", key: invalid})
+
+
 def test_catalog_advertises_context_selection_without_broker_authority():
     catalog = {tool["name"]: tool for tool in TOOLS}
     for name in ("handoff", "doctor", "checkpoint", "set_frontier", "predict", "alignment", "srd_status"):
