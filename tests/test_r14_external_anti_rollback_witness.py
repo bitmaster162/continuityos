@@ -150,13 +150,14 @@ def test_coherent_rollback_after_terminal_holds_but_exact_terminal_restore_cache
     authority_broker, tmp_path
 ):
     broker = authority_broker
-    _preflight(broker, tmp_path)
+    expected = _preflight(broker, tmp_path)["preflight_hash"]
     _checkpoint(broker.ledger_path)
     pre_ledger, pre_registry = tmp_path / "pre-ledger", tmp_path / "pre-registry"
     _backup(broker.ledger_path, pre_ledger)
     _backup(broker.registry_path, pre_registry)
     first = broker.execute_preflight("r14")
     assert first["state"] == "TERMINAL"
+    assert first["preflight_hash"] == expected
     _checkpoint(broker.ledger_path)
     terminal_ledger, terminal_registry = tmp_path / "term-ledger", tmp_path / "term-registry"
     _backup(broker.ledger_path, terminal_ledger)
@@ -171,6 +172,8 @@ def test_coherent_rollback_after_terminal_holds_but_exact_terminal_restore_cache
     _restore(terminal_registry, broker.registry_path)
     cached = broker.execute_preflight("r14")
     assert cached["state"] == "CACHED"
+    assert cached["preflight_hash"] == expected
+    assert cached["cached"] is True
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
@@ -895,6 +898,7 @@ def test_offline_migration_is_packaged_module_and_not_mcp_surface():
 
 @pytest.mark.parametrize("error", [WitnessError, RuntimeError, ValueError, PermissionError])
 def test_product_lazy_broker_witness_failure_is_structured_hold(monkeypatch, error):
+    from continuityos.gate.execution_receipt import classify
     from continuityos.mcp_server import Server
 
     server = Server.__new__(Server)
@@ -925,6 +929,7 @@ def test_product_lazy_broker_witness_failure_is_structured_hold(monkeypatch, err
         "reused": False,
         "reasons": [f"witness validation error: {error.__name__}: {message}"],
     }
+    assert classify(None, execution).outcome == "HELD_UNBOUND"
     assert execution == {
         **preflight,
         "execution_receipt_schema": "continuityos.gate.execution-receipt.v2",
@@ -947,9 +952,10 @@ def test_offline_migration_of_terminal_r13_request_preserves_cached_state(
     registry_path = str(tmp_path / "legacy-registry.db")
     witness_path = str(tmp_path / "external" / "witness.json")
     legacy = GateBroker(registry_path, ledger_path)
-    _preflight(legacy, tmp_path, "migrate-terminal")
+    expected = _preflight(legacy, tmp_path, "migrate-terminal")["preflight_hash"]
     first = legacy.execute_preflight("migrate-terminal")
     assert first["state"] == "TERMINAL"
+    assert first["preflight_hash"] == expected
     assert (tmp_path / "effect.txt").read_text() == "x"
     result = migrate(ledger_path, registry_path, witness_path)
     migrated = GateBroker(
@@ -957,6 +963,8 @@ def test_offline_migration_of_terminal_r13_request_preserves_cached_state(
     )
     cached = migrated.execute_preflight("migrate-terminal")
     assert cached["state"] == "CACHED"
+    assert cached["preflight_hash"] == expected
+    assert cached["cached"] is True
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert migrated.witness.read()["event_count"] == result["event_count"]
 

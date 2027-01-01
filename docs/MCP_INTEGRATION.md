@@ -124,6 +124,45 @@ initialize
 
 The `tools/list` response is the source of truth for the installed version. Core capabilities include durable memory/recall plus continuity operations such as checkpoint, handoff, doctor, frontier management and governance-related checks; exact names may evolve between releases.
 
+### Reading GateBroker execution receipts (v2)
+
+For the same intended action and trusted broker, pin request_id, request_key and
+preflight_hash from a validated PREFLIGHTED or REUSED preflight_exec response.
+Keep that record across reconnects. Never replace it from HELD or an execution
+reply. Pass only request_id to execute_preflight. A successful tools/call can
+still carry HELD or a failed process. Check the inner JSON text and compare
+identity and hash against the pinned record before attributing a result.
+
+Require continuityos.gate.execution-receipt.v2 in execution_receipt_schema.
+Missing or mismatched binding, unsupported schema or contradictory fields mean
+unknown. HELD has no executed field and no verified terminal result. CACHED
+repeats a prior terminal outcome, including failures. Never count it as a new
+run. For TERMINAL and CACHED, executed mirrors process_exit_receipt_confirmed.
+A marker alone does not confirm an exit. Only execution_completed with a
+confirmed integer exit_code of zero denotes process success. A nonzero code
+is execution_failed even when executed is true. All cases retain UNKNOWN_EFFECT.
+Verify external outcomes separately. Do not infer automatic retry permission or
+transport idempotency.
+
+For a trusted preflight response and the corresponding JSON-RPC reply, the
+optional Python reader has no I/O and never invokes the broker.
+
+```python
+from continuityos.gate.execution_receipt import ExpectedPreflight, read_mcp
+
+# Before execution, keep this immutable snapshot with the original operation.
+expected = ExpectedPreflight.capture(request_id, preflight_reply)
+# After receiving the response, use the separately tracked JSON-RPC id.
+observation = read_mcp(expected, rpc_id, rpc_reply)
+process_ok = observation.outcome == "EXIT_ZERO"
+fresh_process_ok = process_ok and observation.source == "TERMINAL"
+```
+
+A capture error stops the request. On reuse, supply the saved snapshot as
+`previous=expected`. If that snapshot is unavailable after a restart, pass
+`None` to the reader and leave the operation unresolved. No observation grants
+permission to retry or establishes an external effect.
+
 ## Cross-platform bridge fallback
 
 `mcp_bridge.py` auto-detects the environment and launches the MCP server:

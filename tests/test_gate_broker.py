@@ -12,6 +12,7 @@ import pytest
 
 from continuityos.gate import cli
 from continuityos.gate.broker import GateBroker
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify
 from continuityos.gate.ledger import Ledger
 from continuityos.gate.policy import default_policy
 
@@ -185,7 +186,8 @@ def test_execution_receipt_matches_ledger_after_reopen(
     broker, tmp_path, monkeypatch, marker, exit_code, evidence
 ):
     preflight = _preflight(broker, "receipt", tmp_path, _script(tmp_path))
-    digest = preflight["preflight_hash"]
+    expected = ExpectedPreflight.capture("receipt", preflight)
+    digest = expected.preflight_hash
     calls = []
 
     def fake_call(*args, **kwargs):
@@ -212,7 +214,15 @@ def test_execution_receipt_matches_ledger_after_reopen(
     assert cached["state"] == "CACHED", cached
     assert len(calls) == int(marker)
     assert not (tmp_path / "effect.txt").exists()
+    outcome = {
+        (False, None): "NO_MARKER_NO_EXIT", (True, None): "MARKER_NO_EXIT",
+        (True, 0): "EXIT_ZERO", (True, 7): "EXIT_NONZERO",
+    }[marker, exit_code]
     for receipt, reused in ((first, False), (cached, True)):
+        observed = classify(expected, receipt)
+        assert observed.outcome == outcome
+        assert observed.source == ("CACHED" if reused else "TERMINAL")
+        assert observed.exit_code == exit_code
         assert receipt["cached"] is reused
         assert receipt["preflight_hash"] == digest
         assert receipt["terminal_kind"] == (
@@ -342,7 +352,7 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         "p.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
         encoding="utf-8",
     )
-    _preflight(broker, "distinct-race", tmp_path, script)
+    expected = _preflight(broker, "distinct-race", tmp_path, script)["preflight_hash"]
     other = GateBroker(broker.registry_path, broker.ledger_path)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -356,9 +366,13 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         result for result in results
         if result["state"] == "TERMINAL"
         and result.get("cached") is False
-        and result.get("executed") is True
     ]
     assert len(owners) == 1
+    owner = owners[0]
+    assert owner["preflight_hash"] == expected
+    assert owner["executed"] is owner["process_exit_receipt_confirmed"] is True
+    assert owner["terminal_kind"] == "execution_completed"
+    assert type(owner["exit_code"]) is int and owner["exit_code"] == 0
     assert all(
         result["state"] in ("TERMINAL", "CACHED", "HELD")
         for result in results
@@ -370,6 +384,7 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
     broker, tmp_path, monkeypatch, capsys
 ):
     other = GateBroker(broker.registry_path, broker.ledger_path)
+    expected = {}
     for index in range(2):
         script = tmp_path / f"output-{index}.py"
         script.write_text(
@@ -377,7 +392,7 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
             f"print('child-err-{index}', file=sys.stderr)\n",
             encoding="utf-8",
         )
-        _preflight(broker, f"stdio-{index}", tmp_path, script)
+        expected[index] = _preflight(broker, f"stdio-{index}", tmp_path, script)["preflight_hash"]
 
     original_stdout, original_stderr = sys.stdout, sys.stderr
     execute = cli._execute_approved
@@ -403,13 +418,14 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
     assert sys.stderr is original_stderr
     for index, result in enumerate(results):
         assert result["state"] == "TERMINAL"
+        assert result["preflight_hash"] == expected[index]
         assert result["stdout"].strip() == f"child-out-{index}"
         assert result["stderr"].strip() == f"child-err-{index}"
         assert result["status_stdout"].strip() == (
-            "status-out-" + result["preflight_hash"]
+            "status-out-" + expected[index]
         )
         assert result["status_stderr"].strip() == (
-            "status-err-" + result["preflight_hash"]
+            "status-err-" + expected[index]
         )
 
 
@@ -418,7 +434,7 @@ def test_losing_claim_does_not_adopt_winners_terminal(
     broker, tmp_path, monkeypatch, losing_status
 ):
     script = _script(tmp_path)
-    _preflight(broker, "provenance-race", tmp_path, script)
+    expected = _preflight(broker, "provenance-race", tmp_path, script)["preflight_hash"]
     execute = cli._execute_approved
     entered = threading.Event()
     release = threading.Event()
@@ -450,8 +466,13 @@ def test_losing_claim_does_not_adopt_winners_terminal(
     assert len(owner_outcome["claim_hash"]) == 64
     assert result["state"] == "HELD"
     assert "this caller did not execute" in result["reasons"][0]
-    assert not result.get("executed", False)
-    assert result.get("cached") is not False
+    assert result["preflight_hash"] == expected
+    assert "executed" not in result
+    assert result["process_exit_receipt_confirmed"] is None
+    assert result["execution_started_marker_present"] is None
+    assert result["execution_evidence"] == "NO_VERIFIED_TERMINAL_RECEIPT"
+    assert "cached" not in result
+    assert result["automatic_replay_authorized"] is False
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
