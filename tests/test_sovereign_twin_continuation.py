@@ -239,21 +239,31 @@ def test_inconsistent_session_fields_do_not_pin(tmp_path, fields):
 @pytest.mark.parametrize("column, raw", [
     ("tags", "{"), ("tags", '"queue,current-session"'), ("meta", "["), ("meta", "null"),
 ])
-def test_broken_queue_metadata_cannot_displace_valid_pin(tmp_path, column, raw):
+@pytest.mark.parametrize("limit", [1, 8])
+@pytest.mark.parametrize("other_queue", [False, True])
+def test_broken_queue_metadata_cannot_displace_valid_pin(tmp_path, column, raw, limit, other_queue):
     def seed(mem):
-        live = _session(mem, "GOOD")
+        live = _session(mem, "GOOD") if other_queue else None
+        _session(mem, "BAD")  # The broken revision must still shadow this one for pinning.
         broken = _session(mem, "BAD")
         sql = {"tags": "UPDATE items SET tags=? WHERE id=?",
                "meta": "UPDATE items SET meta=? WHERE id=?"}
         with mem.store.transaction():
             mem.store.con.execute(sql[column], (raw, broken))
-        return live
+        return live, broken, mem.remember("Violet")
 
-    with _fixture(tmp_path / "broken.db", seed, 1) as (runtime, live, client):
-        assert [(v.id, v.why) for v in runtime.evidence("го")] == [
-            (live, "continuation-current-session"),
-        ]
-        assert not client.calls
+    with _fixture(tmp_path / "broken.db", seed, limit) as (runtime, ids, client):
+        live, broken, ordinary = ids
+        items = runtime.evidence("го")
+        pins = [v.id for v in items if v.why == "continuation-current-session"]
+        assert pins == ([live] if other_queue else [])
+        returned = [v.id for v in items]
+        assert broken not in returned
+        assert len(set(returned)) == len(returned) <= limit
+        if len(pins) < limit:
+            assert ordinary in returned
+        else:
+            assert not client.calls
 
 
 def test_imported_header_remains_ordinary_recall(tmp_path):

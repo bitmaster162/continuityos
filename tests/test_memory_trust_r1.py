@@ -94,6 +94,34 @@ def test_scope_and_time_filter_precede_candidate_limit(memory):
     assert [h.id for h in result] == [wanted]
 
 
+@pytest.mark.parametrize("use_like", [False, True])
+def test_invalid_tags_do_not_consume_keyword_slots(memory, use_like):
+    if use_like:
+        memory.store.fts = False
+    # No vectors: the keyword path must reach the last healthy candidate itself.
+    ids = {memory.store.add("violet") for _ in range(51)}
+    first = memory.store.keyword_search("violet")[0]["id"]
+    with memory.store.transaction():
+        memory.store.con.execute("UPDATE items SET tags=? WHERE id=?", ("{", first))
+    hits = memory.recall("violet", k=50)
+    assert {h.id for h in hits} == ids - {first}
+
+
+def test_invalid_metadata_cannot_crowd_out_valid_vectors(memory):
+    memory.embed = lambda text: [1.0, 0.0]
+    with memory.store.transaction():
+        for _ in range(50):
+            rid = memory.remember("broken")
+            memory.store.con.execute("UPDATE items SET meta=? WHERE id=?", ("null", rid))
+    assert memory.recall("unmatched") == []
+    memory.remember("foreign", meta={"project": "other"})
+    memory.remember("pending", meta={"project": "ours", "accepted": False})
+    wanted = memory.store.add("eligible", meta={"project": "ours"}, vec=[0.0, 1.0])
+    hits = memory.recall("unmatched", k=1, scope={"project": "ours"},
+                         current_only=True, exclude_unreviewed=True)
+    assert [h.id for h in hits] == [wanted]
+
+
 def test_context_omits_superseded_text_by_default(memory):
     old = memory.remember("decision RETIRED_SENTINEL", namespace="facts")
     memory.supersede(old, "decision CURRENT_SENTINEL")

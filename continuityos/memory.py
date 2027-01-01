@@ -238,7 +238,14 @@ class Memory:
             raise ValueError("scope supports project and subject only")
 
         def eligible(row):
-            meta = json.loads(row["meta"])
+            # Reject the whole row before either ranking pass consumes a slot.
+            try:
+                meta = json.loads(row["meta"])
+                tags = json.loads(row["tags"])
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(meta, dict) or not isinstance(tags, list):
+                return False
             if exclude_unreviewed and (meta.get("accepted") is False
                     or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
                     or meta.get("admission_status") in {"CANDIDATE", "QUARANTINED"}):
@@ -249,7 +256,12 @@ class Memory:
         # structural / keyword leg
         filtered = as_of is not None or current_only or mtype is not None or scope is not None or exclude_unreviewed
         keywords = self.store.keyword_search(query, namespace=namespace, limit=None if filtered else 50)
+        capped = not filtered and len(keywords) == 50
         keywords = [row for row in keywords if eligible(row)][:50]
+        if capped and len(keywords) < 50:
+            # A malformed match may have hidden a valid row beyond the SQL limit.
+            keywords = self.store.keyword_search(query, namespace=namespace, limit=None)
+            keywords = [row for row in keywords if eligible(row)][:50]
         for rank, row in enumerate(keywords):
             kw = 1.0 / (1.0 + rank)  # reciprocal-rank
             scores.setdefault(row["id"], {"row": row, "kw": 0.0, "sem": 0.0})["kw"] = kw
