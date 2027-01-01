@@ -179,6 +179,12 @@ def test_start_extend_failure_holds_before_subprocess(r15):
     with broker._ledger() as ledger:
         attempt = ledger._validate_attempt_row(ledger._attempt_row(result["preflight_hash"]))
     assert attempt["phase"] == "ATTEMPT_STARTED"
+    # Even a durable start marker is not a validated terminal receipt.
+    assert result["execution_evidence"] == "NO_VERIFIED_TERMINAL_RECEIPT"
+    assert result["execution_started_marker_present"] is None
+    assert result["process_exit_receipt_confirmed"] is None
+    assert result["automatic_replay_authorized"] is False
+    assert "executed" not in result
 
 
 def test_provider_unavailable_holds_before_claim_or_effect(r15):
@@ -380,6 +386,13 @@ def test_subprocess_exception_is_terminal_anchored_and_cached(r15, monkeypatch):
     assert cached["state"] == "CACHED", cached
     assert cached["terminal_kind"] == "execution_failed"
     assert provider.extend_calls == 3
+    for receipt in (first, cached):
+        assert receipt["execution_started_marker_present"] is True
+        assert receipt["process_exit_receipt_confirmed"] is False
+        assert receipt["executed"] is False
+        assert receipt["execution_evidence"] == "START_MARKER_WITHOUT_PROCESS_EXIT"
+        assert receipt["effect_state"] == "UNKNOWN_EFFECT"
+        assert receipt["automatic_replay_authorized"] is False
 
 
 def test_external_nv_move_after_local_started_receipt_still_blocks_subprocess(

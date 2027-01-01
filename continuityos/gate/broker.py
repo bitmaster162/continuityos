@@ -40,6 +40,59 @@ REGISTRY_TABLE = (
 _STDIO_REDIRECT_LOCK = threading.RLock()
 
 
+_EXECUTION_RECEIPT_SCHEMA_V2 = "continuityos.gate.execution-receipt.v2"
+_EXECUTED_BASIS_V2 = "VALIDATED_TERMINAL_EXIT_RECEIPT"
+
+
+def _execution_receipt_v2(attempt=None):
+    """Separate a validated start marker, recorded process exit and effect.
+
+    In v2, terminal 'executed' mirrors whether a validated terminal
+    receipt records a process exit. False is not proof of no start,
+    no external effect or permission to replay.
+    """
+    marker = exit_receipt = None
+    grade = "NO_VERIFIED_TERMINAL_RECEIPT"
+    basis = None
+    if attempt is not None:
+        if type(attempt) is not dict or attempt.get("phase") != "TERMINAL":
+            raise ValueError("invalid terminal receipt projection")
+        started_hash = attempt.get("execution_started_hash")
+        if started_hash is not None and (
+            not GateBroker._is_hash(started_hash) or started_hash == "0" * 64
+        ):
+            raise ValueError("invalid execution_started marker")
+        marker = started_hash is not None
+        exit_code = attempt.get("terminal_exit_code")
+        if exit_code is not None and type(exit_code) is not int:
+            raise ValueError("invalid terminal exit receipt")
+        exit_receipt = type(exit_code) is int
+        kind = attempt.get("terminal_kind")
+        if (exit_receipt and not marker or
+            kind not in ("execution_completed", "execution_failed") or
+            kind == "execution_completed" and not (exit_receipt and exit_code == 0) or
+            kind == "execution_failed" and exit_code == 0):
+            raise ValueError("inconsistent terminal receipt projection")
+        basis = _EXECUTED_BASIS_V2
+        if not marker:
+            grade = "TERMINAL_WITHOUT_START_MARKER"
+        elif exit_receipt:
+            grade = "PROCESS_EXIT_RECEIPT"
+        else:
+            grade = "START_MARKER_WITHOUT_PROCESS_EXIT"
+    return {
+        "execution_receipt_schema": _EXECUTION_RECEIPT_SCHEMA_V2,
+        "executed_basis": basis,
+        "execution_started_marker_present": marker,
+        "process_exit_receipt_confirmed": exit_receipt,
+        "execution_evidence": grade,
+        "effect_state": "UNKNOWN_EFFECT",
+        "effect_receipt_verified": False,
+        "automatic_replay_authorized": False,
+        "transport_idempotency_verified": False,
+    }
+
+
 class GateBroker:
     def __init__(self, registry_path=None, ledger_path=None, db=None, *,
                  policy_snapshot=None, context_error="", witness_path=None,
@@ -753,23 +806,30 @@ class GateBroker:
                 )
 
     def execute_preflight(self, request_id):
+        def execution_response(response):
+            # Scope HELD execution metadata to this public execution endpoint.
+            # Shared _held() remains the historical preflight response.
+            if response.get("state") == "HELD":
+                return {**response, **_execution_receipt_v2()}
+            return response
+
         if self.witness is None:
-            return self._execute_preflight(request_id)
+            return execution_response(self._execute_preflight(request_id))
         try:
             with self.witness.locked():
                 self._validate_registry_state()
                 with self._ledger() as ledger:
                     self._require_monotonic_runtime(ledger)
                 if self.monotonic_anchor is not None:
-                    return self._execute_preflight(request_id)
+                    return execution_response(self._execute_preflight(request_id))
             # The claim in the ledger makes sure that a command runs once. Under the lock it
             # would stop every other client, and wait forever for a gate tool that it calls.
-            return self._execute_preflight(request_id)
+            return execution_response(self._execute_preflight(request_id))
         except Exception as exc:
-            return self._held(
+            return execution_response(self._held(
                 request_id, self._key(request_id) if isinstance(request_id, str) else None,
                 [f"witness validation error: {type(exc).__name__}: {exc}"],
-            )
+            ))
 
     @staticmethod
     def _read_sink(sink):
@@ -816,13 +876,15 @@ class GateBroker:
     @staticmethod
     def _terminal_result(request_id, request_key, preflight_hash, decision,
                          attempt, cached):
+        receipt = _execution_receipt_v2(attempt)
         return {
             "request_id": request_id,
             "request_key": request_key,
             "preflight_hash": preflight_hash,
             "decision": decision,
             "state": "CACHED" if cached else "TERMINAL",
-            "executed": bool(attempt.get("execution_started_hash")),
+            "executed": receipt["process_exit_receipt_confirmed"],
+            **receipt,
             "cached": cached,
             "exit_code": attempt.get("terminal_exit_code"),
             "terminal_kind": attempt.get("terminal_kind"),

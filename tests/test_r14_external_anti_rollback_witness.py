@@ -893,25 +893,50 @@ def test_offline_migration_is_packaged_module_and_not_mcp_surface():
     assert "--witness" in completed.stdout
 
 
-def test_product_lazy_broker_witness_failure_is_structured_hold(monkeypatch):
+@pytest.mark.parametrize("error", [WitnessError, RuntimeError, ValueError, PermissionError])
+def test_product_lazy_broker_witness_failure_is_structured_hold(monkeypatch, error):
     from continuityos.mcp_server import Server
+
     server = Server.__new__(Server)
     server.turns = 0
+    request_id = "rollback-restart"
+    message = "ledger is shorter than witnessed frontier"
+    calls = []
+
     def fail_broker():
-        raise WitnessError("ledger is shorter than witnessed frontier")
+        calls.append("init")
+        raise error(message)
+
     monkeypatch.setattr(server, "_gate_broker", fail_broker)
-    execution = json.loads(server.call(
-        "execute_preflight", {"request_id": "rollback-restart"}
-    ))
-    assert execution["state"] == "HELD"
-    assert execution["decision"] == "HELD"
-    assert "shorter than witnessed frontier" in execution["reasons"][0]
+    execution = json.loads(server.call("execute_preflight", {"request_id": request_id}))
+    assert calls == ["init"]
     preflight = json.loads(server.call("preflight_exec", {
-        "request_id": "rollback-restart", "argv": [sys.executable],
+        "request_id": request_id, "argv": [sys.executable],
         "cwd": os.getcwd(), "paths": [],
     }))
-    assert preflight["state"] == "HELD"
-    assert preflight["request_key"] == execution["request_key"]
+    assert calls == ["init", "init"]
+    # Initialization failed before lookup. No request supplies its own binding.
+    assert preflight == {
+        "request_id": request_id,
+        "request_key": GateBroker._key(request_id),
+        "preflight_hash": None,
+        "decision": "HELD",
+        "state": "HELD",
+        "reused": False,
+        "reasons": [f"witness validation error: {error.__name__}: {message}"],
+    }
+    assert execution == {
+        **preflight,
+        "execution_receipt_schema": "continuityos.gate.execution-receipt.v2",
+        "executed_basis": None,
+        "execution_started_marker_present": None,
+        "process_exit_receipt_confirmed": None,
+        "execution_evidence": "NO_VERIFIED_TERMINAL_RECEIPT",
+        "effect_state": "UNKNOWN_EFFECT",
+        "effect_receipt_verified": False,
+        "automatic_replay_authorized": False,
+        "transport_idempotency_verified": False,
+    }
 
 
 def test_offline_migration_of_terminal_r13_request_preserves_cached_state(

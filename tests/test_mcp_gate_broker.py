@@ -222,6 +222,18 @@ def test_actual_jsonrpc_once_retry_restart_policy_snapshot_env_and_bounding(prod
     _, cached = restarted.call("execute_preflight", {"request_id": "bounded-once"})
     assert cached["state"] == "CACHED"
     assert (effect_dir / "effect.txt").read_text() == "x"
+    for advisory in (preflight, conflict):
+        assert "execution_receipt_schema" not in advisory
+    for receipt in (first, retry, cached):
+        assert receipt["preflight_hash"] == preflight["preflight_hash"]
+        assert receipt["execution_receipt_schema"] == "continuityos.gate.execution-receipt.v2"
+        assert receipt["execution_evidence"] == "PROCESS_EXIT_RECEIPT"
+        assert receipt["execution_started_marker_present"] is True
+        assert receipt["process_exit_receipt_confirmed"] is True
+        assert receipt["executed"] is True
+        assert receipt["effect_state"] == "UNKNOWN_EFFECT"
+        assert receipt["automatic_replay_authorized"] is False
+        assert receipt["transport_idempotency_verified"] is False
 
 
 def test_actual_jsonrpc_execute_extras_fail_before_broker(product):
@@ -229,6 +241,11 @@ def test_actual_jsonrpc_execute_extras_fail_before_broker(product):
     client = start()
     result, text = client.call("execute_preflight", {
         "request_id": "x", "cwd": str(ROOT), "policy": {},
+    })
+    assert result["isError"] is True
+    assert "unexpected arguments" in text
+    result, text = client.call("execute_preflight", {
+        "request_id": "x", "preflight_hash": "1" * 64,
     })
     assert result["isError"] is True
     assert "unexpected arguments" in text

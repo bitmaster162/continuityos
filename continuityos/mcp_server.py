@@ -21,7 +21,7 @@ from .control import ControlPlane
 from .db import resolve_memory_db
 from .store import VectorMismatch
 from .gate import ActionSpec as _AS, preflight as _preflight, Ledger as _Ledger
-from .gate.broker import GateBroker as _GateBroker
+from .gate.broker import GateBroker as _GateBroker, _execution_receipt_v2
 from .gate.witness import predates_witness as _predates_witness
 from .gate.policy import discover_policy as _discover_policy, load_policy as _load_policy
 from . import __version__
@@ -102,7 +102,7 @@ TOOLS = [
      "cwd":{"type":"string","minLength":1,"maxLength":32768},
      "paths":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":32768}}},
    "required":["request_id","argv","cwd"]}},
- {"name":"execute_preflight","description":"Execute or return the cached terminal receipt for a previously brokered request ID.",
+ {"name":"execute_preflight","description":"Execute or return the cached terminal receipt for a previously brokered request ID. Receipt v2 terminal executed means a recorded process exit, not a start marker or downstream effect. Inspect execution_started_marker_present and process_exit_receipt_confirmed separately. UNKNOWN_EFFECT never authorizes automatic replay or proves transport idempotency.",
   "inputSchema":{"type":"object","additionalProperties":False,"properties":{
      "request_id":{"type":"string","minLength":1,"maxLength":256}},
    "required":["request_id"]}},
@@ -352,7 +352,11 @@ class Server:
             try:
                 broker = self._gate_broker()
             except Exception as exc:
-                result = self._broker_initialization_hold(args["request_id"], exc)
+                # No preflight lookup occurred; keep the unbound HELD diagnostic.
+                result = {
+                    **self._broker_initialization_hold(args["request_id"], exc),
+                    **_execution_receipt_v2(),
+                }
             else:
                 result = broker.execute_preflight(args["request_id"])
             return json.dumps(result, ensure_ascii=False, indent=2)
