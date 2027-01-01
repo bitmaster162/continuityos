@@ -143,17 +143,38 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
         )
 
     def _latest_current_session_evidence(self):
+        # As in find_by_key, a newer revision shadows its predecessor even if ineligible.
         rows = self.memory.store.con.execute(
-            "select id,text,namespace,meta,created_at from items "
-            "where namespace='notes' and text LIKE '%class=CURRENT!_SESSION%' ESCAPE '!' "
-            "order by id desc"
+            "select id,text,namespace,key,tags,meta,created_at from items as i "
+            "where i.namespace='notes' and i.key GLOB 'queue:?*' "
+            "and not exists (select 1 from items as newer "
+            "where newer.namespace=i.namespace and newer.key=i.key and newer.id>i.id) "
+            "order by i.id desc"
         )
         for row in rows:
-            meta = json.loads(row["meta"])
-            if (meta.get("valid_to") is not None
-                    or not _valid(meta, row["created_at"], None, True, None)):
+            # Match the queue seed's header and identity, not mentions in note bodies.
+            header = re.match(
+                r"Current queue \[([^\[\]\s]+)\] class=CURRENT_SESSION; status=[^;\s]",
+                row["text"], re.I | re.ASCII,
+            )
+            if not header or row["key"] != "queue:" + header[1]:
                 continue
-            if re.search(r"(?<!\w)class=CURRENT_SESSION(?!\w)", row["text"], re.I) is None:
+            try:
+                meta = json.loads(row["meta"])
+                tags = json.loads(row["tags"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(tags, list) or "queue" not in tags or not isinstance(meta, dict):
+                continue
+            # Each seed format has its own exact type/tag pair.
+            if not ((meta.get("type") == "project_state" and "current-session" in tags)
+                    or (meta.get("type") == "queue_item" and "CURRENT_SESSION" in tags)):
+                continue
+            if (meta.get("valid_to") is not None
+                    or not _valid(meta, row["created_at"], None, True, None)
+                    or meta.get("import") is True or meta.get("accepted") is False
+                    or meta.get("review_status") in ("UNREVIEWED", "REJECTED")
+                    or meta.get("admission_status") in ("CANDIDATE", "QUARANTINED")):
                 continue
             return TwinEvidence(
                 id=int(row["id"]),
