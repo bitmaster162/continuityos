@@ -12,6 +12,7 @@ import pytest
 
 from continuityos.gate import cli
 from continuityos.gate.broker import GateBroker
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify
 from continuityos.gate.ledger import Ledger
 from continuityos.gate.policy import default_policy
 
@@ -171,6 +172,93 @@ def test_first_effect_exact_retry_env_and_transport_isolation(
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
+@pytest.mark.parametrize(
+    "marker, exit_code, evidence",
+    [
+        (False, None, "TERMINAL_WITHOUT_START_MARKER"),
+        (True, None, "START_MARKER_WITHOUT_PROCESS_EXIT"),
+        (True, 0, "PROCESS_EXIT_RECEIPT"),
+        (True, 7, "PROCESS_EXIT_RECEIPT"),
+    ],
+    ids=["before-start", "spawn-error", "exit-zero", "exit-nonzero"],
+)
+def test_execution_receipt_matches_ledger_after_reopen(
+    broker, tmp_path, monkeypatch, marker, exit_code, evidence
+):
+    preflight = _preflight(broker, "receipt", tmp_path, _script(tmp_path))
+    expected = ExpectedPreflight.capture("receipt", preflight)
+    digest = expected.preflight_hash
+    calls = []
+
+    def fake_call(*args, **kwargs):
+        calls.append(args)
+        if exit_code is None:
+            raise OSError("process creation failed")
+        return exit_code
+
+    monkeypatch.setattr(cli.subprocess, "call", fake_call)
+    if not marker:
+        monkeypatch.setattr(cli, "_materialize_rollback", lambda *a, **kw: False)
+
+    first = broker.execute_preflight("receipt")
+    assert first["state"] == "TERMINAL", first
+    with Ledger(broker.ledger_path) as ledger:
+        attempt = ledger._validate_attempt_row(ledger._attempt_row(digest))
+        event = ledger.event(attempt["terminal_hash"])["payload"]
+    confirmed = exit_code is not None
+    assert event["executed"] is confirmed
+    assert event["execution_attempted"] is marker
+
+    reopened = GateBroker(broker.registry_path, broker.ledger_path)
+    cached = reopened.execute_preflight("receipt")
+    assert cached["state"] == "CACHED", cached
+    assert len(calls) == int(marker)
+    assert not (tmp_path / "effect.txt").exists()
+    outcome = {
+        (False, None): "NO_MARKER_NO_EXIT", (True, None): "MARKER_NO_EXIT",
+        (True, 0): "EXIT_ZERO", (True, 7): "EXIT_NONZERO",
+    }[marker, exit_code]
+    for receipt, reused in ((first, False), (cached, True)):
+        observed = classify(expected, receipt)
+        assert observed.outcome == outcome
+        assert observed.source == ("CACHED" if reused else "TERMINAL")
+        assert observed.exit_code == exit_code
+        assert receipt["cached"] is reused
+        assert receipt["preflight_hash"] == digest
+        assert receipt["terminal_kind"] == (
+            "execution_completed" if exit_code == 0 else "execution_failed"
+        )
+        assert receipt["exit_code"] == exit_code
+        assert receipt["execution_receipt_schema"] == "continuityos.gate.execution-receipt.v2"
+        assert receipt["executed_basis"] == "VALIDATED_TERMINAL_EXIT_RECEIPT"
+        assert receipt["execution_started_marker_present"] is marker
+        assert receipt["process_exit_receipt_confirmed"] is confirmed
+        assert receipt["executed"] is event["executed"]
+        assert receipt["execution_evidence"] == evidence
+        assert receipt["effect_state"] == "UNKNOWN_EFFECT"
+        assert receipt["effect_receipt_verified"] is False
+        assert receipt["automatic_replay_authorized"] is False
+        assert receipt["transport_idempotency_verified"] is False
+
+
+@pytest.mark.parametrize("override", [
+    {"phase": "ATTEMPT_STARTED"},
+    {"execution_started_hash": "0" * 64},
+    {"execution_started_hash": None, "terminal_exit_code": 7},
+    {"terminal_exit_code": True},
+    {"terminal_exit_code": 0},
+    {"terminal_kind": "execution_completed"},
+])
+def test_terminal_result_rejects_inconsistent_receipt(override):
+    attempt = {
+        "phase": "TERMINAL", "execution_started_hash": "1" * 64,
+        "terminal_kind": "execution_failed", "terminal_exit_code": None,
+        **override,
+    }
+    with pytest.raises(ValueError):
+        GateBroker._terminal_result("receipt", "2" * 64, "3" * 64, "ALLOW", attempt, False)
+
+
 def test_allowlisted_parent_value_is_available(broker, tmp_path, monkeypatch):
     script = tmp_path / "path.py"
     script.write_text("import os; print(os.environ.get('PATH', ''))\n", encoding="utf-8")
@@ -236,7 +324,7 @@ def test_concurrent_calls_have_one_physical_effect(
     broker, tmp_path, monkeypatch
 ):
     script = _script(tmp_path)
-    _preflight(broker, "race", tmp_path, script)
+    expected = ExpectedPreflight.capture("race", _preflight(broker, "race", tmp_path, script))
     calls = 0
     calls_lock = threading.Lock()
     execute = cli._execute_approved
@@ -251,6 +339,9 @@ def test_concurrent_calls_have_one_physical_effect(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: broker.execute_preflight("race"), range(2)))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert calls == 1
     assert (tmp_path / "effect.txt").read_text() == "x"
 
@@ -264,7 +355,8 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         "p.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
         encoding="utf-8",
     )
-    _preflight(broker, "distinct-race", tmp_path, script)
+    preflight = _preflight(broker, "distinct-race", tmp_path, script)
+    expected = ExpectedPreflight.capture("distinct-race", preflight)
     other = GateBroker(broker.registry_path, broker.ledger_path)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -274,17 +366,20 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         ]
         results = [future.result() for future in futures]
 
-    owners = [
-        result for result in results
-        if result["state"] == "TERMINAL"
-        and result.get("cached") is False
-        and result.get("executed") is True
-    ]
-    assert len(owners) == 1
-    assert all(
-        result["state"] in ("TERMINAL", "CACHED", "HELD")
-        for result in results
+    assert sorted(result["state"] for result in results) in (
+        ["CACHED", "TERMINAL"], ["HELD", "TERMINAL"],
     )
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        observed = classify(expected, result)
+        if result["state"] == "HELD":
+            assert observed.outcome == "HELD"
+        else:
+            assert observed.outcome == "EXIT_ZERO"
+            assert result["cached"] is (result["state"] == "CACHED")
+            assert result["executed"] is result["process_exit_receipt_confirmed"] is True
+            assert result["terminal_kind"] == "execution_completed"
+            assert type(result["exit_code"]) is int and result["exit_code"] == 0
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
@@ -292,6 +387,7 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
     broker, tmp_path, monkeypatch, capsys
 ):
     other = GateBroker(broker.registry_path, broker.ledger_path)
+    expected = {}
     for index in range(2):
         script = tmp_path / f"output-{index}.py"
         script.write_text(
@@ -299,7 +395,7 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
             f"print('child-err-{index}', file=sys.stderr)\n",
             encoding="utf-8",
         )
-        _preflight(broker, f"stdio-{index}", tmp_path, script)
+        expected[index] = _preflight(broker, f"stdio-{index}", tmp_path, script)["preflight_hash"]
 
     original_stdout, original_stderr = sys.stdout, sys.stderr
     execute = cli._execute_approved
@@ -325,13 +421,14 @@ def test_distinct_brokers_serialize_global_stdio_redirects(
     assert sys.stderr is original_stderr
     for index, result in enumerate(results):
         assert result["state"] == "TERMINAL"
+        assert result["preflight_hash"] == expected[index]
         assert result["stdout"].strip() == f"child-out-{index}"
         assert result["stderr"].strip() == f"child-err-{index}"
         assert result["status_stdout"].strip() == (
-            "status-out-" + result["preflight_hash"]
+            "status-out-" + expected[index]
         )
         assert result["status_stderr"].strip() == (
-            "status-err-" + result["preflight_hash"]
+            "status-err-" + expected[index]
         )
 
 
@@ -340,7 +437,7 @@ def test_losing_claim_does_not_adopt_winners_terminal(
     broker, tmp_path, monkeypatch, losing_status
 ):
     script = _script(tmp_path)
-    _preflight(broker, "provenance-race", tmp_path, script)
+    expected = _preflight(broker, "provenance-race", tmp_path, script)["preflight_hash"]
     execute = cli._execute_approved
     entered = threading.Event()
     release = threading.Event()
@@ -372,8 +469,13 @@ def test_losing_claim_does_not_adopt_winners_terminal(
     assert len(owner_outcome["claim_hash"]) == 64
     assert result["state"] == "HELD"
     assert "this caller did not execute" in result["reasons"][0]
-    assert not result.get("executed", False)
-    assert result.get("cached") is not False
+    assert result["preflight_hash"] == expected
+    assert "executed" not in result
+    assert result["process_exit_receipt_confirmed"] is None
+    assert result["execution_started_marker_present"] is None
+    assert result["execution_evidence"] == "NO_VERIFIED_TERMINAL_RECEIPT"
+    assert "cached" not in result
+    assert result["automatic_replay_authorized"] is False
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
@@ -421,6 +523,12 @@ def test_orphaned_claim_is_held_through_broker(broker, tmp_path):
     assert result["state"] == "HELD"
     assert "no verified terminal state" in result["reasons"][0]
     assert "orphaned prior claim" in result["status_stdout"]
+    assert result["preflight_hash"] == preflight["preflight_hash"]
+    assert result["execution_evidence"] == "NO_VERIFIED_TERMINAL_RECEIPT"
+    assert result["execution_started_marker_present"] is None
+    assert result["process_exit_receipt_confirmed"] is None
+    assert result["automatic_replay_authorized"] is False
+    assert "executed" not in result
     assert not (tmp_path / "effect.txt").exists()
 
 

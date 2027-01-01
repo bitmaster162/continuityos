@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify, read_mcp
 from continuityos.gate.ledger import Ledger
 from continuityos.mcp_server import Server, TOOLS
 from continuityos.memory import Memory
@@ -84,6 +85,16 @@ class MCP:
         result = response["result"]
         text = result["content"][0]["text"]
         return result, json.loads(text) if not result.get("isError") else text
+
+    def checked_execution(self, expected, source):
+        rpc_id = self.next_id
+        reply = self.rpc("tools/call", {
+            "name": "execute_preflight", "arguments": {"request_id": expected.request_id},
+        })
+        observation = read_mcp(expected, rpc_id, reply)
+        assert observation.source == source
+        assert observation.outcome == "EXIT_ZERO"
+        return json.loads(reply["result"]["content"][0]["text"])
 
     def close(self):
         if self.proc.poll() is None:
@@ -198,7 +209,8 @@ def test_actual_jsonrpc_once_retry_restart_policy_snapshot_env_and_bounding(prod
         "cwd": str(effect_dir), "paths": [],
     })
     assert preflight["decision"] == "ALLOW"
-    _, first = client.call("execute_preflight", {"request_id": "bounded-once"})
+    expected = ExpectedPreflight.capture("bounded-once", preflight)
+    first = client.checked_execution(expected, "TERMINAL")
     assert first["state"] == "TERMINAL"
     assert first["cached"] is False
     assert first["stdout_truncated"] is True
@@ -208,20 +220,38 @@ def test_actual_jsonrpc_once_retry_restart_policy_snapshot_env_and_bounding(prod
     assert len(json.dumps(first).encode("utf-8")) < 2 * 1024 * 1024
     assert (effect_dir / "effect.txt").read_text() == "x"
 
-    _, retry = client.call("execute_preflight", {"request_id": "bounded-once"})
+    retry = client.checked_execution(expected, "CACHED")
     assert retry["state"] == "CACHED"
     _, conflict = client.call("preflight_exec", {
         "request_id": "bounded-once", "argv": argv + ["changed"],
         "cwd": str(effect_dir), "paths": [],
     })
     assert conflict["state"] == "HELD"
+    with pytest.raises(ValueError):
+        ExpectedPreflight.capture("bounded-once", conflict, previous=expected)
     assert (effect_dir / "effect.txt").read_text() == "x"
     client.close()
 
     restarted = start()
-    _, cached = restarted.call("execute_preflight", {"request_id": "bounded-once"})
+    cached = restarted.checked_execution(expected, "CACHED")
     assert cached["state"] == "CACHED"
     assert (effect_dir / "effect.txt").read_text() == "x"
+    for advisory in (preflight, conflict):
+        assert "execution_receipt_schema" not in advisory
+    for receipt in (first, retry, cached):
+        assert receipt["preflight_hash"] == preflight["preflight_hash"]
+        assert receipt["execution_receipt_schema"] == "continuityos.gate.execution-receipt.v2"
+        assert receipt["execution_evidence"] == "PROCESS_EXIT_RECEIPT"
+        assert receipt["execution_started_marker_present"] is True
+        assert receipt["process_exit_receipt_confirmed"] is True
+        assert receipt["executed"] is True
+        assert receipt["cached"] is (receipt["state"] == "CACHED")
+        assert receipt["terminal_kind"] == "execution_completed"
+        assert type(receipt["exit_code"]) is int and receipt["exit_code"] == 0
+        assert receipt["effect_receipt_verified"] is False
+        assert receipt["effect_state"] == "UNKNOWN_EFFECT"
+        assert receipt["automatic_replay_authorized"] is False
+        assert receipt["transport_idempotency_verified"] is False
 
 
 def test_actual_jsonrpc_execute_extras_fail_before_broker(product):
@@ -229,6 +259,11 @@ def test_actual_jsonrpc_execute_extras_fail_before_broker(product):
     client = start()
     result, text = client.call("execute_preflight", {
         "request_id": "x", "cwd": str(ROOT), "policy": {},
+    })
+    assert result["isError"] is True
+    assert "unexpected arguments" in text
+    result, text = client.call("execute_preflight", {
+        "request_id": "x", "preflight_hash": "1" * 64,
     })
     assert result["isError"] is True
     assert "unexpected arguments" in text
@@ -271,6 +306,7 @@ def test_distinct_product_processes_have_one_owner_and_one_effect(product):
         "cwd": str(effect_dir), "paths": [],
     })
     assert preflight["decision"] == "ALLOW"
+    expected = ExpectedPreflight.capture("process-race", preflight)
     contender = start()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
@@ -278,12 +314,20 @@ def test_distinct_product_processes_have_one_owner_and_one_effect(product):
             for client in (owner, contender)
         ]
         results = [future.result()[1] for future in futures]
-    owners = [
-        result for result in results
-        if result["state"] == "TERMINAL" and result.get("cached") is False
-    ]
-    assert len(owners) == 1
-    assert all(result["state"] in ("TERMINAL", "CACHED", "HELD") for result in results)
+    assert sorted(result["state"] for result in results) in (
+        ["CACHED", "TERMINAL"], ["HELD", "TERMINAL"],
+    )
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        observed = classify(expected, result)
+        if result["state"] == "HELD":
+            assert observed.outcome == "HELD"
+        else:
+            assert observed.outcome == "EXIT_ZERO"
+            assert result["cached"] is (result["state"] == "CACHED")
+            assert result["executed"] is result["process_exit_receipt_confirmed"] is True
+            assert result["terminal_kind"] == "execution_completed"
+            assert type(result["exit_code"]) is int and result["exit_code"] == 0
     assert (effect_dir / "effect.txt").read_text() == "x"
 
 

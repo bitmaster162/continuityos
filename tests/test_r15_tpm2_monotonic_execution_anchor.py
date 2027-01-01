@@ -15,6 +15,7 @@ import pytest
 
 from continuityos.gate import cli
 from continuityos.gate.broker import GateBroker
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify
 from continuityos.gate.ledger import GENESIS, Ledger
 from continuityos.gate.monotonic_anchor import (
     EVENT_KIND, PHASE_GENESIS, PHASE_STARTED, PHASE_TERMINAL,
@@ -144,14 +145,16 @@ def test_happy_path_anchors_started_and_terminal_before_cached_retry(r15):
     broker = r15["broker"]
     provider = r15["provider"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = _preflight(broker, tmp_path)["preflight_hash"]
     first = broker.execute_preflight("r15")
     assert first["state"] == "TERMINAL", first
+    assert first["preflight_hash"] == expected
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert provider.extend_calls == 3
 
     cached = broker.execute_preflight("r15")
     assert cached["state"] == "CACHED", cached
+    assert cached["preflight_hash"] == expected
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert provider.extend_calls == 3
 
@@ -169,16 +172,23 @@ def test_start_extend_failure_holds_before_subprocess(r15):
     broker = r15["broker"]
     provider = r15["provider"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = _preflight(broker, tmp_path)["preflight_hash"]
     provider.fail_before.add(2)
 
     result = broker.execute_preflight("r15")
     assert result["state"] == "HELD", result
+    assert result["preflight_hash"] == expected
     assert not (tmp_path / "effect.txt").exists()
     assert provider.extend_calls == 1
     with broker._ledger() as ledger:
-        attempt = ledger._validate_attempt_row(ledger._attempt_row(result["preflight_hash"]))
+        attempt = ledger._validate_attempt_row(ledger._attempt_row(expected))
     assert attempt["phase"] == "ATTEMPT_STARTED"
+    # Even a durable start marker is not a validated terminal receipt.
+    assert result["execution_evidence"] == "NO_VERIFIED_TERMINAL_RECEIPT"
+    assert result["execution_started_marker_present"] is None
+    assert result["process_exit_receipt_confirmed"] is None
+    assert result["automatic_replay_authorized"] is False
+    assert "executed" not in result
 
 
 def test_provider_unavailable_holds_before_claim_or_effect(r15):
@@ -226,7 +236,7 @@ def test_terminal_anchor_failure_never_repeats_effect(r15, after_irreversible):
     broker = r15["broker"]
     provider = r15["provider"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = _preflight(broker, tmp_path)["preflight_hash"]
     if after_irreversible:
         provider.fail_after.add(3)
     else:
@@ -234,6 +244,7 @@ def test_terminal_anchor_failure_never_repeats_effect(r15, after_irreversible):
 
     first = broker.execute_preflight("r15")
     assert first["state"] == "HELD", first
+    assert first["preflight_hash"] == expected
     assert (tmp_path / "effect.txt").read_text() == "x"
     first_count = provider.extend_calls
 
@@ -242,7 +253,7 @@ def test_terminal_anchor_failure_never_repeats_effect(r15, after_irreversible):
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert provider.extend_calls == first_count
     with broker._ledger() as ledger:
-        attempt = ledger._validate_attempt_row(ledger._attempt_row(first["preflight_hash"]))
+        attempt = ledger._validate_attempt_row(ledger._attempt_row(expected))
     assert attempt["phase"] == "TERMINAL"
 
 
@@ -295,13 +306,16 @@ def test_concurrent_brokers_produce_one_effect_and_one_anchor_pair(r15):
     anchor = r15["anchor"]
     paths = r15["paths"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = ExpectedPreflight.capture("r15", _preflight(broker, tmp_path))
     other = GateBroker(**paths, monotonic_anchor=anchor)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(
             lambda b: b.execute_preflight("r15"), (broker, other)
         ))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert provider.extend_calls == 3
 
@@ -364,7 +378,7 @@ def test_subprocess_exception_is_terminal_anchored_and_cached(r15, monkeypatch):
     broker = r15["broker"]
     provider = r15["provider"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = _preflight(broker, tmp_path)["preflight_hash"]
 
     def fail_call(*args, **kwargs):
         raise OSError("injected process creation failure")
@@ -380,6 +394,16 @@ def test_subprocess_exception_is_terminal_anchored_and_cached(r15, monkeypatch):
     assert cached["state"] == "CACHED", cached
     assert cached["terminal_kind"] == "execution_failed"
     assert provider.extend_calls == 3
+    for receipt in (first, cached):
+        assert receipt["preflight_hash"] == expected
+        assert receipt["cached"] is (receipt["state"] == "CACHED")
+        assert receipt["exit_code"] is None
+        assert receipt["execution_started_marker_present"] is True
+        assert receipt["process_exit_receipt_confirmed"] is False
+        assert receipt["executed"] is False
+        assert receipt["execution_evidence"] == "START_MARKER_WITHOUT_PROCESS_EXIT"
+        assert receipt["effect_state"] == "UNKNOWN_EFFECT"
+        assert receipt["automatic_replay_authorized"] is False
 
 
 def test_external_nv_move_after_local_started_receipt_still_blocks_subprocess(
@@ -435,9 +459,10 @@ def test_activation_genesis_covers_historical_r14_terminal_attempts(tmp_path, mo
         "witness_path": str(tmp_path / "witness.json"),
     }
     r14 = GateBroker(**paths)
-    _preflight(r14, tmp_path, "historical")
+    expected = _preflight(r14, tmp_path, "historical")["preflight_hash"]
     first = r14.execute_preflight("historical")
     assert first["state"] == "TERMINAL", first
+    assert first["preflight_hash"] == expected
     assert (tmp_path / "effect.txt").read_text() == "x"
 
     provider = FakeNvExtendProvider()
@@ -448,6 +473,7 @@ def test_activation_genesis_covers_historical_r14_terminal_attempts(tmp_path, mo
     r15_broker = GateBroker(**paths, monotonic_anchor=anchor)
     cached = r15_broker.execute_preflight("historical")
     assert cached["state"] == "CACHED", cached
+    assert cached["preflight_hash"] == expected
     assert provider.extend_calls == 1
     assert (tmp_path / "effect.txt").read_text() == "x"
 
@@ -659,7 +685,8 @@ def test_cross_process_brokers_share_one_monotonic_effect(tmp_path, monkeypatch)
     with r14._ledger() as ledger:
         parent_anchor.bind_genesis(ledger)
     broker = GateBroker(**paths, monotonic_anchor=parent_anchor)
-    _preflight(broker, tmp_path, "cross-process-r15")
+    preflight = _preflight(broker, tmp_path, "cross-process-r15")
+    expected = ExpectedPreflight.capture("cross-process-r15", preflight)
 
     child = r'''
 import hashlib, json, sys
@@ -715,6 +742,9 @@ print(json.dumps(broker.execute_preflight("cross-process-r15"), sort_keys=True))
         assert process.returncode == 0, stderr
         results.append(json.loads(stdout.strip().splitlines()[-1]))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert (tmp_path / "effect.txt").read_text(encoding="utf-8") == "x"
 
 
@@ -792,15 +822,16 @@ def test_terminal_anchor_replay_is_rejected_without_second_extend(r15):
     provider = r15["provider"]
     anchor = r15["anchor"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path, "terminal-replay")
+    expected = _preflight(broker, tmp_path, "terminal-replay")["preflight_hash"]
     first = broker.execute_preflight("terminal-replay")
     assert first["state"] == "TERMINAL", first
+    assert first["preflight_hash"] == expected
     before = provider.extend_calls
     with broker._ledger() as ledger:
-        attempt = ledger._validate_attempt_row(ledger._attempt_row(first["preflight_hash"]))
+        attempt = ledger._validate_attempt_row(ledger._attempt_row(expected))
         with pytest.raises(MonotonicAnchorError, match="already monotonic-anchored"):
             anchor.record_execution_terminal(
-                ledger, preflight_hash=first["preflight_hash"],
+                ledger, preflight_hash=expected,
                 binding_sha256=attempt["binding_sha256"],
                 terminal_hash=attempt["terminal_hash"],
                 terminal_kind=attempt["terminal_kind"],
