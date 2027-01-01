@@ -15,6 +15,7 @@ import pytest
 
 from continuityos.gate import cli
 from continuityos.gate.broker import GateBroker
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify
 from continuityos.gate.ledger import GENESIS, Ledger
 from continuityos.gate.monotonic_anchor import (
     EVENT_KIND, PHASE_GENESIS, PHASE_STARTED, PHASE_TERMINAL,
@@ -305,13 +306,16 @@ def test_concurrent_brokers_produce_one_effect_and_one_anchor_pair(r15):
     anchor = r15["anchor"]
     paths = r15["paths"]
     tmp_path = r15["tmp_path"]
-    _preflight(broker, tmp_path)
+    expected = ExpectedPreflight.capture("r15", _preflight(broker, tmp_path))
     other = GateBroker(**paths, monotonic_anchor=anchor)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(
             lambda b: b.execute_preflight("r15"), (broker, other)
         ))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert (tmp_path / "effect.txt").read_text() == "x"
     assert provider.extend_calls == 3
 
@@ -681,7 +685,8 @@ def test_cross_process_brokers_share_one_monotonic_effect(tmp_path, monkeypatch)
     with r14._ledger() as ledger:
         parent_anchor.bind_genesis(ledger)
     broker = GateBroker(**paths, monotonic_anchor=parent_anchor)
-    _preflight(broker, tmp_path, "cross-process-r15")
+    preflight = _preflight(broker, tmp_path, "cross-process-r15")
+    expected = ExpectedPreflight.capture("cross-process-r15", preflight)
 
     child = r'''
 import hashlib, json, sys
@@ -737,6 +742,9 @@ print(json.dumps(broker.execute_preflight("cross-process-r15"), sort_keys=True))
         assert process.returncode == 0, stderr
         results.append(json.loads(stdout.strip().splitlines()[-1]))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert (tmp_path / "effect.txt").read_text(encoding="utf-8") == "x"
 
 

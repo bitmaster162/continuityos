@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from continuityos.gate.execution_receipt import ExpectedPreflight, read_mcp
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify, read_mcp
 from continuityos.gate.ledger import Ledger
 from continuityos.mcp_server import Server, TOOLS
 from continuityos.memory import Memory
@@ -306,6 +306,7 @@ def test_distinct_product_processes_have_one_owner_and_one_effect(product):
         "cwd": str(effect_dir), "paths": [],
     })
     assert preflight["decision"] == "ALLOW"
+    expected = ExpectedPreflight.capture("process-race", preflight)
     contender = start()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
@@ -313,15 +314,20 @@ def test_distinct_product_processes_have_one_owner_and_one_effect(product):
             for client in (owner, contender)
         ]
         results = [future.result()[1] for future in futures]
-    owners = [
-        result for result in results
-        if result["state"] == "TERMINAL" and result.get("cached") is False
-    ]
-    assert len(owners) == 1
-    assert owners[0]["preflight_hash"] == preflight["preflight_hash"]
-    assert owners[0]["terminal_kind"] == "execution_completed"
-    assert type(owners[0]["exit_code"]) is int and owners[0]["exit_code"] == 0
-    assert all(result["state"] in ("TERMINAL", "CACHED", "HELD") for result in results)
+    assert sorted(result["state"] for result in results) in (
+        ["CACHED", "TERMINAL"], ["HELD", "TERMINAL"],
+    )
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        observed = classify(expected, result)
+        if result["state"] == "HELD":
+            assert observed.outcome == "HELD"
+        else:
+            assert observed.outcome == "EXIT_ZERO"
+            assert result["cached"] is (result["state"] == "CACHED")
+            assert result["executed"] is result["process_exit_receipt_confirmed"] is True
+            assert result["terminal_kind"] == "execution_completed"
+            assert type(result["exit_code"]) is int and result["exit_code"] == 0
     assert (effect_dir / "effect.txt").read_text() == "x"
 
 

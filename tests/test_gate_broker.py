@@ -324,7 +324,7 @@ def test_concurrent_calls_have_one_physical_effect(
     broker, tmp_path, monkeypatch
 ):
     script = _script(tmp_path)
-    _preflight(broker, "race", tmp_path, script)
+    expected = ExpectedPreflight.capture("race", _preflight(broker, "race", tmp_path, script))
     calls = 0
     calls_lock = threading.Lock()
     execute = cli._execute_approved
@@ -339,6 +339,9 @@ def test_concurrent_calls_have_one_physical_effect(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: broker.execute_preflight("race"), range(2)))
     assert sorted(result["state"] for result in results) == ["CACHED", "TERMINAL"]
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        assert classify(expected, result).outcome == "EXIT_ZERO"
     assert calls == 1
     assert (tmp_path / "effect.txt").read_text() == "x"
 
@@ -352,7 +355,8 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         "p.write_text(p.read_text() + 'x' if p.exists() else 'x')\n",
         encoding="utf-8",
     )
-    expected = _preflight(broker, "distinct-race", tmp_path, script)["preflight_hash"]
+    preflight = _preflight(broker, "distinct-race", tmp_path, script)
+    expected = ExpectedPreflight.capture("distinct-race", preflight)
     other = GateBroker(broker.registry_path, broker.ledger_path)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -362,21 +366,20 @@ def test_distinct_brokers_concurrent_execute_has_one_owner(broker, tmp_path):
         ]
         results = [future.result() for future in futures]
 
-    owners = [
-        result for result in results
-        if result["state"] == "TERMINAL"
-        and result.get("cached") is False
-    ]
-    assert len(owners) == 1
-    owner = owners[0]
-    assert owner["preflight_hash"] == expected
-    assert owner["executed"] is owner["process_exit_receipt_confirmed"] is True
-    assert owner["terminal_kind"] == "execution_completed"
-    assert type(owner["exit_code"]) is int and owner["exit_code"] == 0
-    assert all(
-        result["state"] in ("TERMINAL", "CACHED", "HELD")
-        for result in results
+    assert sorted(result["state"] for result in results) in (
+        ["CACHED", "TERMINAL"], ["HELD", "TERMINAL"],
     )
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        observed = classify(expected, result)
+        if result["state"] == "HELD":
+            assert observed.outcome == "HELD"
+        else:
+            assert observed.outcome == "EXIT_ZERO"
+            assert result["cached"] is (result["state"] == "CACHED")
+            assert result["executed"] is result["process_exit_receipt_confirmed"] is True
+            assert result["terminal_kind"] == "execution_completed"
+            assert type(result["exit_code"]) is int and result["exit_code"] == 0
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 

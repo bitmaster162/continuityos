@@ -15,6 +15,7 @@ import pytest
 
 from continuityos.gate import cli, witness_migrate
 from continuityos.gate.broker import GateBroker
+from continuityos.gate.execution_receipt import ExpectedPreflight, classify
 from continuityos.gate.ledger import GENESIS, Ledger
 from continuityos.gate.policy import default_policy
 from continuityos.gate.witness import (
@@ -244,7 +245,7 @@ def test_product_tools_do_not_widen_authority():
 
 def test_witness_mode_concurrency_has_one_effect(authority_broker, tmp_path):
     broker = authority_broker
-    _preflight(broker, tmp_path)
+    expected = ExpectedPreflight.capture("r14", _preflight(broker, tmp_path))
     other = GateBroker(
         broker.registry_path, broker.ledger_path,
         witness_path=broker.witness.path,
@@ -254,7 +255,20 @@ def test_witness_mode_concurrency_has_one_effect(authority_broker, tmp_path):
             lambda b: b.execute_preflight("r14"), (broker, other)
         ))
     # The second client meets the running command or its finished result.
-    assert sorted(result["state"] for result in results) in (["CACHED", "TERMINAL"], ["HELD", "TERMINAL"])
+    assert sorted(result["state"] for result in results) in (
+        ["CACHED", "TERMINAL"], ["HELD", "TERMINAL"],
+    )
+    for result in results:
+        assert result["preflight_hash"] == expected.preflight_hash
+        observed = classify(expected, result)
+        if result["state"] == "HELD":
+            assert observed.outcome == "HELD"
+        else:
+            assert observed.outcome == "EXIT_ZERO"
+            assert result["cached"] is (result["state"] == "CACHED")
+            assert result["executed"] is result["process_exit_receipt_confirmed"] is True
+            assert result["terminal_kind"] == "execution_completed"
+            assert type(result["exit_code"]) is int and result["exit_code"] == 0
     assert (tmp_path / "effect.txt").read_text() == "x"
 
 
@@ -898,7 +912,6 @@ def test_offline_migration_is_packaged_module_and_not_mcp_surface():
 
 @pytest.mark.parametrize("error", [WitnessError, RuntimeError, ValueError, PermissionError])
 def test_product_lazy_broker_witness_failure_is_structured_hold(monkeypatch, error):
-    from continuityos.gate.execution_receipt import classify
     from continuityos.mcp_server import Server
 
     server = Server.__new__(Server)
