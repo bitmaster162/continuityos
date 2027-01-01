@@ -61,8 +61,8 @@ def _fixture(path, populate, limit):
         runtime.close()
 
 
-def _header(code):
-    return f"Current queue [{code}] class=CURRENT_SESSION; status=ACTIVE"
+def _header(code, status="ACTIVE"):
+    return f"Current queue [{code}] class=CURRENT_SESSION; status={status}"
 
 
 def _session(mem, code, text=None, **overrides):
@@ -172,6 +172,30 @@ def test_queue_formats_compete_by_id_and_validity(tmp_path, latest):
         assert not client.calls
 
 
+@pytest.mark.parametrize("kind, tag", [
+    ("project_state", "current-session"), ("queue_item", "CURRENT_SESSION"),
+])
+@pytest.mark.parametrize("value, eligible", [
+    ("REVOKED", False), ("deleted; actionability=READ_ONLY", False),
+    ("Expired  ; note=active", False), ("REJECTED\r\nstatus=ACTIVE", False),
+    ("SUPERSEDED\nmore text", False), ("REVOKED_PENDING", True),
+    ("NOT_REVOKED", True), ("ACTIVE__REVIEW; note=status=REVOKED", True),
+    ("ACTIVE\nstatus=DELETED", True),
+])
+def test_header_status_affects_pinning_only(tmp_path, kind, tag, value, eligible):
+    def seed(mem):
+        earlier = _session(mem, "EARLIER")
+        latest = _session(mem, "LATEST", _header("LATEST", value), mtype=kind, tags=["queue", tag])
+        return earlier, latest
+
+    with _fixture(tmp_path / "status.db", seed, 8) as (runtime, ids, _client):
+        items = runtime.evidence("го")
+        assert [e.id for e in items if e.why == "continuation-current-session"] == [
+            ids[1] if eligible else ids[0]
+        ]
+        assert {e.id for e in items} == set(ids)  # Ordinary recall still includes both.
+
+
 @pytest.mark.parametrize("text", [
     "Example only: class=CURRENT_SESSION is not a live marker",
     "Example class=CURRENT_SESSION new",
@@ -248,6 +272,7 @@ def test_imported_header_remains_ordinary_recall(tmp_path):
 
 @pytest.mark.parametrize("change", [
     {"meta": {"status": "REVOKED"}},
+    {"text": _header("SAME", "REVOKED")},
     {"text": "Queue closed"},
     {"valid_to": 1},
 ])

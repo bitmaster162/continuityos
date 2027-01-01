@@ -157,10 +157,15 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
         for row in rows:
             # Match the queue seed's header and identity, not mentions in note bodies.
             header = re.match(
-                r"Current queue \[([^\[\]\s]+)\] class=CURRENT_SESSION; status=[^;\s]",
+                r"Current queue \[([^\[\]\s]+)\] class=CURRENT_SESSION; status=([^;\s][^;\r\n]*)",
                 row["text"], re.I | re.ASCII,
             )
             if not header or row["key"] != "queue:" + header[1]:
+                continue
+            # A terminal queue status can veto a pin, never override stored metadata.
+            if header[2].rstrip().upper() in {
+                "SUPERSEDED", "REVOKED", "REJECTED", "DELETED", "EXPIRED",
+            }:
                 continue
             try:
                 meta = json.loads(row["meta"])
