@@ -20,6 +20,7 @@ from threading import get_ident as _get_ident
 from typing import Any
 import json
 import re
+import time as _time
 import unicodedata
 
 from .memory import _valid
@@ -151,6 +152,8 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
             "where newer.namespace=i.namespace and newer.key=i.key and newer.id>i.id) "
             "order by i.id desc"
         )
+        # Compare every candidate at one instant, even across a valid_from boundary.
+        now = _time.time()
         for row in rows:
             # Match the queue seed's header and identity, not mentions in note bodies.
             header = re.match(
@@ -171,7 +174,7 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
                     or (meta.get("type") == "queue_item" and "CURRENT_SESSION" in tags)):
                 continue
             if (meta.get("valid_to") is not None
-                    or not _valid(meta, row["created_at"], None, True, None)
+                    or not _valid(meta, row["created_at"], None, True, None, now=now)
                     or meta.get("import") is True or meta.get("accepted") is False
                     or meta.get("review_status") in ("UNREVIEWED", "REJECTED")
                     or meta.get("admission_status") in ("CANDIDATE", "QUARANTINED")):

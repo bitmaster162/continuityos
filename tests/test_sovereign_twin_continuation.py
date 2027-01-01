@@ -130,6 +130,26 @@ def test_only_latest_applicable_session_in_notes_can_be_pinned(tmp_path):
         assert [entry.id for entry in runtime.evidence("го")] == expected[:3]
 
 
+@pytest.mark.parametrize("offset", [-0.001, 0.0, 0.001])
+def test_session_candidates_share_one_validity_time(tmp_path, monkeypatch, offset):
+    start = time.time() + 60
+
+    def seed(mem):
+        previous = _session(mem, "OLD", valid_from=start - 10)
+        _session(mem, "A", valid_from=start)
+        latest = _session(mem, "B", valid_from=start)
+        return previous if offset < 0 else latest
+
+    with _fixture(tmp_path / "clock.db", seed, 1) as (runtime, expected, client):
+        # A and B become valid together. A can never outrank B.
+        first = iter([start + offset])
+        with monkeypatch.context() as clock:
+            clock.setattr(time, "time", lambda: next(first, start + 0.002))
+            items = runtime.evidence("го")
+        assert [(v.id, v.why) for v in items] == [(expected, "continuation-current-session")]
+        assert not client.calls
+
+
 @pytest.mark.parametrize("latest", ["queue_item", "project_state", "revoked_project"])
 def test_queue_formats_compete_by_id_and_validity(tmp_path, latest):
     def seed(mem):
