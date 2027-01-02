@@ -71,6 +71,11 @@ class MemoryItem:
                 "tags": self.tags, "meta": self.meta,
                 "score": round(self.score, 4), "why": self.why}
 
+def _valid_tags(tags: Any) -> bool:
+    """The entire stored list must satisfy MemoryItem.tags, even on a queue pin."""
+    return isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+
+
 def _valid(meta: Dict[str, Any], created_at: float, as_of: Optional[float],
            current_only: bool, mtype: Optional[str], now: Optional[float] = None) -> bool:
     """Bi-temporal + type filter. valid_from defaults to created_at (a fact is assumed true
@@ -237,32 +242,45 @@ class Memory:
         if scope is not None and (not isinstance(scope, dict) or not set(scope) <= {"project", "subject"}):
             raise ValueError("scope supports project and subject only")
 
+        # Reuse validated fields by ID only within this read snapshot. Keep at
+        # most one keyword batch, even when the vector scan visits every row.
+        decoded = {}
+
         def eligible(row):
+            if row["id"] in decoded:
+                return True
             # Reject the whole row before either ranking pass consumes a slot.
             try:
                 meta = json.loads(row["meta"])
                 tags = json.loads(row["tags"])
             except (TypeError, ValueError):
                 return False
-            if not isinstance(meta, dict) or not isinstance(tags, list):
+            if not isinstance(meta, dict) or not _valid_tags(tags):
                 return False
             if exclude_unreviewed and (meta.get("accepted") is False
                     or meta.get("review_status") in {"UNREVIEWED", "REJECTED"}
                     or meta.get("admission_status") in {"CANDIDATE", "QUARANTINED"}):
                 return False
-            return (_valid(meta, row["created_at"], as_of, current_only, mtype, now)
-                    and _scope_matches(meta, scope, include_global))
+            if not (_valid(meta, row["created_at"], as_of, current_only, mtype, now)
+                    and _scope_matches(meta, scope, include_global)):
+                return False
+            if len(decoded) < 50:
+                decoded[row["id"]] = meta, tags
+            return True
 
         # structural / keyword leg
         filtered = as_of is not None or current_only or mtype is not None or scope is not None or exclude_unreviewed
-        keywords = self.store.keyword_search(query, namespace=namespace, limit=None if filtered else 50)
-        capped = not filtered and len(keywords) == 50
-        keywords = [row for row in keywords if eligible(row)][:50]
-        if capped and len(keywords) < 50:
-            # A malformed match may have hidden a valid row beyond the SQL limit.
-            keywords = self.store.keyword_search(query, namespace=namespace, limit=None)
-            keywords = [row for row in keywords if eligible(row)][:50]
-        for rank, row in enumerate(keywords):
+        def keyword_candidates():
+            if not filtered:
+                # Keep the SQL LIMIT on the common path with healthy matches.
+                batch = self.store.keyword_search(query, namespace=namespace, limit=50)
+                matches = [row for row in batch if eligible(row)]
+                if len(batch) < 50 or len(matches) == 50:
+                    return matches
+            # Stream until 50 rows qualify, without loading the rest into Python.
+            return self.store.keyword_search(query, namespace=namespace, limit=50, _accept=eligible)
+
+        for rank, row in enumerate(keyword_candidates()):
             kw = 1.0 / (1.0 + rank)  # reciprocal-rank
             scores.setdefault(row["id"], {"row": row, "kw": 0.0, "sem": 0.0})["kw"] = kw
 
@@ -277,14 +295,17 @@ class Memory:
         out: List[MemoryItem] = []
         for rid, d in scores.items():
             row = d["row"]
-            meta = json.loads(row["meta"])
+            if rid in decoded:
+                meta, tags = decoded[rid]
+            else:
+                meta, tags = json.loads(row["meta"]), json.loads(row["tags"])
             final = sw * d["sem"] + (1 - sw) * d["kw"]
             legs = []
             if d["sem"] > 0: legs.append("semantic %.2f" % d["sem"])
             if d["kw"] > 0:  legs.append("keyword")
             out.append(MemoryItem(
                 id=rid, text=row["text"], namespace=row["namespace"],
-                tags=json.loads(row["tags"]), meta=meta,
+                tags=tags, meta=meta,
                 score=final, why=" + ".join(legs)))
         out.sort(key=lambda x: x.score, reverse=True)
         return out[:k]

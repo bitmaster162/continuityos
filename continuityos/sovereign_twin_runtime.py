@@ -23,7 +23,7 @@ import re
 import time as _time
 import unicodedata
 
-from .memory import _valid
+from .memory import _valid, _valid_tags
 
 from . import sovereign_twin_runtime_r21g as _r21g
 from .person_twin_r21h_evidence import (
@@ -172,7 +172,7 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
                 tags = json.loads(row["tags"])
             except (TypeError, ValueError):
                 continue
-            if not isinstance(tags, list) or "queue" not in tags or not isinstance(meta, dict):
+            if not _valid_tags(tags) or "queue" not in tags or not isinstance(meta, dict):
                 continue
             # Each seed format has its own exact type/tag pair.
             if not ((meta.get("type") == "project_state" and "current-session" in tags)

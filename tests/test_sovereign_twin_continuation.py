@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import time
 
 import pytest
@@ -264,6 +265,39 @@ def test_broken_queue_metadata_cannot_displace_valid_pin(tmp_path, column, raw, 
             assert ordinary in returned
         else:
             assert not client.calls
+
+
+@pytest.mark.parametrize("kind, tag", [
+    ("project_state", "current-session"), ("queue_item", "CURRENT_SESSION"),
+])
+@pytest.mark.parametrize("extra", [123, {}, None])
+@pytest.mark.parametrize("limit", [1, 8])
+@pytest.mark.parametrize("other_queue", [False, True])
+def test_non_string_tag_invalidates_entire_revision(tmp_path, kind, tag, extra, limit, other_queue):
+    def seed(mem):
+        live = _session(mem, "GOOD") if other_queue else None
+        previous = _session(mem, "BAD")
+        broken = _session(mem, "BAD", mtype=kind, tags=["queue", tag])
+        with mem.store.transaction():
+            mem.store.con.execute("UPDATE items SET tags=? WHERE id=?",
+                                  (json.dumps(["queue", tag, extra]), broken))
+        return live, previous, broken, mem.remember("Violet")
+
+    with _fixture(tmp_path / "mixed.db", seed, limit) as (runtime, ids, client):
+        live, previous, broken, ordinary = ids
+        hits = runtime.evidence("го")
+        pins = [e.id for e in hits if e.why == "continuation-current-session"]
+        assert pins == ([live] if other_queue else [])
+        returned = [e.id for e in hits]
+        assert broken not in returned
+        assert len(set(returned)) == len(returned) <= limit
+        if limit == 1 and other_queue:
+            assert returned == [live]
+            assert not client.calls
+        else:
+            assert ordinary in returned
+        if limit == 8:
+            assert previous in returned  # Ordinary history, never re-pinned.
 
 
 def test_imported_header_remains_ordinary_recall(tmp_path):
