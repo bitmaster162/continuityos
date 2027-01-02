@@ -94,6 +94,103 @@ def test_scope_and_time_filter_precede_candidate_limit(memory):
     assert [h.id for h in result] == [wanted]
 
 
+@pytest.mark.parametrize("use_like", [False, True])
+def test_invalid_tags_do_not_consume_keyword_slots(memory, use_like):
+    if use_like:
+        memory.store.fts = False
+    # No vectors: the keyword path must reach the last healthy candidate itself.
+    ids = {memory.store.add("violet") for _ in range(51)}
+    first = memory.store.keyword_search("violet")[0]["id"]
+    with memory.store.transaction():
+        memory.store.con.execute("UPDATE items SET tags=? WHERE id=?", ("{", first))
+    hits = memory.recall("violet", k=50)
+    assert {h.id for h in hits} == ids - {first}
+
+
+@pytest.mark.parametrize("use_like", [False, True])
+def test_mixed_tags_rejected_before_keyword_limit(memory, use_like):
+    if use_like:
+        memory.store.fts = False
+    elif not memory.store.fts:
+        pytest.skip("SQLite fixture has no FTS5")
+    ids = {memory.store.add("violet", tags=["", "blue", "blue"]) for _ in range(51)}
+    first = memory.store.keyword_search("violet")[0]["id"]
+    with memory.store.transaction():
+        memory.store.con.execute("UPDATE items SET tags=? WHERE id=?", ('["blue", false]', first))
+    hits = memory.recall("violet", k=50)
+    assert {h.id for h in hits} == ids - {first}
+    assert all(h.tags == ["", "blue", "blue"] for h in hits)
+
+
+def test_invalid_metadata_cannot_crowd_out_valid_vectors(memory):
+    memory.embed = lambda text: [1.0, 0.0]
+    with memory.store.transaction():
+        for _ in range(50):
+            rid = memory.remember("broken")
+            memory.store.con.execute("UPDATE items SET meta=? WHERE id=?", ("null", rid))
+    assert memory.recall("unmatched") == []
+    memory.remember("foreign", meta={"project": "other"})
+    memory.remember("pending", meta={"project": "ours", "accepted": False})
+    wanted = memory.store.add("eligible", meta={"project": "ours"}, vec=[0.0, 1.0])
+    hits = memory.recall("unmatched", k=1, scope={"project": "ours"},
+                         current_only=True, exclude_unreviewed=True)
+    assert [h.id for h in hits] == [wanted]
+
+
+@pytest.mark.parametrize("use_like", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("broken_count", [1, 101])
+def test_recall_stops_reading_after_valid_keyword_batch(memory, use_like, filtered, broken_count):
+    store = memory.store
+    if use_like:
+        store.fts = False
+    elif not store.fts:
+        pytest.skip("SQLite fixture has no FTS5")
+    with store.transaction():
+        for _ in range(1001):
+            store.add("iris", namespace="blue")
+        order = [r["id"] for r in store.keyword_search("iris", namespace="blue", limit=None)]
+        store.con.executemany("UPDATE items SET meta='[' WHERE id=?",
+                              [(rid,) for rid in order[:broken_count]])
+
+    # Count rows reaching Python, not SQLite's internal BM25 sorting work.
+    original = store.con.row_factory
+    seen = 0
+    def count_rows(cursor, row):
+        nonlocal seen
+        seen += 1
+        return original(cursor, row)
+
+    store.con.row_factory = count_rows
+    try:
+        hits = memory.recall("iris", k=50, namespace="blue", current_only=filtered)
+    finally:
+        store.con.row_factory = original
+    assert [r.id for r in hits] == order[broken_count:broken_count + 50]
+    assert seen <= broken_count + 50 + (0 if filtered else 50)
+    assert not store.con.in_transaction
+
+
+def test_hybrid_hits_reuse_decoded_fields_only_within_snapshot(memory, monkeypatch):
+    from continuityos import memory as module
+    original = memory.remember("iris", tags=["blue"], meta={"project": "ours"})
+    other = memory.remember("iris", tags=["blue"], meta={"project": "ours"})
+    calls = []
+    def loads(raw):
+        calls.append(raw)
+        return json.loads(raw)
+
+    with monkeypatch.context() as m:
+        m.setattr(module, "json", SimpleNamespace(loads=loads))
+        hits = memory.recall("iris")
+    assert {r.id for r in hits} == {original, other}
+    assert len(calls) == 4  # One metadata object and one tag list per record.
+    assert hits[0].meta is not hits[1].meta and hits[0].tags is not hits[1].tags
+    with memory.store.transaction():
+        memory.store.con.execute("UPDATE items SET tags='[' WHERE id=?", (original,))
+    assert [r.id for r in memory.recall("iris")] == [other]
+
+
 def test_context_omits_superseded_text_by_default(memory):
     old = memory.remember("decision RETIRED_SENTINEL", namespace="facts")
     memory.supersede(old, "decision CURRENT_SENTINEL")

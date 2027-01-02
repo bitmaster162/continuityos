@@ -20,9 +20,10 @@ from threading import get_ident as _get_ident
 from typing import Any
 import json
 import re
+import time as _time
 import unicodedata
 
-from .memory import _valid
+from .memory import _valid, _valid_tags
 
 from . import sovereign_twin_runtime_r21g as _r21g
 from .person_twin_r21h_evidence import (
@@ -143,17 +144,45 @@ class SovereignTwinRuntime(_r21g.SovereignTwinRuntime):
         )
 
     def _latest_current_session_evidence(self):
+        # As in find_by_key, a newer revision shadows its predecessor even if ineligible.
         rows = self.memory.store.con.execute(
-            "select id,text,namespace,meta,created_at from items "
-            "where namespace='notes' and text LIKE '%class=CURRENT!_SESSION%' ESCAPE '!' "
-            "order by id desc"
+            "select id,text,namespace,key,tags,meta,created_at from items as i "
+            "where i.namespace='notes' and i.key GLOB 'queue:?*' "
+            "and not exists (select 1 from items as newer "
+            "where newer.namespace=i.namespace and newer.key=i.key and newer.id>i.id) "
+            "order by i.id desc"
         )
+        # Compare every candidate at one instant, even across a valid_from boundary.
+        now = _time.time()
         for row in rows:
-            meta = json.loads(row["meta"])
-            if (meta.get("valid_to") is not None
-                    or not _valid(meta, row["created_at"], None, True, None)):
+            # Match the queue seed's header and identity, not mentions in note bodies.
+            header = re.match(
+                r"Current queue \[([^\[\]\s]+)\] class=CURRENT_SESSION; status=([^;\s][^;\r\n]*)",
+                row["text"], re.I | re.ASCII,
+            )
+            if not header or row["key"] != "queue:" + header[1]:
                 continue
-            if re.search(r"(?<!\w)class=CURRENT_SESSION(?!\w)", row["text"], re.I) is None:
+            # A terminal queue status can veto a pin, never override stored metadata.
+            if header[2].rstrip().upper() in {
+                "SUPERSEDED", "REVOKED", "REJECTED", "DELETED", "EXPIRED",
+            }:
+                continue
+            try:
+                meta = json.loads(row["meta"])
+                tags = json.loads(row["tags"])
+            except (TypeError, ValueError):
+                continue
+            if not _valid_tags(tags) or "queue" not in tags or not isinstance(meta, dict):
+                continue
+            # Each seed format has its own exact type/tag pair.
+            if not ((meta.get("type") == "project_state" and "current-session" in tags)
+                    or (meta.get("type") == "queue_item" and "CURRENT_SESSION" in tags)):
+                continue
+            if (meta.get("valid_to") is not None
+                    or not _valid(meta, row["created_at"], None, True, None, now=now)
+                    or meta.get("import") is True or meta.get("accepted") is False
+                    or meta.get("review_status") in ("UNREVIEWED", "REJECTED")
+                    or meta.get("admission_status") in ("CANDIDATE", "QUARANTINED")):
                 continue
             return TwinEvidence(
                 id=int(row["id"]),

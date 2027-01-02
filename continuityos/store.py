@@ -6,9 +6,10 @@ Everything local, single file, zero external services.
 """
 from __future__ import annotations
 import sqlite3, json, time, struct, os, threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from itertools import islice
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Callable
 
 from .current_effect_boundary import assert_current_effect_allowed, effective_read_only
 
@@ -323,31 +324,39 @@ class Store:
             return [{"namespace": r["namespace"], "count": r["n"]} for r in rows]
 
     def keyword_search(self, query: str, namespace: Optional[str] = None,
-                       limit: Optional[int] = 50) -> List[sqlite3.Row]:
+                       limit: Optional[int] = 50, *,
+                       _accept: Optional[Callable[[sqlite3.Row], bool]] = None) -> List[sqlite3.Row]:
+        """Limit accepted matches. Recall's internal predicate runs under the store lock."""
         with self._lock:
             self._assert_usable()
-            return self._keyword_search_locked(query, namespace, limit)
+            return self._keyword_search_locked(query, namespace, limit, _accept)
 
-    def _keyword_search_locked(self, query, namespace, limit):
+    def _keyword_search_locked(self, query, namespace, limit, accept=None):
+        def collect(sql, params):
+            if accept is None and limit is not None:
+                sql += " LIMIT ?"
+                params.append(limit)
+            with closing(self.con.execute(sql, params)) as cursor:
+                if accept is None:
+                    return cursor.fetchall()
+                stop = None if limit is None or limit < 0 else limit
+                return list(islice(filter(accept, cursor), stop))
+
         if self.fts:
             q = "SELECT i.* FROM items_fts f JOIN items i ON i.id=f.rowid WHERE items_fts MATCH ?"
             args: list = [_fts_query(query)]
             if namespace:
                 q += " AND i.namespace=?"; args.append(namespace)
             q += " ORDER BY bm25(items_fts)"
-            if limit is not None:
-                q += " LIMIT ?"; args.append(limit)
             try:
-                return self.con.execute(q, args).fetchall()
+                return collect(q, args)
             except sqlite3.OperationalError:
                 pass
         like = "%" + query.replace("%", "") + "%"
         q = "SELECT * FROM items WHERE text LIKE ?"; args = [like]
         if namespace:
             q += " AND namespace=?"; args.append(namespace)
-        if limit is not None:
-            q += " LIMIT ?"; args.append(limit)
-        return self.con.execute(q, args).fetchall()
+        return collect(q, args)
 
     def all_with_vecs(self, namespace: Optional[str] = None) -> List[sqlite3.Row]:
         q = "SELECT * FROM items WHERE vec IS NOT NULL"
